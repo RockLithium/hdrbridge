@@ -26,19 +26,13 @@ double sample_jxl_map_bilinear(const std::vector<uint16_t>& map, uint32_t map_wi
                                uint32_t base_width, uint32_t base_height,
                                uint32_t x, uint32_t y, size_t channel) {
   const size_t actual_channel = map_channels == 1 ? 0 : channel;
-  const double mx = (static_cast<double>(x) + 0.5) * map_width / base_width - 0.5;
-  const double my = (static_cast<double>(y) + 0.5) * map_height / base_height - 0.5;
-  const int x0 = std::clamp(static_cast<int>(std::floor(mx)), 0, static_cast<int>(map_width) - 1);
-  const int y0 = std::clamp(static_cast<int>(std::floor(my)), 0, static_cast<int>(map_height) - 1);
-  const int x1 = std::min(x0 + 1, static_cast<int>(map_width) - 1);
-  const int y1 = std::min(y0 + 1, static_cast<int>(map_height) - 1);
-  const double fx = std::clamp(mx - std::floor(mx), 0.0, 1.0);
-  const double fy = std::clamp(my - std::floor(my), 0.0, 1.0);
-  const auto at = [&](int px, int py) {
+  const auto sx = bilinear_axis_sample(x, map_width, base_width);
+  const auto sy = bilinear_axis_sample(y, map_height, base_height);
+  const auto at = [&](uint32_t px, uint32_t py) {
     return map[(static_cast<size_t>(py) * map_width + static_cast<size_t>(px)) * map_channels + actual_channel] / 65535.0;
   };
-  return (at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx) * (1.0 - fy) +
-         (at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx) * fy;
+  return (at(sx.lower, sy.lower) * (1.0 - sx.fraction) + at(sx.upper, sy.lower) * sx.fraction) * (1.0 - sy.fraction) +
+         (at(sx.lower, sy.upper) * (1.0 - sx.fraction) + at(sx.upper, sy.upper) * sx.fraction) * sy.fraction;
 }
 
 struct JhgmView {

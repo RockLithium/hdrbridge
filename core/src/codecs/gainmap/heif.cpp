@@ -1299,22 +1299,9 @@ ReconstructedHdr reconstruct_heif_gainmap(
                             (alternate_headroom - base_headroom), 0.0, 1.0);
     if (alternate_headroom < base_headroom) weight = -weight;
   }
-  struct XSample {
-    uint32_t lower = 0;
-    uint32_t upper = 0;
-    double fraction = 0.0;
-  };
-  std::vector<XSample> x_samples(width);
+  std::vector<BilinearAxisSample> x_samples(width);
   for (uint32_t x = 0; x < width; ++x) {
-    const double coordinate = (static_cast<double>(x) + 0.5) *
-        asset.map_storage_width / width - 0.5;
-    const double floor_coordinate = std::floor(coordinate);
-    const int lower = std::clamp(static_cast<int>(floor_coordinate), 0,
-                                 static_cast<int>(asset.map_storage_width) - 1);
-    x_samples[x].lower = static_cast<uint32_t>(lower);
-    x_samples[x].upper = static_cast<uint32_t>(std::min(
-        lower + 1, static_cast<int>(asset.map_storage_width) - 1));
-    x_samples[x].fraction = std::clamp(coordinate - floor_coordinate, 0.0, 1.0);
+    x_samples[x] = bilinear_axis_sample(x, asset.map_storage_width, width);
   }
   const bool shared_gain = map_channels == 1u &&
       output.info.gain_map_min[0] == output.info.gain_map_min[1] &&
@@ -1348,25 +1335,19 @@ ReconstructedHdr reconstruct_heif_gainmap(
       for (uint32_t y = row_begin; y < row_end; ++y) {
         if (cancel && cancel->load()) return;
         const auto upsample_start = Clock::now();
-        const double map_y = (static_cast<double>(y) + 0.5) *
-            asset.map_storage_height / height - 0.5;
-        const double map_y_floor = std::floor(map_y);
-        const int y0 = std::clamp(static_cast<int>(map_y_floor), 0,
-                                  static_cast<int>(asset.map_storage_height) - 1);
-        const int y1 = std::min(y0 + 1, static_cast<int>(asset.map_storage_height) - 1);
-        const double fy = std::clamp(map_y - map_y_floor, 0.0, 1.0);
+        const auto sy = bilinear_axis_sample(y, asset.map_storage_height, height);
         const auto* map0 = asset.gain_map_rgb16.data() +
-            static_cast<size_t>(y0) * asset.map_storage_width * map_channels;
+            static_cast<size_t>(sy.lower) * asset.map_storage_width * map_channels;
         const auto* map1 = asset.gain_map_rgb16.data() +
-            static_cast<size_t>(y1) * asset.map_storage_width * map_channels;
+            static_cast<size_t>(sy.upper) * asset.map_storage_width * map_channels;
         for (uint32_t x = 0; x < width; ++x) {
-          const XSample& sx = x_samples[x];
+          const BilinearAxisSample& sx = x_samples[x];
           if (map_channels == 1u) {
             const double top = map0[sx.lower] * (1.0 - sx.fraction) +
                                map0[sx.upper] * sx.fraction;
             const double bottom = map1[sx.lower] * (1.0 - sx.fraction) +
                                   map1[sx.upper] * sx.fraction;
-            const double sample = (top * (1.0 - fy) + bottom * fy) / 65535.0;
+            const double sample = (top * (1.0 - sy.fraction) + bottom * sy.fraction) / 65535.0;
             state.map_row[x] = {sample, sample, sample};
           } else {
             for (size_t channel = 0; channel < 3; ++channel) {
@@ -1374,7 +1355,7 @@ ReconstructedHdr reconstruct_heif_gainmap(
                                  map0[static_cast<size_t>(sx.upper) * 3u + channel] * sx.fraction;
               const double bottom = map1[static_cast<size_t>(sx.lower) * 3u + channel] * (1.0 - sx.fraction) +
                                     map1[static_cast<size_t>(sx.upper) * 3u + channel] * sx.fraction;
-              state.map_row[x][channel] = (top * (1.0 - fy) + bottom * fy) / 65535.0;
+              state.map_row[x][channel] = (top * (1.0 - sy.fraction) + bottom * sy.fraction) / 65535.0;
             }
           }
         }

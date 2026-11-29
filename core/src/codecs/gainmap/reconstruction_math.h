@@ -38,4 +38,25 @@ inline std::array<double, 3> rec2020_from_gainmap_base(
   return rgb;
 }
 
+struct BilinearAxisSample {
+  uint32_t lower = 0;
+  uint32_t upper = 0;
+  double fraction = 0.0;
+};
+
+inline BilinearAxisSample bilinear_axis_sample(uint32_t out_coord,
+                                               uint32_t in_size,
+                                               uint32_t out_size) {
+  const double coordinate = (static_cast<double>(out_coord) + 0.5) *
+      in_size / out_size - 0.5;
+  const double floor_coordinate = std::floor(coordinate);
+  const int64_t raw_lower = static_cast<int64_t>(floor_coordinate);
+  const int64_t max_index = static_cast<int64_t>(in_size) - 1;
+  return {
+      static_cast<uint32_t>(std::clamp(raw_lower, int64_t{0}, max_index)),
+      static_cast<uint32_t>(std::clamp(raw_lower + 1, int64_t{0}, max_index)),
+      std::clamp(coordinate - floor_coordinate, 0.0, 1.0),
+  };
+}
+
 }  // namespace hdrbridge::gainmap::detail

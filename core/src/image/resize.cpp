@@ -8,6 +8,27 @@
 
 namespace hdrbridge::detail {
 
+namespace {
+
+struct BilinearCoordSample {
+  uint32_t lower = 0;
+  uint32_t upper = 0;
+  double fraction = 0.0;
+};
+
+BilinearCoordSample bilinear_coord_sample(double coordinate, uint32_t size) {
+  const double floor_coordinate = std::floor(coordinate);
+  const int64_t raw_lower = static_cast<int64_t>(floor_coordinate);
+  const int64_t max_index = static_cast<int64_t>(size) - 1;
+  return {
+      static_cast<uint32_t>(std::clamp(raw_lower, int64_t{0}, max_index)),
+      static_cast<uint32_t>(std::clamp(raw_lower + 1, int64_t{0}, max_index)),
+      std::clamp(coordinate - floor_coordinate, 0.0, 1.0),
+  };
+}
+
+}  // namespace
+
 DecodedImage resize_linear_hdr_to_fit(const DecodedImage& source,
                                       uint32_t max_dimension) {
   if (source.info.width <= max_dimension && source.info.height <= max_dimension) {
@@ -28,30 +49,20 @@ DecodedImage resize_linear_hdr_to_fit(const DecodedImage& source,
   const auto& lut = pq_nits_lut();
   parallel_pixel_blocks(output.info.height, [&](size_t begin, size_t end) {
   for (size_t y = begin; y < end; ++y) {
-    const double sy = (y + 0.5) / scale - 0.5;
-    const uint32_t y0 = static_cast<uint32_t>(std::clamp(
-        static_cast<int64_t>(std::floor(sy)), int64_t{0},
-        static_cast<int64_t>(source.info.height - 1u)));
-    const uint32_t y1 = std::min(y0 + 1u, source.info.height - 1u);
-    const double fy = std::clamp(sy - std::floor(sy), 0.0, 1.0);
+    const auto sy = bilinear_coord_sample((y + 0.5) / scale - 0.5, source.info.height);
     for (uint32_t x = 0; x < output.info.width; ++x) {
-      const double sx = (x + 0.5) / scale - 0.5;
-      const uint32_t x0 = static_cast<uint32_t>(std::clamp(
-          static_cast<int64_t>(std::floor(sx)), int64_t{0},
-          static_cast<int64_t>(source.info.width - 1u)));
-      const uint32_t x1 = std::min(x0 + 1u, source.info.width - 1u);
-      const double fx = std::clamp(sx - std::floor(sx), 0.0, 1.0);
+      const auto sx = bilinear_coord_sample((x + 0.5) / scale - 0.5, source.info.width);
       const size_t destination =
           (static_cast<size_t>(y) * output.info.width + x) * 3u;
       for (size_t c = 0; c < 3; ++c) {
-        const double a = lut[source.rgb[(static_cast<size_t>(y0) * source.info.width + x0) * 3u + c]];
-        const double b = lut[source.rgb[(static_cast<size_t>(y0) * source.info.width + x1) * 3u + c]];
-        const double d = lut[source.rgb[(static_cast<size_t>(y1) * source.info.width + x0) * 3u + c]];
-        const double e = lut[source.rgb[(static_cast<size_t>(y1) * source.info.width + x1) * 3u + c]];
-        const double top = a + (b - a) * fx;
-        const double bottom = d + (e - d) * fx;
+        const double a = lut[source.rgb[(static_cast<size_t>(sy.lower) * source.info.width + sx.lower) * 3u + c]];
+        const double b = lut[source.rgb[(static_cast<size_t>(sy.lower) * source.info.width + sx.upper) * 3u + c]];
+        const double d = lut[source.rgb[(static_cast<size_t>(sy.upper) * source.info.width + sx.lower) * 3u + c]];
+        const double e = lut[source.rgb[(static_cast<size_t>(sy.upper) * source.info.width + sx.upper) * 3u + c]];
+        const double top = a + (b - a) * sx.fraction;
+        const double bottom = d + (e - d) * sx.fraction;
         output.rgb[destination + c] = static_cast<uint16_t>(std::llround(
-            forward_pq(top + (bottom - top) * fy) * 65535.0));
+            forward_pq(top + (bottom - top) * sy.fraction) * 65535.0));
       }
     }
   }
@@ -79,18 +90,12 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
     for (size_t p = begin; p < end; ++p) {
       const uint32_t x = static_cast<uint32_t>(p % width);
       const uint32_t y = static_cast<uint32_t>(p / width);
-      const double sx = (x + 0.5) / scale - 0.5;
-      const double sy = (y + 0.5) / scale - 0.5;
-      const uint32_t x0 = static_cast<uint32_t>(std::clamp(static_cast<int64_t>(std::floor(sx)), int64_t{0}, static_cast<int64_t>(source.info.width - 1u)));
-      const uint32_t y0 = static_cast<uint32_t>(std::clamp(static_cast<int64_t>(std::floor(sy)), int64_t{0}, static_cast<int64_t>(source.info.height - 1u)));
-      const uint32_t x1 = std::min(x0 + 1u, source.info.width - 1u);
-      const uint32_t y1 = std::min(y0 + 1u, source.info.height - 1u);
-      const double fx = std::clamp(sx - std::floor(sx), 0.0, 1.0);
-      const double fy = std::clamp(sy - std::floor(sy), 0.0, 1.0);
-      const size_t samples[] = {static_cast<size_t>(y0) * source.info.width + x0,
-                                static_cast<size_t>(y0) * source.info.width + x1,
-                                static_cast<size_t>(y1) * source.info.width + x0,
-                                static_cast<size_t>(y1) * source.info.width + x1};
+      const auto sx = bilinear_coord_sample((x + 0.5) / scale - 0.5, source.info.width);
+      const auto sy = bilinear_coord_sample((y + 0.5) / scale - 0.5, source.info.height);
+      const size_t samples[] = {static_cast<size_t>(sy.lower) * source.info.width + sx.lower,
+                                static_cast<size_t>(sy.lower) * source.info.width + sx.upper,
+                                static_cast<size_t>(sy.upper) * source.info.width + sx.lower,
+                                static_cast<size_t>(sy.upper) * source.info.width + sx.upper};
       double rgb[3];
       for (size_t c = 0; c < 3; ++c) {
         double v[4];
@@ -98,9 +103,9 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
           v[i] = lut[source.rgb[samples[i] * 3u + c]];
           if (has_alpha) v[i] *= source.alpha[samples[i]] / 65535.0;
         }
-        const double top = v[0] + (v[1] - v[0]) * fx;
-        const double bottom = v[2] + (v[3] - v[2]) * fx;
-        rgb[c] = (top + (bottom - top) * fy) / 80.0;
+        const double top = v[0] + (v[1] - v[0]) * sx.fraction;
+        const double bottom = v[2] + (v[3] - v[2]) * sx.fraction;
+        rgb[c] = (top + (bottom - top) * sy.fraction) / 80.0;
       }
       const double r = rgb[0], g = rgb[1], b = rgb[2];
       rgba[p * 4u] = float_to_half(static_cast<float>(std::clamp(1.660491 * r - 0.587641 * g - 0.072850 * b, -65504.0, 65504.0)));
