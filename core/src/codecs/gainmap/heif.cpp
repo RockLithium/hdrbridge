@@ -5,11 +5,13 @@
 #include "codecs/gainmap/decode_support.h"
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
+#include "codecs/jpeg_probe.h"
 #include "color/icc_rgb_primaries.h"
 #include "color/signaling.h"
 #include "image/orientation.h"
 #include <libheif/heif_items.h>
 #include <libheif/heif_properties.h>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -42,6 +44,16 @@ struct GainMapAsset {
   double base_decode_ms = 0.0;
   double gain_map_decode_ms = 0.0;
   double reference_white_nits = 203.0;
+};
+
+struct OppoJxrsInfo {
+  size_t gainmap_offset = 0;
+  size_t gainmap_length = 0;
+  uint32_t gainmap_width = 0;
+  uint32_t gainmap_height = 0;
+  uint32_t gainmap_bit_depth = 8;
+  uint32_t gainmap_channels = 0;
+  IsoGainMapMetadata metadata;
 };
 
 struct ResolvedHeifBaseColor {
@@ -78,6 +90,20 @@ uint32_t read_be32_at(const uint8_t* data) {
 uint64_t read_be64_at(const uint8_t* data) {
   return (static_cast<uint64_t>(read_be32_at(data)) << 32) |
          static_cast<uint64_t>(read_be32_at(data + 4));
+}
+
+uint32_t read_le32_at(const uint8_t* data) {
+  return static_cast<uint32_t>(data[0]) |
+         (static_cast<uint32_t>(data[1]) << 8) |
+         (static_cast<uint32_t>(data[2]) << 16) |
+         (static_cast<uint32_t>(data[3]) << 24);
+}
+
+float read_le_f32_at(const uint8_t* data) {
+  const uint32_t bits = read_le32_at(data);
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
 }
 
 uint8_t orientation_from_heif(const heif_context* context,
@@ -342,10 +368,11 @@ void iterate_bmff_boxes(const uint8_t* data, size_t start, size_t end, Callback&
   }
 }
 
-std::vector<HeifColrBox> read_heif_item_colr_boxes(const std::vector<uint8_t>& bytes,
-                                                   heif_item_id target_item) {
-  std::vector<HeifColrBox> result;
-  if (target_item == 0u) return result;
+template <typename Callback>
+void iterate_heif_item_properties(const std::vector<uint8_t>& bytes,
+                                  heif_item_id target_item,
+                                  Callback&& on_property) {
+  if (target_item == 0u) return;
   struct RawBoxSlice {
     std::array<uint8_t, 4> type{};
     size_t payload_start = 0;
@@ -398,20 +425,9 @@ std::vector<HeifColrBox> read_heif_item_colr_boxes(const std::vector<uint8_t>& b
                           cursor += prop_bytes;
                           if (prop_idx == 0u || prop_idx > ipco_props.size()) continue;
                           const auto& prop = ipco_props[prop_idx - 1u];
-                          if (std::memcmp(prop.type.data(), "colr", 4u) != 0) continue;
-                          const size_t colr_size = prop.payload_end - prop.payload_start;
-                          if (colr_size < 4u) continue;
-                          const uint8_t* colr = bytes.data() + prop.payload_start;
-                          HeifColrBox parsed;
-                          if ((std::memcmp(colr, "rICC", 4u) == 0 ||
-                               std::memcmp(colr, "prof", 4u) == 0) &&
-                              colr_size > 4u) {
-                            parsed.icc.assign(colr + 4u, colr + colr_size);
-                            result.push_back(std::move(parsed));
-                          } else if (std::memcmp(colr, "nclx", 4u) == 0 && colr_size >= 10u) {
-                            parsed.nclx_primaries = read_be16_at(colr + 4u);
-                            result.push_back(std::move(parsed));
-                          }
+                          on_property(prop.type.data(),
+                                      bytes.data() + prop.payload_start,
+                                      prop.payload_end - prop.payload_start);
                         }
                       } else {
                         cursor += static_cast<size_t>(assoc_count) * prop_bytes;
@@ -420,6 +436,146 @@ std::vector<HeifColrBox> read_heif_item_colr_boxes(const std::vector<uint8_t>& b
                   });
             });
       });
+}
+
+std::vector<HeifColrBox> read_heif_item_colr_boxes(const std::vector<uint8_t>& bytes,
+                                                   heif_item_id target_item) {
+  std::vector<HeifColrBox> result;
+  iterate_heif_item_properties(bytes, target_item,
+      [&](const uint8_t* type, const uint8_t* payload, size_t size) {
+        if (std::memcmp(type, "colr", 4u) != 0 || size < 4u) return;
+        HeifColrBox parsed;
+        if ((std::memcmp(payload, "rICC", 4u) == 0 ||
+             std::memcmp(payload, "prof", 4u) == 0) &&
+            size > 4u) {
+          parsed.icc.assign(payload + 4u, payload + size);
+          result.push_back(std::move(parsed));
+        } else if (std::memcmp(payload, "nclx", 4u) == 0 && size >= 10u) {
+          parsed.nclx_primaries = read_be16_at(payload + 4u);
+          result.push_back(std::move(parsed));
+        }
+      });
+  return result;
+}
+
+std::optional<uint8_t> read_heif_item_pixi_channels(const std::vector<uint8_t>& bytes,
+                                                    heif_item_id target_item) {
+  std::optional<uint8_t> channels;
+  iterate_heif_item_properties(bytes, target_item,
+      [&](const uint8_t* type, const uint8_t* payload, size_t size) {
+        if (channels || std::memcmp(type, "pixi", 4u) != 0 || size < 5u) return;
+        const uint8_t num_channels = payload[4];
+        if (num_channels > 0u && size >= 5u + num_channels) {
+          channels = num_channels;
+        }
+      });
+  return channels;
+}
+
+std::optional<OppoJxrsInfo> parse_oppo_jxrs_heic(const std::vector<uint8_t>& bytes) {
+  if (bytes.size() < 16u ||
+      std::memcmp(bytes.data() + bytes.size() - 8u, "jxrs", 4u) != 0) {
+    return std::nullopt;
+  }
+  const uint32_t tail_len = read_le32_at(bytes.data() + bytes.size() - 4u);
+  if (tail_len <= 8u || tail_len > bytes.size()) return std::nullopt;
+  const size_t json_start = bytes.size() - tail_len;
+  size_t json_end = bytes.size() - 8u;
+  while (json_end > json_start && bytes[json_end - 1u] == 0u) --json_end;
+  if (json_end <= json_start) return std::nullopt;
+
+  const auto index = nlohmann::json::parse(
+      bytes.data() + json_start, bytes.data() + json_end, nullptr, false);
+  if (index.is_discarded() || !index.is_array()) return std::nullopt;
+
+  size_t info_offset = 0;
+  size_t info_length = 0;
+  bool has_info = false;
+  size_t data_offset = 0;
+  size_t data_length = 0;
+  bool has_data = false;
+
+  for (const auto& entry : index) {
+    if (!entry.is_object() ||
+        !entry.contains("name") || !entry["name"].is_string() ||
+        !entry.contains("offset") || !entry["offset"].is_number_unsigned() ||
+        !entry.contains("length") || !entry["length"].is_number_unsigned() ||
+        !entry.contains("version") || !entry["version"].is_number_unsigned() ||
+        entry["version"].get<uint64_t>() != 1u) {
+      return std::nullopt;
+    }
+    const uint64_t offset = entry["offset"].get<uint64_t>();
+    const uint64_t length = entry["length"].get<uint64_t>();
+    if (offset > json_start || length > offset) return std::nullopt;
+    const size_t abs_start = json_start - static_cast<size_t>(offset);
+    const size_t abs_length = static_cast<size_t>(length);
+    const std::string& name = entry["name"].get_ref<const std::string&>();
+    if (name == "local.uhdr.gainmap.info") {
+      info_offset = abs_start;
+      info_length = abs_length;
+      has_info = true;
+    } else if (name == "local.uhdr.gainmap.data") {
+      data_offset = abs_start;
+      data_length = abs_length;
+      has_data = true;
+    }
+  }
+  if (!has_info || info_length != 80u || !has_data || data_length < 4u) {
+    return std::nullopt;
+  }
+
+  OppoJxrsInfo result;
+  result.gainmap_offset = data_offset;
+  result.gainmap_length = data_length;
+  try {
+    const auto gm_probe = jpeg::inspect(bytes.data() + data_offset, data_length);
+    if (!gm_probe.width || !gm_probe.height ||
+        (gm_probe.channels != 1u && gm_probe.channels != 3u)) {
+      return std::nullopt;
+    }
+    result.gainmap_width = gm_probe.width;
+    result.gainmap_height = gm_probe.height;
+    result.gainmap_bit_depth = gm_probe.bit_depth ? gm_probe.bit_depth : 8u;
+    result.gainmap_channels = gm_probe.channels;
+  } catch (...) {
+    return std::nullopt;
+  }
+
+  std::array<float, 20> vals{};
+  for (size_t i = 0; i < vals.size(); ++i) {
+    vals[i] = read_le_f32_at(bytes.data() + info_offset + i * 4u);
+    if (!std::isfinite(vals[i])) return std::nullopt;
+  }
+  for (size_t c = 0; c < 3u; ++c) {
+    if (vals[1u + c] <= 0.0f || vals[4u + c] <= 0.0f ||
+        vals[4u + c] < vals[1u + c] || vals[7u + c] <= 0.0f ||
+        vals[10u + c] < 0.0f || vals[13u + c] < 0.0f) {
+      return std::nullopt;
+    }
+  }
+  if (vals[16] <= 0.0f || vals[17] <= vals[16]) return std::nullopt;
+
+  result.metadata.use_base_color_space = true;
+  for (size_t c = 0; c < 3u; ++c) {
+    result.metadata.minimum[c] = std::log2(static_cast<double>(vals[1u + c]));
+    result.metadata.maximum[c] = std::log2(static_cast<double>(vals[4u + c]));
+    result.metadata.gamma[c] = static_cast<double>(vals[7u + c]);
+    result.metadata.base_offset[c] = static_cast<double>(vals[10u + c]);
+    result.metadata.alternate_offset[c] = static_cast<double>(vals[13u + c]);
+  }
+  result.metadata.base_hdr_headroom = std::log2(static_cast<double>(vals[16]));
+  result.metadata.alternate_hdr_headroom = std::log2(static_cast<double>(vals[17]));
+  result.metadata.multichannel =
+      result.metadata.minimum[0] != result.metadata.minimum[1] ||
+      result.metadata.minimum[0] != result.metadata.minimum[2] ||
+      result.metadata.maximum[0] != result.metadata.maximum[1] ||
+      result.metadata.maximum[0] != result.metadata.maximum[2] ||
+      result.metadata.gamma[0] != result.metadata.gamma[1] ||
+      result.metadata.gamma[0] != result.metadata.gamma[2] ||
+      result.metadata.base_offset[0] != result.metadata.base_offset[1] ||
+      result.metadata.base_offset[0] != result.metadata.base_offset[2] ||
+      result.metadata.alternate_offset[0] != result.metadata.alternate_offset[1] ||
+      result.metadata.alternate_offset[0] != result.metadata.alternate_offset[2];
   return result;
 }
 
@@ -588,8 +744,11 @@ void load_heif_gainmap_metadata(const heif_context* context,
 void populate_heif_gainmap_info(SourceInfo& info,
                                 const std::filesystem::path& path,
                                 const GainMapAuxiliaryProbe& probe,
+                                heif_item_id primary_id,
                                 const ItemGraph& graph,
+                                bool is_oppo_jxrs,
                                 const IsoGainMapMetadata& metadata,
+                                uint32_t gain_channels,
                                 const ResolvedHeifBaseColor& base_color,
                                 const heif_context* context,
                                 const heif_image_handle* primary,
@@ -601,26 +760,31 @@ void populate_heif_gainmap_info(SourceInfo& info,
                                 const std::vector<uint8_t>& xmp) {
   info.path = path;
   info.format = probe.is_apple ? "Apple HDR HEIC" : "HEIF/HEIC";
-  info.container_brand = "HEIF/HEIC + tmap";
+  info.container_brand = is_oppo_jxrs ? "HEIF/HEIC + jxrs" : "HEIF/HEIC + tmap";
   info.asset_kind = "gain-map-hdr";
   info.gain_map_present = true;
-  info.gain_map_family = probe.is_apple ? "apple-auxiliary-tmap" : "iso-heif-tmap";
-  info.base_item_id = graph.base;
-  info.gain_map_item_id = graph.gain;
-  info.tone_map_item_id = graph.tone_map;
+  info.gain_map_default_export_extension = is_oppo_jxrs ? ".jpg" : ".png";
+  info.gain_map_family = is_oppo_jxrs
+      ? "oppo-jxrs-heic"
+      : (probe.is_apple ? "apple-auxiliary-tmap" : "iso-heif-tmap");
+  info.base_item_id = is_oppo_jxrs ? primary_id : graph.base;
+  info.gain_map_item_id = is_oppo_jxrs ? 0u : graph.gain;
+  info.tone_map_item_id = is_oppo_jxrs ? 0u : graph.tone_map;
   info.auxiliary_type = probe.auxiliary_type;
-  info.codec = probe.is_apple
-      ? "HEVC SDR base + Apple auxiliary HEVC gain map + ISO tmap metadata"
-      : "HEVC SDR base + HEVC gain map + ISO tmap metadata";
+  info.codec = is_oppo_jxrs
+      ? "HEVC SDR base + trailing jxrs JPEG gain map"
+      : (probe.is_apple
+             ? "HEVC SDR base + Apple auxiliary HEVC gain map + ISO tmap metadata"
+             : "HEVC SDR base + HEVC gain map + ISO tmap metadata");
   info.color_signal_kind = base_color.signal_kind;
-  const uint32_t gain_channels = metadata.multichannel ? 3u : 1u;
-  info.pixel_format = gain_channels == 3u
+  const uint32_t clamped_channels = gain_channels == 3u ? 3u : 1u;
+  info.pixel_format = clamped_channels == 3u
       ? "HEVC SDR base + RGB gain map"
       : (probe.is_apple ? "HEVC SDR base + monochrome auxiliary gain map"
                         : "HEVC SDR base + monochrome gain map");
   info.bit_depth = static_cast<uint32_t>(std::max(
       heif_image_handle_get_luma_bits_per_pixel(primary), 0));
-  info.chroma = gain_channels == 3u
+  info.chroma = clamped_channels == 3u
       ? "SDR RGB base + RGB gain map"
       : "SDR RGB base + monochrome gain map";
   info.original_orientation = orientation_from_heif(context, primary);
@@ -644,7 +808,7 @@ void populate_heif_gainmap_info(SourceInfo& info,
   info.range_known = base_color.range_known;
   info.gain_map_width = map_width;
   info.gain_map_height = map_height;
-  info.gain_map_channels = gain_channels;
+  info.gain_map_channels = clamped_channels;
   if (map_width) info.gain_map_scale_x = info.base_width / static_cast<double>(map_width);
   if (map_height) info.gain_map_scale_y = info.base_height / static_cast<double>(map_height);
   info.base_hdr_headroom = metadata.base_hdr_headroom;
@@ -681,11 +845,14 @@ void populate_heif_gainmap_info(SourceInfo& info,
     info.resolved_signaling_source = "Unknown";
   }
   if (base_color.icc_present) {
-    info.profile = base_color.description + (probe.is_apple
-        ? " SDR base + Apple HDR gain map"
-        : " SDR base + ISO tmap gain map");
+    info.profile = base_color.description + (is_oppo_jxrs
+        ? " SDR base + OPPO jxrs HDR gain map"
+        : (probe.is_apple
+               ? " SDR base + Apple HDR gain map"
+               : " SDR base + ISO tmap gain map"));
   } else {
-    info.profile = base_color.description + " SDR base + ISO tmap gain map";
+    info.profile = base_color.description +
+        (is_oppo_jxrs ? " SDR base + OPPO jxrs HDR gain map" : " SDR base + ISO tmap gain map");
   }
   info.exif_present = !exif.empty();
   info.xmp_present = !xmp.empty();
@@ -767,76 +934,21 @@ GainMapAuxiliaryProbe probe_heif_gainmap(const std::filesystem::path& path) {
       probe.bit_depth = static_cast<uint32_t>(std::max(
           heif_image_handle_get_luma_bits_per_pixel(gain.get()), 0));
       probe.extraction_supported = true;
+      return probe;
     }
   }
+
+  if (const auto oppo = parse_oppo_jxrs_heic(bytes)) {
+    probe.detected = true;
+    probe.is_apple = false;
+    probe.auxiliary_type = "local.uhdr.gainmap.data";
+    probe.item_id = 0u;
+    probe.width = oppo->gainmap_width;
+    probe.height = oppo->gainmap_height;
+    probe.bit_depth = oppo->gainmap_bit_depth;
+    probe.extraction_supported = true;
+  }
   return probe;
-}
-
-struct LoadedHeifContainer {
-  GainMapAuxiliaryProbe probe;
-  std::vector<uint8_t> bytes;
-  HeifContextPtr context;
-  HeifHandlePtr primary;
-  HeifHandlePtr gain_handle;
-  ItemGraph graph;
-  IsoGainMapMetadata metadata;
-  ResolvedHeifBaseColor base_color;
-  SourceInfo info;
-  uint32_t storage_width = 0;
-  uint32_t storage_height = 0;
-  double parse_ms = 0.0;
-};
-
-LoadedHeifContainer open_heif_gainmap_container(const std::filesystem::path& path,
-                                                std::atomic_bool* cancel) {
-  if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
-  const auto parse_start = Clock::now();
-  LoadedHeifContainer container;
-  container.probe = probe_heif_gainmap(path);
-  if (!container.probe.detected || container.probe.item_id == 0) {
-    throw std::runtime_error("HEIC HDR gain map was not found");
-  }
-  container.bytes = read_file(path);
-  container.context.reset(heif_context_alloc());
-  if (!container.context) throw std::bad_alloc();
-  heif_context_set_max_decoding_threads(container.context.get(), codec_background_workers());
-  require_heif(heif_context_read_from_memory_without_copy(
-                   container.context.get(), container.bytes.data(), container.bytes.size(), nullptr),
-               "read HDR gain-map HEIC");
-  heif_image_handle* raw_primary = nullptr;
-  require_heif(heif_context_get_primary_image_handle(container.context.get(), &raw_primary),
-               "get HDR gain-map HEIC primary image");
-  container.primary.reset(raw_primary);
-  container.gain_handle = open_gain_map_handle(
-      container.context.get(), container.primary.get(), container.probe.item_id);
-
-  container.graph = read_item_graph(container.context.get());
-  if (!container.graph.tone_map ||
-      container.graph.base != heif_image_handle_get_item_id(container.primary.get()) ||
-      container.graph.gain != container.probe.item_id) {
-    throw std::runtime_error("HEIC tmap/base/gain item relationship is inconsistent");
-  }
-  const auto raw_metadata = item_data(container.context.get(), container.graph.tone_map);
-  container.metadata = parse_heif_tmap_metadata(raw_metadata);
-  container.base_color = read_heif_base_color_optional(container.primary.get());
-  container.storage_width = static_cast<uint32_t>(heif_image_handle_get_ispe_width(container.primary.get()));
-  container.storage_height = static_cast<uint32_t>(heif_image_handle_get_ispe_height(container.primary.get()));
-  if (!container.storage_width || !container.storage_height) {
-    container.storage_width = static_cast<uint32_t>(heif_image_handle_get_width(container.primary.get()));
-    container.storage_height = static_cast<uint32_t>(heif_image_handle_get_height(container.primary.get()));
-  }
-  std::vector<uint8_t> exif;
-  std::vector<uint8_t> xmp;
-  load_heif_gainmap_metadata(container.context.get(), container.primary.get(), exif, xmp);
-  populate_heif_gainmap_info(container.info, path, container.probe, container.graph,
-                             container.metadata, container.base_color,
-                             container.context.get(), container.primary.get(),
-                             container.storage_width, container.storage_height,
-                             container.probe.width, container.probe.height, exif, xmp);
-  container.info.exif_present = !exif.empty();
-  container.info.xmp_present = !xmp.empty();
-  container.parse_ms = elapsed_ms(parse_start);
-  return container;
 }
 
 HeifOptionsPtr make_heif_decode_options(const heif_image_handle* handle,
@@ -856,6 +968,118 @@ HeifOptionsPtr make_heif_decode_options(const heif_image_handle* handle,
     return user && static_cast<std::atomic_bool*>(user)->load() ? 1 : 0;
   };
   return options;
+}
+
+uint32_t resolve_heif_gainmap_raster_channels(const std::vector<uint8_t>& bytes,
+                                              heif_item_id gain_item_id,
+                                              const heif_image_handle* gain_handle,
+                                              const IsoGainMapMetadata& metadata) {
+  if (metadata.multichannel) return 3u;
+  if (const auto pixi_channels = read_heif_item_pixi_channels(bytes, gain_item_id)) {
+    return *pixi_channels == 1u ? 1u : 3u;
+  }
+  heif_colorspace preferred_cs = heif_colorspace_undefined;
+  heif_chroma preferred_chroma = heif_chroma_undefined;
+  if (heif_image_handle_get_preferred_decoding_colorspace(
+          gain_handle, &preferred_cs, &preferred_chroma).code == heif_error_Ok) {
+    return preferred_cs == heif_colorspace_monochrome ? 1u : 3u;
+  }
+  return 1u;
+}
+
+struct LoadedHeifContainer {
+  GainMapAuxiliaryProbe probe;
+  std::vector<uint8_t> bytes;
+  HeifContextPtr context;
+  HeifHandlePtr primary;
+  HeifHandlePtr gain_handle;
+  std::optional<OppoJxrsInfo> oppo_jxrs;
+  ItemGraph graph;
+  IsoGainMapMetadata metadata;
+  uint32_t raster_channels = 1u;
+  ResolvedHeifBaseColor base_color;
+  SourceInfo info;
+  uint32_t storage_width = 0;
+  uint32_t storage_height = 0;
+  double parse_ms = 0.0;
+};
+
+LoadedHeifContainer open_heif_gainmap_container(const std::filesystem::path& path,
+                                                std::atomic_bool* cancel) {
+  if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
+  const auto parse_start = Clock::now();
+  LoadedHeifContainer container;
+  container.probe = probe_heif_gainmap(path);
+  if (!container.probe.detected) {
+    throw std::runtime_error("HEIC HDR gain map was not found");
+  }
+  container.bytes = read_file(path);
+  container.context.reset(heif_context_alloc());
+  if (!container.context) throw std::bad_alloc();
+  heif_context_set_max_decoding_threads(container.context.get(), codec_background_workers());
+  require_heif(heif_context_read_from_memory_without_copy(
+                   container.context.get(), container.bytes.data(), container.bytes.size(), nullptr),
+               "read HDR gain-map HEIC");
+  heif_image_handle* raw_primary = nullptr;
+  require_heif(heif_context_get_primary_image_handle(container.context.get(), &raw_primary),
+               "get HDR gain-map HEIC primary image");
+  container.primary.reset(raw_primary);
+  const heif_item_id primary_id = heif_image_handle_get_item_id(container.primary.get());
+
+  container.graph = read_item_graph(container.context.get());
+  if (container.probe.item_id != 0u &&
+      container.graph.tone_map &&
+      container.graph.base == primary_id &&
+      container.graph.gain == container.probe.item_id) {
+    container.gain_handle = open_gain_map_handle(
+        container.context.get(), container.primary.get(), container.probe.item_id);
+    const auto raw_metadata = item_data(container.context.get(), container.graph.tone_map);
+    container.metadata = parse_heif_tmap_metadata(raw_metadata);
+    container.raster_channels = resolve_heif_gainmap_raster_channels(
+        container.bytes, container.graph.gain, container.gain_handle.get(),
+        container.metadata);
+  } else if (auto oppo = parse_oppo_jxrs_heic(container.bytes)) {
+    container.oppo_jxrs = std::move(oppo);
+    container.metadata = container.oppo_jxrs->metadata;
+    container.raster_channels = container.oppo_jxrs->gainmap_channels == 3u ? 3u : 1u;
+  } else {
+    throw std::runtime_error("HEIC tmap/base/gain item relationship is inconsistent");
+  }
+
+  container.base_color = read_heif_base_color_optional(container.primary.get());
+  container.storage_width = static_cast<uint32_t>(heif_image_handle_get_ispe_width(container.primary.get()));
+  container.storage_height = static_cast<uint32_t>(heif_image_handle_get_ispe_height(container.primary.get()));
+  if (!container.storage_width || !container.storage_height) {
+    container.storage_width = static_cast<uint32_t>(heif_image_handle_get_width(container.primary.get()));
+    container.storage_height = static_cast<uint32_t>(heif_image_handle_get_height(container.primary.get()));
+  }
+  std::vector<uint8_t> exif;
+  std::vector<uint8_t> xmp;
+  load_heif_gainmap_metadata(container.context.get(), container.primary.get(), exif, xmp);
+  populate_heif_gainmap_info(container.info, path, container.probe, primary_id, container.graph,
+                             container.oppo_jxrs.has_value(),
+                             container.metadata, container.raster_channels,
+                             container.base_color,
+                             container.context.get(), container.primary.get(),
+                             container.storage_width, container.storage_height,
+                             container.probe.width, container.probe.height, exif, xmp);
+  container.info.exif_present = !exif.empty();
+  container.info.xmp_present = !xmp.empty();
+  container.parse_ms = elapsed_ms(parse_start);
+  return container;
+}
+
+void update_gainmap_geometry(SourceInfo& info, uint32_t out_width, uint32_t out_height,
+                             uint32_t map_channels) {
+  info.gain_map_channels = map_channels;
+  info.gain_map_width = info.original_orientation >= 5 ? out_height : out_width;
+  info.gain_map_height = info.original_orientation >= 5 ? out_width : out_height;
+  if (info.gain_map_width) {
+    info.gain_map_scale_x = info.base_width / static_cast<double>(info.gain_map_width);
+  }
+  if (info.gain_map_height) {
+    info.gain_map_scale_y = info.base_height / static_cast<double>(info.gain_map_height);
+  }
 }
 
 void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
@@ -918,7 +1142,7 @@ void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
     throw std::runtime_error("HEIC gain-map decode plane is invalid");
   }
   const uint32_t map_max = map_bits > 0 && map_bits < 16 ? (1u << map_bits) - 1u : 65535u;
-  out_pixels.resize(static_cast<size_t>(out_width) * out_height * map_channels);
+  out_pixels.resize(checked_gainmap_samples(out_width, out_height, map_channels));
   for (uint32_t y = 0; y < out_height; ++y) {
     const uint8_t* row8 = map_plane + static_cast<size_t>(y) * map_stride;
     const auto* row16 = reinterpret_cast<const uint16_t*>(row8);
@@ -938,15 +1162,32 @@ void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
       }
     }
   }
-  info.gain_map_channels = map_channels;
-  info.gain_map_width = info.original_orientation >= 5 ? out_height : out_width;
-  info.gain_map_height = info.original_orientation >= 5 ? out_width : out_height;
-  if (info.gain_map_width) {
-    info.gain_map_scale_x = info.base_width / static_cast<double>(info.gain_map_width);
+  update_gainmap_geometry(info, out_width, out_height, map_channels);
+}
+
+void decode_container_gainmap_pixels(const LoadedHeifContainer& container,
+                                     std::atomic_bool* cancel,
+                                     SourceInfo& info,
+                                     uint32_t& out_width,
+                                     uint32_t& out_height,
+                                     std::vector<uint16_t>& out_pixels) {
+  if (container.oppo_jxrs) {
+    const OppoJxrsInfo& oppo = *container.oppo_jxrs;
+    out_pixels = decode_jpeg_rgb16(
+        container.bytes.data() + oppo.gainmap_offset, oppo.gainmap_length,
+        out_width, out_height, cancel);
+    const uint32_t map_channels = container.raster_channels == 3u ? 3u : 1u;
+    if (map_channels == 1u) {
+      std::vector<uint16_t> mono(static_cast<size_t>(out_width) * out_height);
+      for (size_t i = 0; i < mono.size(); ++i) mono[i] = out_pixels[i * 3u];
+      out_pixels = std::move(mono);
+    }
+    update_gainmap_geometry(info, out_width, out_height, map_channels);
+    return;
   }
-  if (info.gain_map_height) {
-    info.gain_map_scale_y = info.base_height / static_cast<double>(info.gain_map_height);
-  }
+  decode_heif_gainmap_planes(
+      container.gain_handle.get(), container.raster_channels == 3u, cancel,
+      info, out_width, out_height, out_pixels);
 }
 
 GainMapAsset extract_heif_gainmap_asset(
@@ -971,6 +1212,7 @@ GainMapAsset extract_heif_gainmap_asset(
   asset.container_parse_ms = container.parse_ms;
 
   const auto base_decode_start = Clock::now();
+  const size_t base_samples = checked_gainmap_samples(asset.storage_width, asset.storage_height, 3u);
   auto base_options = make_heif_decode_options(container.primary.get(), cancel);
   heif_image* raw_base = nullptr;
   require_heif(heif_decode_image(container.primary.get(), &raw_base, heif_colorspace_RGB,
@@ -983,7 +1225,7 @@ GainMapAsset extract_heif_gainmap_asset(
   if (!base_plane || base_stride < static_cast<int>(asset.storage_width * 6u)) {
     throw std::runtime_error("HEIC SDR base decode plane is invalid");
   }
-  asset.base_rgb16.resize(static_cast<size_t>(asset.storage_width) * asset.storage_height * 3u);
+  asset.base_rgb16.resize(base_samples);
   const int decoded_base_bits = heif_image_get_bits_per_pixel_range(
       base.get(), heif_channel_interleaved);
   if (decoded_base_bits <= 0 || decoded_base_bits > 16) {
@@ -1006,9 +1248,9 @@ GainMapAsset extract_heif_gainmap_asset(
   asset.base_decode_ms = elapsed_ms(base_decode_start);
 
   const auto map_decode_start = Clock::now();
-  decode_heif_gainmap_planes(
-      container.gain_handle.get(), container.metadata.multichannel, cancel,
-      asset.info, asset.map_storage_width, asset.map_storage_height, asset.gain_map_rgb16);
+  decode_container_gainmap_pixels(
+      container, cancel, asset.info, asset.map_storage_width, asset.map_storage_height,
+      asset.gain_map_rgb16);
   asset.gain_map_decode_ms = elapsed_ms(map_decode_start);
   return asset;
 }
@@ -1236,20 +1478,37 @@ ReconstructedHdr reconstruct_heif_gainmap(
 }
 
 GainMapRaster extract_heif_gainmap(const std::filesystem::path& path,
-                                   std::atomic_bool* cancel) {
+                                   std::atomic_bool* cancel, bool decode_pixels) {
   const auto begin = Clock::now();
   auto container = open_heif_gainmap_container(path, cancel);
+  if (!decode_pixels && container.oppo_jxrs) {
+    check_gainmap_cancel(cancel);
+    const auto& oppo = *container.oppo_jxrs;
+    GainMapRaster result;
+    result.info = std::move(container.info);
+    result.width = oppo.gainmap_width;
+    result.height = oppo.gainmap_height;
+    result.channels = oppo.gainmap_channels;
+    result.bit_depth = oppo.gainmap_bit_depth;
+    result.encoding = "OPPO jxrs embedded JPEG gain-map image";
+    const auto* bytes = container.bytes.data() + oppo.gainmap_offset;
+    result.original_bytes.assign(bytes, bytes + oppo.gainmap_length);
+    result.original_extension = result.info.gain_map_default_export_extension;
+    result.decode_ms = elapsed_ms(begin);
+    return result;
+  }
   uint32_t width = 0;
   uint32_t height = 0;
   std::vector<uint16_t> map;
-  decode_heif_gainmap_planes(
-      container.gain_handle.get(), container.metadata.multichannel, cancel,
-      container.info, width, height, map);
+  decode_container_gainmap_pixels(
+      container, cancel, container.info, width, height, map);
   const uint32_t channels = container.info.gain_map_channels == 3u ? 3u : 1u;
   auto info = std::move(container.info);
-  const char* encoding = info.gain_map_family == "apple-auxiliary-tmap"
-      ? "Apple auxiliary HDR gain-map image"
-      : "HEIC ISO tmap gain-map image";
+  const char* encoding = info.gain_map_family == "oppo-jxrs-heic"
+      ? "OPPO jxrs embedded JPEG gain-map image"
+      : (info.gain_map_family == "apple-auxiliary-tmap"
+             ? "Apple auxiliary HDR gain-map image"
+             : "HEIC ISO tmap gain-map image");
   auto result = make_raster(std::move(info), width, height, channels, std::move(map),
                             encoding, cancel);
   normalize_gainmap_orientation(result, result.info.original_orientation);

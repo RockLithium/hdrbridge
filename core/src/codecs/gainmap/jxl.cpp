@@ -236,6 +236,7 @@ SourceInfo describe_jxl_gainmap(const std::filesystem::path& path, const IsoGain
   SourceInfo info;
   info.path = path; info.format = "JPEG XL"; info.container_brand = "JXL / jhgm";
   info.asset_kind = "gain-map-hdr"; info.gain_map_present = true;
+  info.gain_map_default_export_extension = ".jxl";
   info.gain_map_family = "iso-jxl-jhgm";
   info.codec = "JPEG XL SDR base + JPEG XL gain map + jhgm";
   info.profile = "ISO 21496-1 gain-map HDR reconstruction";

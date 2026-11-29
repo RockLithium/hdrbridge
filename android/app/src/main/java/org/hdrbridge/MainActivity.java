@@ -1227,7 +1227,7 @@ public class MainActivity extends Activity {
               prefs.edit().putString("options_" + value.format, value.save().toString()).apply();
             } else {
               task.options = value.copy();
-              task.filename = value.filename(task.source.name);
+              task.filename = value.filename(task.source.name, task.source.gainMapExtension());
               task.status = "Ready";
               task.progress = 0;
               task.detail = "";

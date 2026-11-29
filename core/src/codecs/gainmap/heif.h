@@ -12,6 +12,6 @@ ReconstructedHdr reconstruct_heif_gainmap(
     const std::filesystem::path& path,
     std::atomic_bool* cancel = nullptr);
 GainMapRaster extract_heif_gainmap(const std::filesystem::path& path,
-                                   std::atomic_bool* cancel);
+                                   std::atomic_bool* cancel, bool decode_pixels = true);
 
 }  // namespace hdrbridge::gainmap

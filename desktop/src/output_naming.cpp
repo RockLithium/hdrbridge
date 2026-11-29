@@ -61,8 +61,10 @@ std::filesystem::path resolve_output_path(const NamingRequest& request) {
       request.base_name.empty() ? request.source.stem().wstring() : request.base_name,
       "base name", false);
   const std::wstring suffix = validate_component(request.suffix, "suffix", true);
-  const std::wstring extension = extension_for_mode(
-      request.mode, request.gainmap_export_format, request.source);
+  const std::wstring extension = request.mode == L"gainmap-extract" &&
+      request.gainmap_export_format == L"original" && !request.gainmap_default_export_extension.empty()
+      ? request.gainmap_default_export_extension
+      : extension_for_mode(request.mode, request.gainmap_export_format, request.source);
   auto candidate = folder / (base + suffix + extension);
   const auto normalized_source = std::filesystem::absolute(request.source).lexically_normal();
   const auto normalized_candidate = std::filesystem::absolute(candidate).lexically_normal();

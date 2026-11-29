@@ -105,6 +105,7 @@ SourceInfo source_info(const std::filesystem::path& path,
   info.container_brand = "avif/tmap";
   info.asset_kind = "gain-map-hdr";
   info.gain_map_present = true;
+  info.gain_map_default_export_extension = ".png";
   info.gain_map_family = "adobe-iso-tmap";
   info.base_item_id = graph.base;
   info.gain_map_item_id = graph.gain;
@@ -312,7 +313,7 @@ ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
   output.independent_formula_max_error =
       independent_formula_check(decoder->image, decoder->image->gainMap, *rgb);
   output.rec2020_pq_rgb.resize(
-      static_cast<size_t>(decoder->image->width) * decoder->image->height * 3u);
+      checked_gainmap_samples(decoder->image->width, decoder->image->height, 3u));
   for (uint32_t y = 0; y < decoder->image->height; ++y) {
     const auto* source = reinterpret_cast<const uint16_t*>(
         rgb->pixels + static_cast<size_t>(y) * rgb->rowBytes);
@@ -365,7 +366,7 @@ GainMapRaster extract_avif_gainmap(const std::filesystem::path& path,
                "decode AVIF gain-map RGB raster");
   const bool mono = image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400;
   const uint32_t channels = mono ? 1u : 3u;
-  std::vector<uint16_t> samples(static_cast<size_t>(image->width) * image->height * channels);
+  std::vector<uint16_t> samples(checked_gainmap_samples(image->width, image->height, channels));
   for (uint32_t y = 0; y < image->height; ++y) {
     check_gainmap_cancel(cancel);
     const auto* row = reinterpret_cast<const uint16_t*>(

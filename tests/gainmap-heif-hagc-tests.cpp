@@ -1,6 +1,8 @@
 #include "hdrbridge_core.h"
 #include "codecs/gainmap/heif.h"
+#include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/jpeg.h"
+#include "codecs/gainmap/jpeg_export.h"
 #include "codecs/gainmap/icc_description.h"
 #include "codecs/gainmap/iso_metadata.h"
 #include "color/hdr_transfer.h"
@@ -20,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1617,6 +1620,272 @@ void test_acr_rdf_seq_xmp_jpeg_without_iso_app2() {
           "ACR <rdf:Seq> XMP JPEG must support gain-map extraction");
 }
 
+void test_heif_single_meta_rgb_raster_vs_mono_ripple() {
+  UniqueTempDir temp_dir("hdrbridge-heif-channel-decoupling");
+  const auto encode_single_meta_heif = [&](const std::filesystem::path& path,
+                                           avifPixelFormat gm_format,
+                                           uint8_t y_val, uint8_t u_val, uint8_t v_val) {
+    constexpr uint32_t w = 32;
+    constexpr uint32_t h = 24;
+    AvifImgPtr base(avifImageCreate(w, h, 8, AVIF_PIXEL_FORMAT_YUV420));
+    require(base != nullptr, "allocate base AVIF image");
+    base->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+    base->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+    base->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601;
+    base->yuvRange = AVIF_RANGE_FULL;
+    require_avif(avifImageAllocatePlanes(base.get(), AVIF_PLANES_YUV), "allocate base YUV");
+    for (uint32_t r = 0; r < h; ++r) {
+      std::memset(base->yuvPlanes[AVIF_CHAN_Y] + r * base->yuvRowBytes[AVIF_CHAN_Y], 200u, w);
+    }
+    for (uint32_t r = 0; r < h / 2u; ++r) {
+      std::memset(base->yuvPlanes[AVIF_CHAN_U] + r * base->yuvRowBytes[AVIF_CHAN_U], 128u, w / 2u);
+      std::memset(base->yuvPlanes[AVIF_CHAN_V] + r * base->yuvRowBytes[AVIF_CHAN_V], 128u, w / 2u);
+    }
+
+    AvifGainPtr gain(avifGainMapCreate());
+    require(gain != nullptr, "allocate gain map");
+    gain->image = avifImageCreate(16, 12, 8, gm_format);
+    require(gain->image != nullptr, "allocate gain image");
+    gain->image->matrixCoefficients = gm_format == AVIF_PIXEL_FORMAT_YUV400
+        ? AVIF_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL
+        : AVIF_MATRIX_COEFFICIENTS_BT601;
+    gain->image->yuvRange = AVIF_RANGE_FULL;
+    require_avif(avifImageAllocatePlanes(gain->image, AVIF_PLANES_YUV), "allocate gain YUV");
+    for (uint32_t r = 0; r < 12u; ++r) {
+      std::memset(gain->image->yuvPlanes[AVIF_CHAN_Y] + r * gain->image->yuvRowBytes[AVIF_CHAN_Y],
+                  y_val, 16u);
+    }
+    if (gm_format != AVIF_PIXEL_FORMAT_YUV400) {
+      for (uint32_t r = 0; r < 6u; ++r) {
+        std::memset(gain->image->yuvPlanes[AVIF_CHAN_U] + r * gain->image->yuvRowBytes[AVIF_CHAN_U],
+                    u_val, 8u);
+        std::memset(gain->image->yuvPlanes[AVIF_CHAN_V] + r * gain->image->yuvRowBytes[AVIF_CHAN_V],
+                    v_val, 8u);
+      }
+    }
+    gain->useBaseColorSpace = AVIF_TRUE;
+    gain->altColorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+    gain->altTransferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SMPTE2084;
+    gain->altMatrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT709;
+    gain->altYUVRange = AVIF_RANGE_FULL;
+    gain->baseHdrHeadroom = {0, 1};
+    gain->alternateHdrHeadroom = {2, 1};
+    for (int c = 0; c < 3; ++c) {
+      gain->gainMapMin[c] = {0, 1};
+      gain->gainMapMax[c] = {2, 1};
+      gain->gainMapGamma[c] = {1, 1};
+      gain->baseOffset[c] = {0, 1};
+      gain->alternateOffset[c] = {0, 1};
+    }
+    base->gainMap = gain.release();
+
+    AvifEncPtr encoder(avifEncoderCreate());
+    require(encoder != nullptr, "allocate encoder");
+    encoder->speed = 9;
+    encoder->quality = encoder->qualityGainMap = 100;
+    avifRWData encoded = AVIF_DATA_EMPTY;
+    require_avif(avifEncoderWrite(encoder.get(), base.get(), &encoded), "encode YUV tmap");
+    write_binary_file(path, std::vector<uint8_t>(encoded.data, encoded.data + encoded.size));
+    avifRWDataFree(&encoded);
+  };
+
+  // Subtle chroma in YUV420 (pixi=3) with single-channel tmap metadata must still resolve as 3ch RGB.
+  const auto rgb_raster_path = temp_dir.path / "single-meta-subtle-rgb-raster.heif";
+  encode_single_meta_heif(rgb_raster_path, AVIF_PIXEL_FORMAT_YUV420, 128u, 124u, 132u);
+  const auto rgb_info = hdrbridge::inspect(rgb_raster_path);
+  require(rgb_info.gain_map_channels == 3u &&
+              rgb_info.pixel_format == "HEVC SDR base + RGB gain map",
+          "Single-metadata HEIF with 3-channel YUV420 gain map must inspect as 3 channels");
+  const auto rgb_extract = hdrbridge::gainmap::extract_heif_gainmap(rgb_raster_path, nullptr);
+  require(rgb_extract.channels == 3u &&
+              (rgb_extract.rgb16[0] != rgb_extract.rgb16[1] ||
+               rgb_extract.rgb16[1] != rgb_extract.rgb16[2]),
+          "Single-metadata HEIF with subtle chroma YUV420 gain map must preserve RGB channel differences");
+  const auto rgb_hdr = hdrbridge::gainmap::reconstruct_heif_gainmap(rgb_raster_path);
+  const auto nits = sample_nits_at(rgb_hdr, 16, 12);
+  require(nits[0] != nits[1] || nits[1] != nits[2],
+          "Single-metadata HEIF reconstruction must preserve subtle chromatic gain differences");
+
+  // True 1-channel YUV400 (pixi=1) stays 1ch monochrome.
+  const auto mono_path = temp_dir.path / "single-meta-yuv400-mono.heif";
+  encode_single_meta_heif(mono_path, AVIF_PIXEL_FORMAT_YUV400, 180u, 128u, 128u);
+  const auto mono_info = hdrbridge::inspect(mono_path);
+  require(mono_info.gain_map_channels == 1u &&
+              mono_info.pixel_format == "HEVC SDR base + monochrome gain map",
+          "Single-metadata HEIF with YUV400 gain map must remain monochrome");
+  const auto mono_extract = hdrbridge::gainmap::extract_heif_gainmap(mono_path, nullptr);
+  require(mono_extract.channels == 1u,
+          "YUV400 HEIF gain-map extract must remain 1 channel");
+}
+
+void test_oppo_jxrs_heic_trailer() {
+  using hdrbridge::gainmap::detail::checked_gainmap_samples;
+  require(checked_gainmap_samples(16u, 12u, 3u) == 576u, "valid gain-map raster size");
+  bool oversized_rejected = false;
+  try {
+    const auto largest = std::numeric_limits<uint32_t>::max();
+    (void)checked_gainmap_samples(largest, largest, 3u);
+  } catch (const std::runtime_error&) {
+    oversized_rejected = true;
+  }
+  require(oversized_rejected, "oversized gain-map raster must fail before allocation");
+  UniqueTempDir temp_dir("hdrbridge-oppo-jxrs-heic");
+  constexpr uint32_t w = 32;
+  constexpr uint32_t h = 24;
+  AvifImgPtr base(avifImageCreate(w, h, 8, AVIF_PIXEL_FORMAT_YUV444));
+  require(base != nullptr, "allocate SDR HEIC base");
+  base->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+  base->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+  base->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601;
+  base->yuvRange = AVIF_RANGE_FULL;
+  require_avif(avifImageAllocatePlanes(base.get(), AVIF_PLANES_YUV), "allocate SDR planes");
+  for (uint32_t r = 0; r < h; ++r) {
+    std::memset(base->yuvPlanes[AVIF_CHAN_Y] + r * base->yuvRowBytes[AVIF_CHAN_Y], 220u, w);
+    std::memset(base->yuvPlanes[AVIF_CHAN_U] + r * base->yuvRowBytes[AVIF_CHAN_U], 128u, w);
+    std::memset(base->yuvPlanes[AVIF_CHAN_V] + r * base->yuvRowBytes[AVIF_CHAN_V], 128u, w);
+  }
+  AvifEncPtr encoder(avifEncoderCreate());
+  require(encoder != nullptr, "allocate SDR encoder");
+  encoder->speed = 9;
+  encoder->quality = 95;
+  avifRWData encoded = AVIF_DATA_EMPTY;
+  require_avif(avifEncoderWrite(encoder.get(), base.get(), &encoded), "encode SDR container");
+  std::vector<uint8_t> sdr_bytes(encoded.data, encoded.data + encoded.size);
+  avifRWDataFree(&encoded);
+
+  hdrbridge::gainmap::GainMapRaster gm_raster;
+  gm_raster.width = 16;
+  gm_raster.height = 12;
+  gm_raster.channels = 3;
+  gm_raster.rgb16.resize(static_cast<size_t>(16u) * 12u * 3u);
+  for (size_t i = 0; i < 16u * 12u; ++i) {
+    gm_raster.rgb16[i * 3u] = 65535u;
+    gm_raster.rgb16[i * 3u + 1u] = 32768u;
+    gm_raster.rgb16[i * 3u + 2u] = 16384u;
+  }
+  const auto gm_jpeg = hdrbridge::detail::encode_gainmap_jpeg(gm_raster, 0, 95);
+
+  std::array<float, 20> info_floats{
+      1.0f,
+      1.0f, 1.0f, 1.0f,
+      4.92610836f, 4.92610836f, 4.92610836f,
+      1.0f, 1.0f, 1.0f,
+      0.0f, 0.0f, 0.0f,
+      0.0f, 0.0f, 0.0f,
+      1.0f, 4.92610836f, 4.92610836f, 0.0f,
+  };
+  std::vector<uint8_t> info_bytes(80u);
+  for (size_t i = 0; i < info_floats.size(); ++i) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &info_floats[i], sizeof(bits));
+    info_bytes[i * 4u] = static_cast<uint8_t>(bits & 0xffu);
+    info_bytes[i * 4u + 1u] = static_cast<uint8_t>((bits >> 8) & 0xffu);
+    info_bytes[i * 4u + 2u] = static_cast<uint8_t>((bits >> 16) & 0xffu);
+    info_bytes[i * 4u + 3u] = static_cast<uint8_t>((bits >> 24) & 0xffu);
+  }
+
+  auto build_jxrs_file = [&](size_t json_info_off, size_t json_info_len,
+                             size_t json_data_off, uint32_t version = 1u,
+                             const std::vector<uint8_t>* custom_info = nullptr) {
+    std::vector<uint8_t> out = sdr_bytes;
+    const size_t data_pos = out.size();
+    out.insert(out.end(), gm_jpeg.begin(), gm_jpeg.end());
+    const size_t info_pos = out.size();
+    const auto& active_info = custom_info ? *custom_info : info_bytes;
+    out.insert(out.end(), active_info.begin(), active_info.end());
+    const size_t json_start = out.size();
+    const size_t actual_data_off = json_start - data_pos;
+    const size_t actual_info_off = json_start - info_pos;
+    const std::string json_str =
+        "[{\"length\":" + std::to_string(json_data_off ? json_data_off : gm_jpeg.size()) +
+        ",\"name\":\"local.uhdr.gainmap.data\",\"offset\":" +
+        std::to_string(json_data_off ? json_data_off : actual_data_off) +
+        ",\"version\":" + std::to_string(version) +
+        "},{\"length\":" + std::to_string(json_info_len) +
+        ",\"name\":\"local.uhdr.gainmap.info\",\"offset\":" +
+        std::to_string(json_info_off ? json_info_off : actual_info_off) +
+        ",\"version\":" + std::to_string(version) + "}]";
+    out.insert(out.end(), json_str.begin(), json_str.end());
+    out.push_back(0u);
+    const size_t tail_len = out.size() - json_start + 8u;
+    out.insert(out.end(), {'j', 'x', 'r', 's'});
+    out.push_back(static_cast<uint8_t>(tail_len & 0xffu));
+    out.push_back(static_cast<uint8_t>((tail_len >> 8) & 0xffu));
+    out.push_back(static_cast<uint8_t>((tail_len >> 16) & 0xffu));
+    out.push_back(static_cast<uint8_t>((tail_len >> 24) & 0xffu));
+    return out;
+  };
+
+  const auto oppo_path = temp_dir.path / "oppo-jxrs.heic";
+  write_binary_file(oppo_path, build_jxrs_file(0u, 80u, 0u));
+  const auto info = hdrbridge::inspect(oppo_path);
+  require(info.asset_kind == "gain-map-hdr" && info.gain_map_family == "oppo-jxrs-heic" &&
+              info.gain_map_channels == 3u && info.gain_map_width == 16u &&
+              info.gain_map_height == 12u &&
+              std::abs(info.gain_map_max[0] - 2.300448) < 1e-3,
+          "OPPO jxrs HEIC inspect mismatch");
+
+  hdrbridge::ConversionOptions png_opts;
+  png_opts.mode = "png-pq16";
+  require(hdrbridge::convert(oppo_path, temp_dir.path / "oppo-pq.png", png_opts).verification.passed,
+          "OPPO jxrs HEIC conversion to PNG PQ16 failed");
+
+  hdrbridge::ConversionOptions extract_opts;
+  extract_opts.mode = "gainmap-extract";
+  extract_opts.gainmap_export_format = "original";
+  require(info.gain_map_default_export_extension == ".jpg",
+          "OPPO embedded JPEG must be reported as the original output format");
+  const auto wrong_extension = temp_dir.path / "oppo-mislabeled.png";
+  bool wrong_extension_rejected = false;
+  try {
+    (void)hdrbridge::convert(oppo_path, wrong_extension, extract_opts);
+  } catch (const std::runtime_error& error) {
+    wrong_extension_rejected = std::string(error.what()).find(".jpg extension") != std::string::npos;
+  }
+  require(wrong_extension_rejected && !std::filesystem::exists(wrong_extension),
+          "Original extraction must not write JPEG bytes to a PNG filename");
+  const auto extract_out = temp_dir.path / "oppo-gm.jpg";
+  const auto extract_res = hdrbridge::convert(oppo_path, extract_out, extract_opts);
+  require(extract_res.verification.passed && extract_res.verification.gain_map_channels == 3u,
+          "OPPO jxrs HEIC gain-map original extraction failed");
+  std::ifstream gm_file(extract_out, std::ios::binary);
+  const std::vector<uint8_t> extracted_bytes((std::istreambuf_iterator<char>(gm_file)),
+                                             std::istreambuf_iterator<char>());
+  require(extracted_bytes == gm_jpeg,
+          "OPPO jxrs HEIC original extracted JPEG must match embedded payload");
+
+  // Negative tests: truncated info and out-of-bounds offset fall back cleanly to non-HDR.
+  extract_opts.gainmap_export_format = "png";
+  require(hdrbridge::convert(oppo_path, temp_dir.path / "oppo-gm.png", extract_opts)
+              .verification.passed,
+          "Explicit PNG extraction from an embedded JPEG gain map");
+
+  const auto bad_info_path = temp_dir.path / "oppo-bad-info.heic";
+  write_binary_file(bad_info_path, build_jxrs_file(0u, 40u, 0u));
+  require(hdrbridge::inspect(bad_info_path).asset_kind == "non-HDR",
+          "OPPO jxrs with wrong info length must stay non-HDR");
+
+  const auto bad_off_path = temp_dir.path / "oppo-bad-offset.heic";
+  write_binary_file(bad_off_path, build_jxrs_file(9999999u, 80u, 0u));
+  require(hdrbridge::inspect(bad_off_path).asset_kind == "non-HDR",
+          "OPPO jxrs with out-of-bounds offset must stay non-HDR");
+
+  const auto bad_ver_path = temp_dir.path / "oppo-bad-version.heic";
+  write_binary_file(bad_ver_path, build_jxrs_file(0u, 80u, 0u, 99u));
+  require(hdrbridge::inspect(bad_ver_path).asset_kind == "non-HDR",
+          "OPPO jxrs with unsupported version must stay non-HDR");
+
+  auto equal_headroom_info = info_bytes;
+  // Overwrite vals[17] (hdrCapacityMax) with vals[16] (1.0f) so headroom range is zero.
+  std::memcpy(equal_headroom_info.data() + 17u * 4u,
+              equal_headroom_info.data() + 16u * 4u, 4u);
+  const auto equal_headroom_path = temp_dir.path / "oppo-equal-headroom.heic";
+  write_binary_file(equal_headroom_path,
+                    build_jxrs_file(0u, 80u, 0u, 1u, &equal_headroom_info));
+  require(hdrbridge::inspect(equal_headroom_path).asset_kind == "non-HDR",
+          "OPPO jxrs with zero headroom span must stay non-HDR");
+}
+
 }  // namespace
 
 int main() {
@@ -1637,6 +1906,8 @@ int main() {
     test_portrait_jpeg_swaps_gainmap_dimensions_and_scale();
     test_heif_unrecognized_icc_curve_keeps_unspecified_transfer();
     test_acr_rdf_seq_xmp_jpeg_without_iso_app2();
+    test_heif_single_meta_rgb_raster_vs_mono_ripple();
+    test_oppo_jxrs_heic_trailer();
     std::cout << "PASS gainmap-heif-hagc-tests\n";
     return 0;
   } catch (const std::exception& e) {

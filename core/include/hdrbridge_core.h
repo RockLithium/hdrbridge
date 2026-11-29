@@ -24,6 +24,7 @@ struct SourceInfo {
   std::string asset_kind = "non-HDR";
   bool gain_map_present = false;
   std::string gain_map_family;
+  std::string gain_map_default_export_extension;
   uint32_t base_item_id = 0;
   uint32_t gain_map_item_id = 0;
   uint32_t tone_map_item_id = 0;

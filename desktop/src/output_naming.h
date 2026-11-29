@@ -16,6 +16,7 @@ struct NamingRequest {
   std::wstring mode;
   std::wstring gainmap_export_format;
   CollisionPolicy collision = CollisionPolicy::auto_number;
+  std::wstring gainmap_default_export_extension;
 };
 
 std::wstring extension_for_mode(const std::wstring& mode,

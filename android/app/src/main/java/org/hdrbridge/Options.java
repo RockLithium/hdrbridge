@@ -220,6 +220,9 @@ final class Options {
     }
   }
   String filename(String source) {
+    return filename(source, "");
+  }
+  String filename(String source, String gainMapExtension) {
     int d = source.lastIndexOf('.');
     String base = d > 0 ? source.substring(0, d) : source;
     String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png", ".jpg"}[format];
@@ -233,6 +236,8 @@ final class Options {
         ext = ".tif";
       else if (extraction == 3)
         ext = ".jpg";
+      else if (!gainMapExtension.isEmpty())
+        ext = gainMapExtension;
       else {
         String x = d < 0 ? "" : source.substring(d).toLowerCase(java.util.Locale.ROOT);
         ext = (x.equals(".jpg") || x.equals(".jpeg") || x.equals(".jpe")) ? ".jpg"

@@ -34,6 +34,19 @@ int main() {
     return 1;
   }
 
+  request.mode = L"gainmap-extract";
+  request.gainmap_export_format = L"original";
+  request.gainmap_default_export_extension = L".jpg";
+  if (hdrbridge::desktop::resolve_output_path(request).extension() != L".jpg") {
+    std::cerr << "original gain-map extension from inspection was ignored\n";
+    return 1;
+  }
+  request.gainmap_export_format = L"png";
+  if (hdrbridge::desktop::resolve_output_path(request).extension() != L".png") {
+    std::cerr << "explicit gain-map format was not respected\n";
+    return 1;
+  }
+
   // Path resolution uses the requested directory policy for each source.
   request.base_name.clear();
   request.suffix.clear();

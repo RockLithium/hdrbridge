@@ -25,6 +25,7 @@ find_package(libheif CONFIG REQUIRED)
 find_package(libavif CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(PNG REQUIRED)
+find_package(JPEG REQUIRED)
 find_package(expat CONFIG REQUIRED)
 find_package(TIFF REQUIRED)
 find_package(lcms2 CONFIG REQUIRED)
@@ -47,7 +48,7 @@ set(UHDR_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(UHDR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(UHDR_BUILD_BENCHMARK OFF CACHE BOOL "" FORCE)
 set(UHDR_BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
-set(UHDR_BUILD_DEPS ON CACHE BOOL "" FORCE)
+set(UHDR_BUILD_DEPS OFF CACHE BOOL "" FORCE)
 set(UHDR_ENABLE_HEIF OFF CACHE BOOL "" FORCE)
 set(UHDR_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(UHDR_ENABLE_GLES OFF CACHE BOOL "" FORCE)
@@ -99,6 +100,7 @@ target_link_libraries(hdrbridge-web PRIVATE
   uhdr
   nlohmann_json::nlohmann_json
   PNG::PNG
+  JPEG::JPEG
   expat::expat
   TIFF::TIFF
   "${LZMA_LIBRARY}"

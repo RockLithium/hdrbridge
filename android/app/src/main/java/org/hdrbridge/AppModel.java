@@ -29,6 +29,9 @@ final class AppModel {
     final String name;
     File file;
     JSONObject info;
+    String gainMapExtension() {
+      return info == null ? "" : info.optString("gainMapDefaultExportExtension");
+    }
     String error = "";
     boolean selected = true, inspecting;
     Source(Uri u, String n) {
@@ -46,7 +49,7 @@ final class AppModel {
       source = s;
       options = o;
       folder = f;
-      filename = o.filename(s.name);
+      filename = o.filename(s.name, s.gainMapExtension());
     }
   }
   AppModel(Context c) {
@@ -186,6 +189,11 @@ final class AppModel {
         return;
       }
       int dot = t.filename.lastIndexOf('.');
+      String originalExtension = t.source.gainMapExtension();
+      if (t.options.format == 6 && t.options.extraction == 0 && !originalExtension.isEmpty()) {
+        t.filename = (dot < 0 ? t.filename : t.filename.substring(0, dot)) + originalExtension;
+        dot = t.filename.lastIndexOf('.');
+      }
       String extension = dot < 0 ? "" : t.filename.substring(dot);
       workspace = ConversionWorkspace.create(context.getCacheDir(), extension);
       output = workspace.output();

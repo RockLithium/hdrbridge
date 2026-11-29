@@ -53,20 +53,30 @@ ConversionResult convert_gainmap_extract(const std::filesystem::path& input,
     report(progress, 8, "Parsing Gain Map container and metadata");
     const auto decode_start = Clock::now();
     const bool request_original = options.gainmap_export_format == "original";
-    std::wstring input_extension = input.extension().wstring();
-    std::transform(input_extension.begin(), input_extension.end(), input_extension.begin(), std::towlower);
-    const bool exact_source = input_extension == L".jxl" || input_extension == L".jpg" ||
-                              input_extension == L".jpeg" || input_extension == L".jpe";
-    auto raster = gainmap::extract_gain_map(input, cancel, !(request_original && exact_source));
+    auto raster = gainmap::extract_gain_map(input, cancel, !request_original);
     const double decode_ms = elapsed_ms(decode_start);
     std::string format = options.gainmap_export_format;
     if (format != "original" && format != "png" && format != "tiff" && format != "jpeg") {
       throw std::runtime_error("unknown gain-map export format");
     }
     const bool exact_original = format == "original" && !raster.original_bytes.empty();
-    if (format == "original" && !exact_original) {
-      const auto ext = output.extension().wstring();
-      format = (ext == L".tif" || ext == L".tiff") ? "tiff" : "png";
+    if (request_original) {
+      auto extension = output.extension().wstring();
+      std::transform(extension.begin(), extension.end(), extension.begin(), std::towlower);
+      if (extension == L".jpeg" || extension == L".jpe") extension = L".jpg";
+      if (extension == L".tiff") extension = L".tif";
+      const auto& expected = raster.original_extension;
+      if (exact_original) {
+        if (extension != std::wstring(expected.begin(), expected.end())) {
+          throw std::runtime_error("Original Gain Map output requires the " + expected + " extension");
+        }
+      } else if (extension == L".tif") {
+        format = "tiff";
+      } else if (extension == L".png") {
+        format = "png";
+      } else {
+        throw std::runtime_error("Decoded Gain Map output requires a PNG or TIFF extension");
+      }
     }
     report(progress, 70, exact_original ? "Copying original Gain Map image" :
            "Writing decoded Gain Map image");
@@ -105,10 +115,10 @@ ConversionResult convert_gainmap_extract(const std::filesystem::path& input,
     verification.checks.push_back("Gain Map metadata parsed from source container");
     verification.checks.push_back(exact_original ? "Written original payload compared byte-for-byte" :
         "Written image bytes and header metadata checked");
-    verification.checks.push_back("Gain Map image decoded without HDR reconstruction");
+    if (!exact_original) verification.checks.push_back("Gain Map image decoded without HDR reconstruction");
     verification.checks.push_back(exact_original ?
         (raster.original_extension == ".jpg" ?
-         "Original JPEG scan data copied without re-encoding; parent-container metadata removed" :
+         "Original JPEG scan data copied without re-encoding" :
          "Original embedded Gain Map payload copied byte-for-byte") :
         (format == "jpeg" ? "Decoded Gain Map exported as 8-bit lossy JPEG" :
          "Decoded Gain Map samples exported losslessly"));

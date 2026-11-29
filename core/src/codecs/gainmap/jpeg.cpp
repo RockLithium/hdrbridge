@@ -22,10 +22,6 @@
 #include <string_view>
 #include <thread>
 
-#if defined(_WIN32) || defined(__ANDROID__)
-#include <jpeglib.h>
-#include <setjmp.h>
-#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
@@ -121,65 +117,6 @@ std::vector<uint8_t> standalone_gainmap_jpeg(const uint8_t* data, size_t size) {
   }
   throw std::runtime_error("gain-map JPEG ended before image data");
 }
-
-#if defined(_WIN32) || defined(__ANDROID__)
-std::vector<uint16_t> decode_jpeg_rgb16(const uint8_t* bytes, size_t size,
-                                        uint32_t& width, uint32_t& height,
-                                        std::atomic_bool* cancel) {
-  if (!bytes || size == 0 || size > std::numeric_limits<unsigned long>::max()) {
-    throw std::runtime_error("embedded gain-map JPEG is empty or too large");
-  }
-  struct ErrorManager {
-    jpeg_error_mgr base{};
-    jmp_buf jump{};
-    char message[JMSG_LENGTH_MAX]{};
-  } error;
-  jpeg_decompress_struct decoder{};
-  decoder.err = jpeg_std_error(&error.base);
-  error.base.error_exit = [](j_common_ptr common) {
-    auto* manager = reinterpret_cast<ErrorManager*>(common->err);
-    (*common->err->format_message)(common, manager->message);
-    longjmp(manager->jump, 1);
-  };
-  if (setjmp(error.jump)) {
-    jpeg_destroy_decompress(&decoder);
-    throw std::runtime_error(std::string("embedded gain-map JPEG decode failed: ") + error.message);
-  }
-  jpeg_create_decompress(&decoder);
-  jpeg_mem_src(&decoder, const_cast<unsigned char*>(bytes), static_cast<unsigned long>(size));
-  if (jpeg_read_header(&decoder, TRUE) != JPEG_HEADER_OK || !jpeg_start_decompress(&decoder)) {
-    jpeg_destroy_decompress(&decoder);
-    throw std::runtime_error("embedded gain-map JPEG header is invalid");
-  }
-  width = decoder.output_width;
-  height = decoder.output_height;
-  const int components = decoder.output_components;
-  if (!width || !height || (components != 1 && components != 3 && components != 4)) {
-    jpeg_destroy_decompress(&decoder);
-    throw std::runtime_error("embedded gain-map JPEG has an unsupported pixel layout");
-  }
-  std::vector<uint8_t> row(static_cast<size_t>(width) * components);
-  std::vector<uint16_t> samples(static_cast<size_t>(width) * height * 3u);
-  while (decoder.output_scanline < decoder.output_height) {
-    check_gainmap_cancel(cancel);
-    JSAMPROW row_ptr = row.data();
-    jpeg_read_scanlines(&decoder, &row_ptr, 1);
-    const uint32_t y = decoder.output_scanline - 1u;
-    for (uint32_t x = 0; x < width; ++x) {
-      const uint8_t value_r = row[static_cast<size_t>(x) * components];
-      const uint8_t value_g = components == 1 ? value_r : row[static_cast<size_t>(x) * components + 1u];
-      const uint8_t value_b = components == 1 ? value_r : row[static_cast<size_t>(x) * components + 2u];
-      const size_t p = (static_cast<size_t>(y) * width + x) * 3u;
-      samples[p] = static_cast<uint16_t>(value_r) * 257u;
-      samples[p + 1u] = static_cast<uint16_t>(value_g) * 257u;
-      samples[p + 2u] = static_cast<uint16_t>(value_b) * 257u;
-    }
-  }
-  jpeg_finish_decompress(&decoder);
-  jpeg_destroy_decompress(&decoder);
-  return samples;
-}
-#endif
 
 bool jpeg_has_mpf_app2(const uint8_t* data, size_t size) {
   if (!data || size < 4 || data[0] != 0xff || data[1] != 0xd8) return false;
@@ -1011,6 +948,7 @@ void populate_jpeg_gainmap_source_info(
   info.container_brand = "JPEG/MPF";
   info.asset_kind = "gain-map-hdr";
   info.gain_map_present = true;
+  info.gain_map_default_export_extension = ".jpg";
   info.gain_map_family = is_apple ? "apple-mpf-iso" :
       (source_has_iso_app2 ? "iso-ultrahdr-jpeg" : "adobe-hdrgm-xmp");
   if (is_apple) {
@@ -1413,7 +1351,7 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
   decoded.timings.decode_ms = elapsed_ms(decode_start);
 
   const auto reconstruction_start = Clock::now();
-  decoded.rgb.resize(static_cast<size_t>(image->w) * image->h * 3u);
+  decoded.rgb.resize(checked_gainmap_samples(image->w, image->h, 3u));
   const auto* pixels = static_cast<const uint16_t*>(image->planes[UHDR_PLANE_PACKED]);
   const uint32_t worker_count = std::min<uint32_t>(codec_worker_count(), image->h);
   std::atomic<uint32_t> next_row{0};

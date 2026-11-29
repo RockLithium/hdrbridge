@@ -8,7 +8,7 @@ Inspector data is read from the source container. The canonical HDR working rast
 |---|---|
 | HEIF/HIF direct HDR | HEVC bit depth/chroma, native NCLX CICP/range and embedded ICC as separate signals, resolved color, Exif/XMP items, `irot`/`imir` and Exif Orientation |
 | Panasonic HSP | HSP container, HEVC bit depth/chroma, HEVC SPS VUI or HSP BT.2020 HLG default fallback, Exif/GPS, XMP and IFD0 Orientation |
-| HEIF/HEIC gain map | SDR base, auxiliary and `tmap` item relationships, Exif/XMP, base ICC/NCLX, `tmap` color profile, `HAGC` or legacy `lumi` reference white and ISO gain-map metadata |
+| HEIF/HEIC gain map | SDR base, auxiliary/`tmap` or trailing `jxrs` gain-map relationships, actual map channels, Exif/XMP, base ICC/NCLX, `tmap` color profile, `HAGC`/`lumi` reference white and gain-map metadata |
 | AVIF gain map | Base, map and `tmap` item relationships, Exif/XMP, base and alternate color signaling and ISO gain-map metadata |
 | JPEG / Ultra HDR / Adobe XMP / Apple JPEG | base SOF and MPF/gain-map JPEG independently; APP1 Exif/XMP, APP2 ICC, Orientation, Adobe gain-map XMP and ISO gain-map metadata |
 | JPEG XL | integer representation, native structured color or actual embedded ICC, Exif and `xml ` boxes for direct and gain-map inputs, codestream Orientation; native color is labeled `CICP equivalent` |

@@ -54,6 +54,7 @@ static json source_json(const SourceInfo& i) {
                              {"representation", i.asset_kind}};
   if (i.gain_map_present) {
     result["gainMapFamily"] = i.gain_map_family;
+    result["gainMapDefaultExportExtension"] = i.gain_map_default_export_extension;
     if (i.base_item_id || i.gain_map_item_id || i.tone_map_item_id) {
       result["gainMapItems"] = {{"base", i.base_item_id}, {"gainMap", i.gain_map_item_id},
                                 {"toneMap", i.tone_map_item_id}};

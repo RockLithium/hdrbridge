@@ -129,6 +129,7 @@ TiffPtr read_tiff_gainmap_container(const std::filesystem::path& path,
   info.container_brand = "TIFF/SubIFD";
   info.asset_kind = "gain-map-hdr";
   info.gain_map_present = true;
+  info.gain_map_default_export_extension = ".tif";
   info.gain_map_family = "adobe-iso-tiff";
   info.codec = "RGB16 base + RGB16 ISO gain map SubIFD";
   info.profile = "ISO 21496-1 gain-map HDR reconstruction";
@@ -227,7 +228,7 @@ TiffPtr read_tiff_gainmap_container(const std::filesystem::path& path,
 
 void read_tiff_subifd_scanlines(TIFF* tiff, uint32_t map_width, uint32_t map_height,
                                 std::vector<uint16_t>& map, std::atomic_bool* cancel) {
-  map.resize(static_cast<size_t>(map_width) * map_height * 3u);
+  map.resize(checked_gainmap_samples(map_width, map_height, 3u));
   for (uint32_t y = 0; y < map_height; ++y) {
     if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
     if (TIFFReadScanline(tiff, map.data() + static_cast<size_t>(y) * map_width * 3u, y, 0) < 0) {
@@ -280,7 +281,7 @@ TiffGainMapData read_tiff_for_hdr_reconstruction(const std::filesystem::path& pa
       ? result.info.height : result.info.width;
   const uint32_t height = result.info.original_orientation >= 5
       ? result.info.width : result.info.height;
-  result.base.resize(static_cast<size_t>(width) * height * 3u);
+  result.base.resize(checked_gainmap_samples(width, height, 3u));
   for (uint32_t y = 0; y < height; ++y) {
     if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
     if (TIFFReadScanline(tiff.get(), result.base.data() + static_cast<size_t>(y) * width * 3u, y, 0) < 0) {

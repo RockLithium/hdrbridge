@@ -30,6 +30,15 @@ public class OptionsTest {
   }
 
   @Test
+  public void originalGainMapFilenameUsesInspectedExtension() {
+    Options options = Options.defaults(6);
+    assertTrue(options.filename("source.heic", ".jpg").endsWith(".jpg"));
+    assertTrue(options.filename("source.heic", ".png").endsWith(".png"));
+    options.extraction = 1;
+    assertTrue(options.filename("source.heic", ".jpg").endsWith(".png"));
+  }
+
+  @Test
   public void gainMapSnapshotsPreserveRequestedRepresentation() throws Exception {
     for (int format : new int[] {3, 5}) {
       Options o = Options.defaults(format);

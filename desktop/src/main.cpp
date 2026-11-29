@@ -3070,6 +3070,16 @@ void clear_preview(AppState* state) {
   if (state->preview_renderer) state->preview_renderer->clear();
 }
 
+std::wstring cached_gainmap_export_extension(const AppState* state,
+                                             const std::filesystem::path& source) {
+  const auto found = std::find(state->inputs.begin(), state->inputs.end(), source);
+  const auto index = static_cast<size_t>(found - state->inputs.begin());
+  if (index < state->input_infos.size() && state->input_infos[index]) {
+    return widen(state->input_infos[index]->gain_map_default_export_extension);
+  }
+  return {};
+}
+
 void update_output_preview(AppState* state) {
   const bool editing_task = state->editing_task >= 0 &&
       static_cast<size_t>(state->editing_task) < state->conversion_tasks.size();
@@ -3080,6 +3090,7 @@ void update_output_preview(AppState* state) {
   try {
     hdrbridge::desktop::NamingRequest request;
     request.source = preview_source;
+    request.gainmap_default_export_extension = cached_gainmap_export_extension(state, preview_source);
     request.selected_folder = state->selected_folder;
     request.use_source_folder = state->use_source_folder;
     const auto entered_base = control_text(state->base_name);
@@ -3165,9 +3176,11 @@ TaskOptions capture_task_options(AppState* state) {
 }
 
 std::filesystem::path task_output_path(const std::filesystem::path& source,
-                                       const TaskOptions& options) {
+                                       const TaskOptions& options,
+                                       std::wstring gainmap_default_export_extension) {
   hdrbridge::desktop::NamingRequest request;
   request.source = source;
+  request.gainmap_default_export_extension = std::move(gainmap_default_export_extension);
   request.selected_folder = options.selected_folder;
   request.use_source_folder = options.use_source_folder;
   request.base_name = options.base_name.empty() ? source.stem().wstring() : options.base_name;
@@ -3309,7 +3322,8 @@ void add_or_update_task(AppState* state) {
       ConversionTask task;
       task.source = existing.source;
       task.options = options;
-      task.output = task_output_path(task.source, task.options);
+      task.output = task_output_path(task.source, task.options,
+          cached_gainmap_export_extension(state, task.source));
       task.status = QueueStatus::pending;
       existing = std::move(task);
       state->editing_task = -1;
@@ -3332,7 +3346,8 @@ void add_or_update_task(AppState* state) {
         task.source = state->inputs[static_cast<size_t>(source_index)];
         task.options = options;
         if (selected.size() > 1u || state->inputs.size() > 1u) task.options.base_name.clear();
-        task.output = task_output_path(task.source, task.options);
+        task.output = task_output_path(task.source, task.options,
+          cached_gainmap_export_extension(state, task.source));
         state->conversion_tasks.push_back(std::move(task));
       }
     }
@@ -4051,7 +4066,8 @@ void start_task_queue(AppState* state,
             continue;
           }
           const auto resolved_output = task_output_path(
-              tasks[index].source, tasks[index].options);
+              tasks[index].source, tasks[index].options,
+              widen(info.gain_map_default_export_extension));
           PostMessageW(window, WM_APP_TASK_OUTPUT, 0,
               reinterpret_cast<LPARAM>(new TaskOutputPayload{
                   index, resolved_output}));
