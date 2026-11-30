@@ -8,7 +8,6 @@
 #include <iomanip>
 #include <locale>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <string_view>
 
@@ -79,13 +78,12 @@ inline std::string format_xmp_caption_value(std::string_view value, CaptionPrope
         uint32_t numerator = 0, denominator = 0;
         if (!parse_uint(value.substr(0, slash), numerator) ||
             !parse_uint(value.substr(slash + 1), denominator)) return {};
-        if (std::string_view(property.key) == "ExposureTime" && numerator < denominator) {
-            const auto divisor = std::gcd(numerator, denominator);
-            return std::to_string(numerator / divisor) + "/" + std::to_string(denominator / divisor);
-        }
         number = static_cast<double>(numerator) / denominator;
     }
     if (!std::isfinite(number) || number <= 0) return {};
+    if (std::string_view(property.key) == "ExposureTime") {
+        return format_exposure_time(number);
+    }
     std::ostringstream formatted;
     formatted.imbue(std::locale::classic());
     formatted << std::setprecision(8) << number;

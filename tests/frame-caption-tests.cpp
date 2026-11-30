@@ -101,12 +101,63 @@ void xmp_caption_tests() {
 </r:RDF>)xml");
     check(!caption_fields({}, doctype).contains("Make"), "Reject XMP with a document type declaration");
 }
+
+void exposure_formatting_tests() {
+    auto make_exif_with_exposure = [](uint32_t num, uint32_t den) {
+        std::vector<uint8_t> exif{
+            'I','I',42,0, 8,0,0,0,
+            1,0,
+            0x9A,0x82, 5,0, 1,0,0,0, 26,0,0,0,
+            0,0,0,0,
+            0,0,0,0, 0,0,0,0
+        };
+        auto put32 = [&](size_t pos, uint32_t v) {
+            exif[pos] = static_cast<uint8_t>(v & 0xffu);
+            exif[pos + 1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+            exif[pos + 2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+            exif[pos + 3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+        };
+        put32(26, num);
+        put32(30, den);
+        return exif;
+    };
+
+    check(captions(caption_fields(make_exif_with_exposure(9063391u, 1000000000u), {})).second == "1/110s",
+          "Nanosecond-denominator EXIF exposure formats as 1/N");
+    check(captions(caption_fields(make_exif_with_exposure(2497831u, 250000000u), {})).second == "1/100s",
+          "Near-1/100 EXIF exposure formats as 1/100s");
+    check(captions(caption_fields(make_exif_with_exposure(8333u, 1000000u), {})).second == "1/120s",
+          "Non-unit numerator EXIF exposure formats as 1/120s");
+    check(captions(caption_fields(make_exif_with_exposure(1u, 4u), {})).second == "1/4s",
+          "Quarter-second exposure stays fractional");
+    check(captions(caption_fields(make_exif_with_exposure(3u, 10u), {})).second == "0.3s",
+          "0.3s exposure formats with one decimal place");
+    check(captions(caption_fields(make_exif_with_exposure(1u, 2u), {})).second == "0.5s",
+          "Half-second exposure formats with one decimal place");
+    check(captions(caption_fields(make_exif_with_exposure(16u, 10u), {})).second == "1.6s",
+          "1.6s exposure formats with one decimal place");
+    check(captions(caption_fields(make_exif_with_exposure(8u, 1u), {})).second == "8s",
+          "Whole-second exposure omits trailing .0");
+
+    const auto xmp_dec = packet(R"xml(<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://ns.adobe.com/exif/1.0/">
+  <r:Description e:ExposureTime="0.009063391" e:FNumber="24/10"/>
+</r:RDF>)xml");
+    check(captions(caption_fields({}, xmp_dec)).second == "f/2.4 1/110s",
+          "Decimal XMP exposure below 0.3s formats as 1/N");
+
+    const auto xmp_tiny = packet(R"xml(<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:e="http://ns.adobe.com/exif/1.0/">
+  <r:Description e:ExposureTime="1e-20" e:FNumber="24/10"/>
+</r:RDF>)xml");
+    check(captions(caption_fields({}, xmp_tiny)).second == "f/2.4",
+          "XMP exposure with an out-of-range reciprocal is omitted");
+}
 }
 
 int main() {
     try {
         camera_caption_tests();
         xmp_caption_tests();
+        exposure_formatting_tests();
     } catch (const std::exception& e) {
         std::cerr << "frame caption test failed: " << e.what() << '\n';
         return 1;

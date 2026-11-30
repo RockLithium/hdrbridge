@@ -75,7 +75,7 @@ private:
         switch(type) { case 1: case 6:return b[p]; case 3:return u16(p); case 4:return u32(p); case 8:return static_cast<int16_t>(u16(p)); case 9:return static_cast<int32_t>(u32(p)); case 5: case 10: {uint32_t n=u32(p),d=u32(p+4); if(!d){error="zero denominator";return 0;} return type==5?double(n)/d:double(static_cast<int32_t>(n))/static_cast<int32_t>(d);} default:return 0; }
     }
     std::string ascii(size_t p,size_t n) { size_t end=p; while(end<p+n && b[end]) ++end; return std::string(reinterpret_cast<const char*>(b.data()+p),end-p); }
-    std::string exposure(double v) { if(v>0 && v<1) { for(int d=2;d<=1000000;++d) { double n=v*d; if(std::abs(n-std::round(n))<1e-7) return number(std::round(n))+"/"+std::to_string(d); } } return number(v); }
+    std::string exposure(double v) { return format_exposure_time(v); }
     double gpsCoord(size_t p) {
         double d=scalar(p,5),m=scalar(p+8,5),s=scalar(p+16,5);
         return d+m/60.0+s/3600.0;
@@ -125,6 +125,24 @@ private:
     }
 };
 }
+
+namespace detail {
+
+std::string format_exposure_time(double seconds) {
+    if (!std::isfinite(seconds) || seconds <= 0.0 || seconds > 1e8) return {};
+    if (seconds < 0.3) {
+        const double reciprocal = 1.0 / seconds;
+        if (reciprocal >= 0x1p63) return {};
+        return "1/" + std::to_string(std::llround(reciprocal));
+    }
+    const long long tenths = std::llround(seconds * 10.0);
+    if (tenths % 10LL == 0LL) {
+        return std::to_string(tenths / 10LL);
+    }
+    return std::to_string(tenths / 10LL) + "." + std::to_string(tenths % 10LL);
+}
+
+}  // namespace detail
 
 nlohmann::json parse(const std::vector<uint8_t>& bytes) {
     return detail::Reader(bytes).run();

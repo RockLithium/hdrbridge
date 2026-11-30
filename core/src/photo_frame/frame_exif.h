@@ -14,4 +14,8 @@ nlohmann::json caption_fields(const std::vector<uint8_t>& exif, const std::vecto
 std::pair<std::string, std::string> captions(const nlohmann::json& fields);
 std::string camera_logo_key(const std::string& make, const std::string& model = {});
 
+namespace detail {
+std::string format_exposure_time(double seconds);
+}  // namespace detail
+
 }  // namespace hdrbridge::frame_exif
