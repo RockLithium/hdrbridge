@@ -157,6 +157,7 @@ static FramePair frame_compose_hdr(const DecodedImage& source,
   FramePair result;
   result.origin_x=ox;result.origin_y=oy;result.source_w=w;result.source_h=h;
   result.hdr.info=source.info; result.hdr.exif=source.exif; result.hdr.xmp=source.xmp;
+  const auto& lut = pq_nits_lut();
   result.hdr.info.width=ow; result.hdr.info.height=oh;
   result.hdr.alpha.clear(); result.hdr.rgb.resize(size_t(ow)*oh*3);
   result.sdr.resize(size_t(ow)*oh);
@@ -173,12 +174,16 @@ static FramePair frame_compose_hdr(const DecodedImage& source,
       }
       result.sdr[dst]=d;
       for(int c=0;c<3;++c) {
-        float v=c==0?bg.r:c==1?bg.g:bg.b;
-        if(m>0) {
-          double hv=transfer::pq_to_nits(source.rgb[src*3+c]/65535.0)/203.0;
-          v=float(v*(1-m)+hv*m);
+        if(m==1.f) {
+          result.hdr.rgb[dst*3+c]=source.rgb[src*3+c];
+        } else {
+          float v=c==0?bg.r:c==1?bg.g:bg.b;
+          if(m>0) {
+            const double hv=lut[source.rgb[src*3+c]]/203.0;
+            v=float(v*(1-m)+hv*m);
+          }
+          result.hdr.rgb[dst*3+c]=uint16_t(std::lround(65535*transfer::nits_to_pq(std::max(0.f,v)*203)));
         }
-        result.hdr.rgb[dst*3+c]=m==1.f?source.rgb[src*3+c]:uint16_t(std::lround(65535*transfer::nits_to_pq(std::max(0.f,v)*203)));
       }
     }
   }
@@ -248,9 +253,10 @@ static std::vector<uint16_t> frame_output_pixels(const FramePair& pair,const std
   const bool p3 = gamut == "p3";
   for(size_t i=0;i<pair.sdr.size();++i) {auto p=pair.sdr[i];
     if(p3) {
-      pixels[i*3]=enc(1.3435783*p.r-.2821797*p.g-.0613986*p.b);
-      pixels[i*3+1]=enc(-.0652975*p.r+1.0757879*p.g-.0104904*p.b);
-      pixels[i*3+2]=enc(.0028218*p.r-.0195985*p.g+1.0167767*p.b);
+      const auto q = apply_gamut_matrix(kRec2020ToP3, p.r, p.g, p.b);
+      pixels[i*3]=enc(q[0]);
+      pixels[i*3+1]=enc(q[1]);
+      pixels[i*3+2]=enc(q[2]);
     } else {
       pixels[i*3]=enc(p.r);
       pixels[i*3+1]=enc(p.g);

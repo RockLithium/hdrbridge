@@ -1,4 +1,5 @@
 #include "color/scrgb.h"
+#include "color/gamut.h"
 #include "color/pq.h"
 #include "color/half_float.h"
 #include "infrastructure/progress.h"
@@ -20,9 +21,10 @@ std::vector<uint16_t> pq2020_to_scrgb_half(const DecodedImage& decoded,
       const double r = lut[decoded.rgb[p * 3u]] / 80.0;
       const double g = lut[decoded.rgb[p * 3u + 1u]] / 80.0;
       const double b = lut[decoded.rgb[p * 3u + 2u]] / 80.0;
-      const float sr = static_cast<float>(std::clamp(1.660491 * r - 0.587641 * g - 0.072850 * b, -65504.0, 65504.0));
-      const float sg = static_cast<float>(std::clamp(-0.124550 * r + 1.132900 * g - 0.008349 * b, -65504.0, 65504.0));
-      const float sb = static_cast<float>(std::clamp(-0.018151 * r - 0.100579 * g + 1.118730 * b, -65504.0, 65504.0));
+      const auto scrgb = apply_gamut_matrix(kRec2020ToRec709, r, g, b);
+      const float sr = static_cast<float>(std::clamp(scrgb[0], -65504.0, 65504.0));
+      const float sg = static_cast<float>(std::clamp(scrgb[1], -65504.0, 65504.0));
+      const float sb = static_cast<float>(std::clamp(scrgb[2], -65504.0, 65504.0));
       rgba[p * 4u] = float_to_half(sr);
       rgba[p * 4u + 1u] = float_to_half(sg);
       rgba[p * 4u + 2u] = float_to_half(sb);

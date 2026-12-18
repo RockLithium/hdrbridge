@@ -113,9 +113,10 @@ void precision_regression(const std::filesystem::path& path) {
   };
   for (unsigned i = 0; i < side * side; ++i) {
     const double r = direct(code(i, 0)), g = direct(code(i, 1)), b = direct(code(i, 2));
-    const double values[] = {1.660491*r - 0.587641*g - 0.072850*b,
-                             -0.124550*r + 1.132900*g - 0.008349*b,
-                             -0.018151*r - 0.100579*g + 1.118730*b};
+    const double values[] = {
+        1.660491002108434 * r - 0.5876411387885494 * g - 0.072849863319884786 * b,
+        -0.12455047452159049 * r + 1.1328998971259601 * g - 0.0083494226043695097 * b,
+        -0.018150763354905234 * r - 0.1005788980080074 * g + 1.1187296613629125 * b};
     for (unsigned c = 0; c < 3; ++c) {
       const auto expected = expected_half(static_cast<float>(std::clamp(values[c], -65504.0, 65504.0)));
       require(preview.rgba_fp16[i * 4u + c] == expected,

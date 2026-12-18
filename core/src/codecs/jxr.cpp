@@ -1,4 +1,5 @@
 #include "codecs/jxr.h"
+#include "color/gamut.h"
 #include "color/pq.h"
 #include "color/half_float.h"
 #include "infrastructure/files.h"
@@ -198,10 +199,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
       const double r = static_cast<double>(half_to_float(rgba[p * 4u])) * 80.0;
       const double g = static_cast<double>(half_to_float(rgba[p * 4u + 1u])) * 80.0;
       const double b = static_cast<double>(half_to_float(rgba[p * 4u + 2u])) * 80.0;
-      const std::array<double, 3> rec2020{
-          0.6274040 * r + 0.3292830 * g + 0.0433130 * b,
-          0.0690970 * r + 0.9195400 * g + 0.0113620 * b,
-          0.0163910 * r + 0.0880130 * g + 0.8955950 * b};
+      const auto rec2020 = apply_gamut_matrix(kRec709ToRec2020, r, g, b);
       for (size_t c = 0; c < 3; ++c) decoded.rgb[p * 3u + c] = static_cast<uint16_t>(std::llround(
           forward_pq(std::clamp(rec2020[c], 0.0, 10000.0)) * 65535.0));
       decoded.alpha[p] = static_cast<uint16_t>(std::llround(
@@ -503,10 +501,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
       const double red = static_cast<double>(half_to_float(rgba[pixel * 4u])) * 80.0;
       const double green = static_cast<double>(half_to_float(rgba[pixel * 4u + 1u])) * 80.0;
       const double blue = static_cast<double>(half_to_float(rgba[pixel * 4u + 2u])) * 80.0;
-      const std::array<double, 3> rec2020{
-          0.6274040 * red + 0.3292830 * green + 0.0433130 * blue,
-          0.0690970 * red + 0.9195400 * green + 0.0113620 * blue,
-          0.0163910 * red + 0.0880130 * green + 0.8955950 * blue};
+      const auto rec2020 = apply_gamut_matrix(kRec709ToRec2020, red, green, blue);
       for (size_t channel = 0; channel < 3; ++channel) {
         decoded.rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
             forward_pq(std::clamp(rec2020[channel], 0.0, 10000.0)) * 65535.0));

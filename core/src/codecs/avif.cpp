@@ -6,6 +6,7 @@
 #include "color/pq.h"
 #include "color/signaling.h"
 #include "infrastructure/files.h"
+#include "infrastructure/pixel_workers.h"
 #include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include "hdrbridge_threads.h"
@@ -173,25 +174,48 @@ void encode_gainmap_avif(const std::filesystem::path& path,
       ? AVIF_COLOR_PRIMARIES_BT709
       : options.output_gamut == "p3" ? AVIF_COLOR_PRIMARIES_SMPTE432
                                       : AVIF_COLOR_PRIMARIES_BT2020;
-  std::vector<uint16_t> alternate_pixels = decoded.rgb;
-  if (options.output_gamut == "p3") {
-    alternate_pixels = convert_rec2020_pq_to_p3_pq(decoded);
-  } else if (options.output_gamut == "rec709") {
-    alternate_pixels = convert_rec2020_pq_to_rec709_pq(decoded);
-  }
+  const auto& lut = pq_nits_lut();
+  const bool to_p3 = options.output_gamut == "p3";
+  const bool to_rec709 = options.output_gamut == "rec709";
+  const bool needs_gamut = to_p3 || to_rec709;
+  const size_t pixel_count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
+  std::vector<uint16_t> converted_alternate;
+  if (needs_gamut) converted_alternate.resize(pixel_count * 3u);
 
   // The base is an SDR rendition in the selected gamut. Its simple 203-nit
   // reference mapping is only the backward-compatible presentation; the ISO
   // gain map reconstructs the original high-precision PQ alternate rendition.
-  std::vector<uint16_t> base_pixels(alternate_pixels.size());
-  for (size_t i = 0; i < alternate_pixels.size(); ++i) {
-    const double linear = std::clamp(transfer::pq_to_nits(
-        static_cast<double>(alternate_pixels[i]) / 65535.0) / 203.0,
-        0.0, 1.0);
-    const double srgb = linear <= 0.0031308 ? 12.92 * linear
-        : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
-    base_pixels[i] = static_cast<uint16_t>(std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
-  }
+  std::vector<uint16_t> base_pixels(pixel_count * 3u);
+  parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
+    for (size_t p = begin; p < end; ++p) {
+      const size_t idx = p * 3u;
+      const double r = lut[decoded.rgb[idx]];
+      const double g = lut[decoded.rgb[idx + 1u]];
+      const double b = lut[decoded.rgb[idx + 2u]];
+      const std::array<double, 3> nits = to_p3
+          ? apply_gamut_matrix(kRec2020ToP3, r, g, b)
+          : to_rec709 ? apply_gamut_matrix(kRec2020ToRec709, r, g, b)
+                      : std::array<double, 3>{r, g, b};
+      for (size_t c = 0; c < 3; ++c) {
+        const double clamped_nits = std::clamp(nits[c], 0.0, 10000.0);
+        if (needs_gamut) {
+          converted_alternate[idx + c] = static_cast<uint16_t>(
+              std::llround(forward_pq(clamped_nits) * 65535.0));
+        }
+        const double linear = clamped_nits / 203.0;
+        if (linear >= 1.0) {
+          base_pixels[idx + c] = 65535u;
+        } else {
+          const double srgb = linear <= 0.0031308 ? 12.92 * linear
+              : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+          base_pixels[idx + c] = static_cast<uint16_t>(
+              std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
+        }
+      }
+    }
+  });
+  const std::vector<uint16_t>& alternate_pixels =
+      needs_gamut ? converted_alternate : decoded.rgb;
 
   AvifImagePtr base(avifImageCreate(decoded.info.width, decoded.info.height, 12,
                                     AVIF_PIXEL_FORMAT_YUV444));

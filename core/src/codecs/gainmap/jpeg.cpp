@@ -1374,13 +1374,11 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
           if (image->cg == UHDR_CG_BT_2100) {
             rec2020 = linear;
           } else if (image->cg == UHDR_CG_DISPLAY_P3) {
-            rec2020 = {0.7538330 * linear[0] + 0.1985974 * linear[1] + 0.0475696 * linear[2],
-                       0.0457438 * linear[0] + 0.9417772 * linear[1] + 0.0124789 * linear[2],
-                      -0.0012103 * linear[0] + 0.0176017 * linear[1] + 0.9836086 * linear[2]};
+            rec2020 = hdrbridge::detail::apply_gamut_matrix(
+                hdrbridge::detail::kP3ToRec2020, linear[0], linear[1], linear[2]);
           } else {
-            rec2020 = {0.6274040 * linear[0] + 0.3292830 * linear[1] + 0.0433130 * linear[2],
-                       0.0690970 * linear[0] + 0.9195400 * linear[1] + 0.0113620 * linear[2],
-                       0.0163910 * linear[0] + 0.0880130 * linear[1] + 0.8955950 * linear[2]};
+            rec2020 = hdrbridge::detail::apply_gamut_matrix(
+                hdrbridge::detail::kRec709ToRec2020, linear[0], linear[1], linear[2]);
           }
           for (size_t channel = 0; channel < 3; ++channel) {
             decoded.rgb[pixel * 3u + channel] =

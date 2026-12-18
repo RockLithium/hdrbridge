@@ -181,27 +181,40 @@ static void append_unsigned_fraction(std::vector<uint8_t>& out, double value, ui
 
 std::vector<uint8_t> encode_gainmap_jxl(const DecodedImage& decoded,
                                         const ConversionOptions& options) {
-  std::vector<uint16_t> hdr = decoded.rgb;
-  if (options.output_gamut == "p3") hdr = convert_rec2020_pq_to_p3_pq(decoded);
-  else if (options.output_gamut == "rec709") hdr = convert_rec2020_pq_to_rec709_pq(decoded);
+  const auto& lut = pq_nits_lut();
+  const bool to_p3 = options.output_gamut == "p3";
+  const bool to_rec709 = options.output_gamut == "rec709";
   const size_t pixel_count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
   std::vector<uint16_t> base(pixel_count * 3u);
-  std::vector<double> channel_gain(pixel_count * 3u);
+  std::vector<float> channel_gain(pixel_count * 3u);
   std::vector<double> local_maximum(default_worker_count());
   const size_t gain_workers = parallel_indexed_blocks(
-      hdr.size(), [&](size_t worker, size_t begin, size_t end) {
+      pixel_count, [&](size_t worker, size_t begin, size_t end) {
         double maximum = 1.0;
-        for (size_t i = begin; i < end; ++i) {
-          const double linear = std::max(
-              0.0, transfer::pq_to_nits(hdr[i] / 65535.0) / 203.0);
-          const double base_linear = std::min(linear, 1.0);
-          const double srgb = base_linear <= 0.0031308 ? 12.92 * base_linear
-              : 1.055 * std::pow(base_linear, 1.0 / 2.4) - 0.055;
-          base[i] = static_cast<uint16_t>(
-              std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
-          channel_gain[i] = std::log2(
-              std::max(linear, 1e-8) / std::max(base_linear, 1e-8));
-          maximum = std::max(maximum, channel_gain[i]);
+        for (size_t p = begin; p < end; ++p) {
+          const size_t idx = p * 3u;
+          const double r = lut[decoded.rgb[idx]];
+          const double g = lut[decoded.rgb[idx + 1u]];
+          const double b = lut[decoded.rgb[idx + 2u]];
+          const std::array<double, 3> nits = to_p3
+              ? apply_gamut_matrix(kRec2020ToP3, r, g, b)
+              : to_rec709 ? apply_gamut_matrix(kRec2020ToRec709, r, g, b)
+                          : std::array<double, 3>{r, g, b};
+          for (size_t c = 0; c < 3; ++c) {
+            const double linear = std::clamp(nits[c], 0.0, 10000.0) / 203.0;
+            if (linear >= 1.0) {
+              base[idx + c] = 65535u;
+              const double gain = std::log2(linear);
+              channel_gain[idx + c] = static_cast<float>(gain);
+              maximum = std::max(maximum, gain);
+            } else {
+              const double srgb = linear <= 0.0031308 ? 12.92 * linear
+                  : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+              base[idx + c] = static_cast<uint16_t>(
+                  std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
+              channel_gain[idx + c] = 0.0f;
+            }
+          }
         }
         local_maximum[worker] = maximum;
       });

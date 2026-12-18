@@ -1,4 +1,5 @@
 #include "image/resize.h"
+#include "color/gamut.h"
 #include "color/pq.h"
 #include "color/half_float.h"
 #include "infrastructure/progress.h"
@@ -108,9 +109,10 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
         rgb[c] = (top + (bottom - top) * sy.fraction) / 80.0;
       }
       const double r = rgb[0], g = rgb[1], b = rgb[2];
-      rgba[p * 4u] = float_to_half(static_cast<float>(std::clamp(1.660491 * r - 0.587641 * g - 0.072850 * b, -65504.0, 65504.0)));
-      rgba[p * 4u + 1u] = float_to_half(static_cast<float>(std::clamp(-0.124550 * r + 1.132900 * g - 0.008349 * b, -65504.0, 65504.0)));
-      rgba[p * 4u + 2u] = float_to_half(static_cast<float>(std::clamp(-0.018151 * r - 0.100579 * g + 1.118730 * b, -65504.0, 65504.0)));
+      const auto scrgb = apply_gamut_matrix(kRec2020ToRec709, r, g, b);
+      rgba[p * 4u] = float_to_half(static_cast<float>(std::clamp(scrgb[0], -65504.0, 65504.0)));
+      rgba[p * 4u + 1u] = float_to_half(static_cast<float>(std::clamp(scrgb[1], -65504.0, 65504.0)));
+      rgba[p * 4u + 2u] = float_to_half(static_cast<float>(std::clamp(scrgb[2], -65504.0, 65504.0)));
       rgba[p * 4u + 3u] = float_to_half(1.0f);
     }
   });

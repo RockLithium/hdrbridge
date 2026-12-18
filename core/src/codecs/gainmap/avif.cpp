@@ -246,10 +246,9 @@ double independent_formula_check(const avifImage* base_image,
                 std::exp2(encoded_log2 * weight) -
             fraction(gain->alternateOffset[channel]);
       }
-      const std::array<double, 3> rec2020{
-          0.7538330 * p3_linear[0] + 0.1985974 * p3_linear[1] + 0.0475696 * p3_linear[2],
-          0.0457438 * p3_linear[0] + 0.9417772 * p3_linear[1] + 0.0124789 * p3_linear[2],
-         -0.0012103 * p3_linear[0] + 0.0176017 * p3_linear[1] + 0.9836086 * p3_linear[2]};
+      const auto rec2020 = hdrbridge::detail::apply_gamut_matrix(
+          hdrbridge::detail::kP3ToRec2020,
+          p3_linear[0], p3_linear[1], p3_linear[2]);
       for (size_t channel = 0; channel < 3; ++channel) {
         const double expected = forward_pq(std::max(rec2020[channel], 0.0) * 203.0);
         const double actual = official_row[static_cast<size_t>(x) * 3u + channel] / 65535.0;

@@ -327,6 +327,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
       long double pq_squared = 0.0;
       double pq_maximum = 0.0;
     };
+    const auto& lut = pq_nits_lut();
     std::vector<TransferErrors> errors(default_worker_count());
     const size_t workers = parallel_indexed_blocks(pixel_count,
         [&](size_t worker, size_t begin, size_t end) {
@@ -339,13 +340,9 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
           result.rgb[p * 3u + 2u] / 65535.0};
       auto nits = transfer::hlg_to_linear_nits(source_signal);
       if (result.info.primaries == 12) {
-        nits = {0.7538330 * nits[0] + 0.1985974 * nits[1] + 0.0475696 * nits[2],
-                0.0457438 * nits[0] + 0.9417772 * nits[1] + 0.0124789 * nits[2],
-               -0.0012103 * nits[0] + 0.0176017 * nits[1] + 0.9836086 * nits[2]};
+        nits = apply_gamut_matrix(kP3ToRec2020, nits[0], nits[1], nits[2]);
       } else if (result.info.primaries == 1) {
-        nits = {0.6274040 * nits[0] + 0.3292830 * nits[1] + 0.0433130 * nits[2],
-                0.0690970 * nits[0] + 0.9195400 * nits[1] + 0.0113620 * nits[2],
-                0.0163910 * nits[0] + 0.0880130 * nits[1] + 0.8955950 * nits[2]};
+        nits = apply_gamut_matrix(kRec709ToRec2020, nits[0], nits[1], nits[2]);
       }
       for (size_t c = 0; c < 3; ++c) {
         const double ideal_pq = transfer::nits_to_pq(nits[c]);
@@ -356,9 +353,9 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
         local.pq_maximum = std::max(local.pq_maximum, std::abs(pq_error));
       }
       const auto reconstructed_signal = transfer::linear_nits_to_hlg({
-          transfer::pq_to_nits(result.rgb[p * 3u] / 65535.0),
-          transfer::pq_to_nits(result.rgb[p * 3u + 1u] / 65535.0),
-          transfer::pq_to_nits(result.rgb[p * 3u + 2u] / 65535.0)});
+          lut[result.rgb[p * 3u]],
+          lut[result.rgb[p * 3u + 1u]],
+          lut[result.rgb[p * 3u + 2u]]});
       for (size_t c = 0; c < 3; ++c) {
         const double error = reconstructed_signal[c] - source_signal[c];
         local.squared += static_cast<long double>(error) * error;

@@ -2,6 +2,7 @@
 
 #include "hdrbridge_threads.h"
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <mutex>
 #include <thread>
@@ -25,8 +26,10 @@ void parallel_pixel_blocks(size_t count, Function&& function) {
   std::mutex error_mutex;
   std::exception_ptr error;
   const auto run = [&](size_t worker) {
-      const size_t begin = count * worker / workers;
-      const size_t end = count * (worker + 1) / workers;
+      const size_t begin = static_cast<size_t>(
+          static_cast<uint64_t>(count) * worker / workers);
+      const size_t end = static_cast<size_t>(
+          static_cast<uint64_t>(count) * (worker + 1) / workers);
       try {
         function(begin, end);
       } catch (...) {
@@ -63,8 +66,10 @@ size_t parallel_indexed_blocks(size_t count, Function&& function) {
   std::mutex error_mutex;
   std::exception_ptr error;
   const auto run = [&](size_t worker) {
-      const size_t begin = count * worker / workers;
-      const size_t end = count * (worker + 1) / workers;
+      const size_t begin = static_cast<size_t>(
+          static_cast<uint64_t>(count) * worker / workers);
+      const size_t end = static_cast<size_t>(
+          static_cast<uint64_t>(count) * (worker + 1) / workers);
       try {
         function(worker, begin, end);
       } catch (...) {

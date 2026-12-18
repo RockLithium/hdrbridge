@@ -645,14 +645,12 @@ std::array<double, 3> convert_gainmap_base_primaries(const std::array<double, 3>
   if (from_primaries == to_primaries) return rgb;
   const auto rec2020 = rec2020_from_gainmap_base(rgb, from_primaries);
   if (to_primaries == 12) {
-    return {1.3435783 * rec2020[0] - 0.2821797 * rec2020[1] - 0.0613986 * rec2020[2],
-           -0.0652975 * rec2020[0] + 1.0757879 * rec2020[1] - 0.0104904 * rec2020[2],
-            0.0028218 * rec2020[0] - 0.0195985 * rec2020[1] + 1.0167767 * rec2020[2]};
+    return hdrbridge::detail::apply_gamut_matrix(
+        hdrbridge::detail::kRec2020ToP3, rec2020[0], rec2020[1], rec2020[2]);
   }
   if (to_primaries == 1) {
-    return {1.6604910 * rec2020[0] - 0.5876411 * rec2020[1] - 0.0728499 * rec2020[2],
-           -0.1245505 * rec2020[0] + 1.1328999 * rec2020[1] - 0.0083494 * rec2020[2],
-           -0.0181508 * rec2020[0] - 0.1005789 * rec2020[1] + 1.1187297 * rec2020[2]};
+    return hdrbridge::detail::apply_gamut_matrix(
+        hdrbridge::detail::kRec2020ToRec709, rec2020[0], rec2020[1], rec2020[2]);
   }
   return rec2020;
 }
