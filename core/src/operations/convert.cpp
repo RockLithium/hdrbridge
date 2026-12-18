@@ -277,7 +277,7 @@ ConversionResult convert(const std::filesystem::path& input,
       } else {
       report(progress, 52, options.output_transfer == "hlg"
           ? "Encoding direct 10-bit 4:4:4 BT.2100 HLG AVIF"
-          : "Encoding direct 10-bit 4:4:4 PQ AVIF compatibility candidate");
+          : "Encoding direct 10-bit 4:4:4 PQ AVIF");
       const auto color_start = Clock::now();
       auto converted = options.output_transfer == "hlg"
           ? convert_rec2020_pq_to_hlg(decoded, options.output_gamut)

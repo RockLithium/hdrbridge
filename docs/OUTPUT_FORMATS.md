@@ -4,7 +4,7 @@ Compression controls affect encoding size and quality. Gamut and transfer settin
 
 ## Ultra HDR JPEG
 
-An SDR JPEG base plus ISO gain map for sharing, Web and mobile use. The target peak is estimated automatically from the reconstructed source. Gain-map resolution is 1/4, 1/2 or full (default); channels are mono or true per-channel RGB (default). The quality slider controls both JPEG encoders and defaults to 95. Ordinary JPEG readers display the SDR base. Ultra HDR is not a lossless HDR master format.
+An SDR JPEG base plus ISO gain map. The target peak is estimated automatically from the reconstructed source. Gain-map resolution is 1/4, 1/2 or full (default); channels are mono or true per-channel RGB (default). The quality slider controls both JPEG encoders and defaults to 95. Ordinary JPEG readers display the SDR base. Ultra HDR is not a lossless HDR master format.
 
 ## HDR PNG
 
@@ -12,15 +12,15 @@ RGB16 (or RGBA16 with alpha) with Rec.2020/PQ by default, optional Display P3/PQ
 
 ## Direct HDR TIFF
 
-RGB16 PQ with Rec.2020 or Display P3, Deflate compression and normalized metadata. Its HDR-aware ICC carries CICP `9/16/0/1` for Rec.2020/PQ or `12/16/0/1` for Display P3/PQ. The image is stored in an application-compatible large-strip layout. Deflate without prediction is the default and is lossless for the target RGB16 buffer; uncompressed output is optional. Tested professional applications either recognize HDR automatically or accept manual Rec.2100 PQ assignment as recorded in the compatibility matrix.
+RGB16 PQ with Rec.2020 or Display P3, Deflate compression and normalized metadata. Its HDR-aware ICC carries CICP `9/16/0/1` for Rec.2020/PQ or `12/16/0/1` for Display P3/PQ. The image is stored in an application-compatible large-strip layout. Deflate without prediction is the default and is lossless for the target RGB16 buffer; uncompressed output is optional.
 
 ## JPEG XL
 
-RGB16 PQ or HLG for edit/master use. Both transfers support Rec.2020 and Display P3. Native structured color encoding is used. Lossless mode is verified against the RGB16 encoder input, while quality modes permit lossy JXL compression. ISO gain-map output is also available with Display P3 (default) or Rec.2020 SDR bases. Gain-map JPEG XL uses a true RGB map only and defaults to full resolution; mono output is intentionally unavailable.
+RGB16 PQ or HLG. Both transfers support Rec.2020 and Display P3. Native structured color encoding is used. Lossless mode is verified against the RGB16 encoder input, while quality modes permit lossy JXL compression. ISO gain-map output is also available with Display P3 (default) or Rec.2020 SDR bases. Gain-map JPEG XL uses a true RGB map only and defaults to full resolution; mono output is intentionally unavailable.
 
 ## FP16 scRGB JPEG XR
 
-Linear scRGB FP16, encoded through Windows WIC on Windows (or jxrlib on Web and Android), with 1.0 representing 80 nits. It is a Windows-oriented option and does not expose PQ/HLG or gamut selectors. On Windows, lossless mode is verified against the FP16 encoder representation.
+Linear scRGB FP16, encoded through Windows WIC on Windows (or jxrlib on Web and Android), with 1.0 representing 80 nits. It does not expose PQ/HLG or gamut selectors. On Windows, lossless mode is verified against the FP16 encoder representation.
 
 ## HDR AVIF
 

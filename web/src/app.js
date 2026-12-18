@@ -24,8 +24,8 @@ const translations = {
     converted: "Converted {value}", peakNits: "peak {value} nit",
     formatCopy: {
       uhdr: "Ultra HDR JPEG with a faithful ISO gain map.", png: "16-bit HDR PNG with standard cICP signaling.",
-      jxl: "JPEG XL master output with HDR color signaling.", jxr: "FP16 linear scRGB JPEG XR for Windows workflows.",
-      avif: "Compact direct 10-bit HDR AVIF output.", tiff: "Professional 16-bit PQ HDR TIFF interchange output.",
+      jxl: "JPEG XL output with HDR color signaling.", jxr: "FP16 linear scRGB JPEG XR output.",
+      avif: "Direct 10-bit HDR AVIF output.", tiff: "Direct 16-bit PQ HDR TIFF output.",
     },
   },
   "zh-Hans": {
@@ -47,7 +47,7 @@ const translations = {
     converted: "已转换 {value}", peakNits: "峰值 {value} nit",
     formatCopy: {
       uhdr: "带保真 ISO 增益图的 Ultra HDR JPEG。", png: "带标准 cICP 信号的 16-bit HDR PNG。",
-      jxl: "带 HDR 色彩信号的 JPEG XL 编辑/母版输出。", jxr: "FP16 线性 scRGB JPEG XR 编辑/母版输出。",
+      jxl: "带 HDR 色彩信号的 JPEG XL 输出。", jxr: "FP16 线性 scRGB JPEG XR 输出。",
       avif: "Direct 10-bit HDR AVIF 输出。", tiff: "Direct 16-bit PQ HDR TIFF 输出。",
     },
   },
@@ -70,7 +70,7 @@ const translations = {
     converted: "Converti : {value}", peakNits: "pic {value} nit",
     formatCopy: {
       uhdr: "JPEG Ultra HDR avec gain map ISO fidèle.", png: "PNG HDR 16 bits avec signalisation cICP standard.",
-      jxl: "Sortie JPEG XL HDR pour édition/master.", jxr: "Sortie JPEG XR FP16 scRGB linéaire pour édition/master.",
+      jxl: "Sortie JPEG XL HDR avec signalisation colorimétrique.", jxr: "Sortie JPEG XR FP16 scRGB linéaire.",
       avif: "Sortie AVIF HDR directe 10 bits.", tiff: "Sortie TIFF HDR PQ directe 16 bits.",
     },
   },
@@ -93,7 +93,7 @@ const translations = {
     converted: "Преобразовано: {value}", peakNits: "пик {value} нит",
     formatCopy: {
       uhdr: "Ultra HDR JPEG с точной ISO-картой усиления.", png: "16-битный HDR PNG со стандартной сигнализацией cICP.",
-      jxl: "JPEG XL HDR для редактирования и мастер-копий.", jxr: "FP16 linear scRGB JPEG XR для редактирования и мастер-копий.",
+      jxl: "JPEG XL с цветовой сигнализацией HDR.", jxr: "FP16 linear scRGB JPEG XR.",
       avif: "Прямой 10-битный HDR AVIF.", tiff: "Прямой 16-битный PQ HDR TIFF.",
     },
   },

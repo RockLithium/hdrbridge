@@ -1,6 +1,6 @@
 # HDR Bridge
 
-HDR Bridge is a local HDR still-image converter for Windows, Android and the Web. It understands both direct PQ/HLG images and gain-map formats, normalizes them to a high-precision Rec.2020/PQ RGB16 working image, then writes formats suited to sharing, video, editing, or compact delivery. HDR reconstruction and color transforms are calculated in linear light.
+HDR Bridge is a local HDR still-image converter for Windows, Android and the Web. It understands both direct PQ/HLG images and gain-map formats, normalizes them to a high-precision Rec.2020/PQ RGB16 working image, then writes direct HDR and gain-map output formats. HDR reconstruction and color transforms are calculated in linear light.
 
 Files are processed on the device. HDR previews use native display paths on supported systems.
 
@@ -30,7 +30,7 @@ Available outputs:
 - embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images;
 - Photo Frame: Ultra HDR JPEG, 16-bit PQ/HLG HDR PNG or 10-bit 4:4:4 PQ/HLG HDR AVIF with a blurred border, camera logo and caption.
 
-See [output formats](docs/OUTPUT_FORMATS.md) for controls and defaults, and the [compatibility matrix](docs/COMPATIBILITY_MATRIX.md) for application support.
+See [output formats](docs/OUTPUT_FORMATS.md) for controls and defaults.
 
 The Inspector reports the encoded source representation, metadata, gain-map components and reconstructed HDR separately. The task queue is sequential so large images do not accumulate in memory; tasks retain independent settings, status and progress, and a bad or non-HDR file does not stop the rest of the queue.
 
@@ -61,7 +61,6 @@ Run `build-vs\bin\Release\hdrbridge.exe`. The CLI and test executables are devel
 
 ## Documentation
 
-- [Compatibility matrix](docs/COMPATIBILITY_MATRIX.md) — observed application behavior
 - [Output formats](docs/OUTPUT_FORMATS.md) — representation and controls
 - [Color pipeline](docs/COLOR_PIPELINE.md) — PQ, HLG and gain-map processing
 - [Conversion fidelity](docs/CONVERSION_FIDELITY.md) — fidelity versus lossless encoding

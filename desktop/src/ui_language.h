@@ -207,7 +207,7 @@ inline constexpr Translation translations[] = {
   {L"Encoding SDR base and ISO 21496-1 gain map AVIF", L"正在编码 SDR Base 与 ISO 21496-1 Gain Map AVIF"},
   {L"Verifying AVIF gain-map item graph and HDR reconstruction", L"正在校验 AVIF Gain Map 结构与 HDR 重建"},
   {L"Encoding direct 10-bit 4:4:4 BT.2100 HLG AVIF", L"正在编码单层 10-bit 4:4:4 BT.2100 HLG AVIF"},
-  {L"Encoding direct 10-bit 4:4:4 PQ AVIF compatibility candidate", L"正在编码单层 10-bit 4:4:4 PQ AVIF 兼容候选格式"},
+  {L"Encoding direct 10-bit 4:4:4 PQ AVIF", L"正在编码单层 10-bit 4:4:4 PQ AVIF"},
   {L"Verifying AV1 10-bit 4:4:4 and HDR CICP signaling", L"正在校验 AV1 10-bit 4:4:4 与 HDR CICP 信号"},
   {L"Verified output committed atomically", L"输出已校验并安全写入完成"},
   {L"Encoding direct HDR PNG RGB16 with BT.2100 HLG cICP", L"正在以 BT.2100 HLG cICP 编码单层 HDR PNG RGB16"},

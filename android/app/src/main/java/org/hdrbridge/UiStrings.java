@@ -208,7 +208,7 @@ final class UiStrings {
     add("Encoding SDR base and ISO 21496-1 gain map AVIF", "正在编码 SDR Base 与 ISO 21496-1 Gain Map AVIF");
     add("Verifying AVIF gain-map item graph and HDR reconstruction", "正在校验 AVIF Gain Map 结构与 HDR 重建");
     add("Encoding direct 10-bit 4:4:4 BT.2100 HLG AVIF", "正在编码单层 10-bit 4:4:4 BT.2100 HLG AVIF");
-    add("Encoding direct 10-bit 4:4:4 PQ AVIF compatibility candidate", "正在编码单层 10-bit 4:4:4 PQ AVIF 兼容候选格式");
+    add("Encoding direct 10-bit 4:4:4 PQ AVIF", "正在编码单层 10-bit 4:4:4 PQ AVIF");
     add("Verifying AV1 10-bit 4:4:4 and HDR CICP signaling", "正在校验 AV1 10-bit 4:4:4 与 HDR CICP 信号");
     add("Verified output committed atomically", "输出已校验并安全写入完成");
     for (String layout : new String[] {"RGB16", "RGBA16"}) {
