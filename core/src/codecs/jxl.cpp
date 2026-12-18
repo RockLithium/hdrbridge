@@ -27,6 +27,27 @@
 
 namespace hdrbridge::detail {
 
+static void add_jxl_metadata_boxes(JxlEncoder* encoder,
+                                   const DecodedImage& decoded,
+                                   const ConversionOptions& options) {
+  if (options.copy_exif && !decoded.exif.empty()) {
+    const JxlBoxType type = {'E', 'x', 'i', 'f'};
+    const auto exif = exif_for_jxl(decoded.exif);
+    if (!exif.empty() &&
+        JxlEncoderAddBox(encoder, type, exif.data(), exif.size(), JXL_FALSE) !=
+            JXL_ENC_SUCCESS) {
+      throw std::runtime_error("cannot add JXL Exif box");
+    }
+  }
+  if (options.copy_xmp && !decoded.xmp.empty()) {
+    const JxlBoxType type = {'x', 'm', 'l', ' '};
+    if (JxlEncoderAddBox(encoder, type, decoded.xmp.data(), decoded.xmp.size(),
+                         JXL_FALSE) != JXL_ENC_SUCCESS) {
+      throw std::runtime_error("cannot add JXL XMP box");
+    }
+  }
+}
+
 std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOptions& options,
                                 const std::vector<uint16_t>& pixels) {
   auto encoder = JxlEncoderMake(nullptr);
@@ -85,20 +106,7 @@ std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOpt
     throw std::runtime_error("cannot add JXL RGB16 frame");
   }
   JxlEncoderCloseFrames(encoder.get());
-
-  if (options.copy_exif && !decoded.exif.empty()) {
-    const JxlBoxType type = {'E', 'x', 'i', 'f'};
-    const auto exif = exif_for_jxl(decoded.exif);
-    if (!exif.empty() && JxlEncoderAddBox(encoder.get(), type, exif.data(), exif.size(), JXL_FALSE) != JXL_ENC_SUCCESS) {
-      throw std::runtime_error("cannot add JXL Exif box");
-    }
-  }
-  if (options.copy_xmp && !decoded.xmp.empty()) {
-    const JxlBoxType type = {'x', 'm', 'l', ' '};
-    if (JxlEncoderAddBox(encoder.get(), type, decoded.xmp.data(), decoded.xmp.size(), JXL_FALSE) != JXL_ENC_SUCCESS) {
-      throw std::runtime_error("cannot add JXL XMP box");
-    }
-  }
+  add_jxl_metadata_boxes(encoder.get(), decoded, options);
   JxlEncoderCloseBoxes(encoder.get());
   JxlEncoderCloseInput(encoder.get());
 
@@ -123,7 +131,9 @@ static std::vector<uint8_t> encode_jxl_gainmap_raster(uint32_t width, uint32_t h
                                                uint32_t channels,
                                                const JxlColorEncoding& color,
                                                bool use_container,
-                                               bool lossless, float quality, int effort) {
+                                               bool lossless, float quality, int effort,
+                                               const DecodedImage* metadata_source = nullptr,
+                                               const ConversionOptions* metadata_options = nullptr) {
   auto encoder = JxlEncoderMake(nullptr);
   auto runner = JxlResizableParallelRunnerMake(nullptr);
   if (!encoder || !runner) throw std::runtime_error("cannot create gain-map JPEG XL encoder");
@@ -132,6 +142,11 @@ static std::vector<uint8_t> encode_jxl_gainmap_raster(uint32_t width, uint32_t h
   JxlResizableParallelRunnerSetThreads(runner.get(), codec_background_workers());
   if (use_container && JxlEncoderUseContainer(encoder.get(), JXL_TRUE) != JXL_ENC_SUCCESS)
     throw std::runtime_error("cannot enable gain-map JPEG XL container");
+  const bool add_boxes = use_container && metadata_source && metadata_options &&
+      ((metadata_options->copy_exif && !metadata_source->exif.empty()) ||
+       (metadata_options->copy_xmp && !metadata_source->xmp.empty()));
+  if (add_boxes && JxlEncoderUseBoxes(encoder.get()) != JXL_ENC_SUCCESS)
+    throw std::runtime_error("cannot enable gain-map JPEG XL metadata boxes");
   JxlBasicInfo basic{};
   JxlEncoderInitBasicInfo(&basic);
   basic.xsize = width; basic.ysize = height; basic.bits_per_sample = 16;
@@ -151,6 +166,11 @@ static std::vector<uint8_t> encode_jxl_gainmap_raster(uint32_t width, uint32_t h
   const JxlPixelFormat format{channels, JXL_TYPE_UINT16, JXL_NATIVE_ENDIAN, 0};
   if (JxlEncoderAddImageFrame(frame, &format, pixels.data(), pixels.size() * sizeof(uint16_t)) != JXL_ENC_SUCCESS)
     throw std::runtime_error("cannot add gain-map JPEG XL raster");
+  if (add_boxes) {
+    JxlEncoderCloseFrames(encoder.get());
+    add_jxl_metadata_boxes(encoder.get(), *metadata_source, *metadata_options);
+    JxlEncoderCloseBoxes(encoder.get());
+  }
   JxlEncoderCloseInput(encoder.get());
   std::vector<uint8_t> output(1u << 20);
   uint8_t* next = output.data(); size_t available = output.size();
@@ -260,7 +280,8 @@ std::vector<uint8_t> encode_gainmap_jxl(const DecodedImage& decoded,
   map_color.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
   auto base_bytes = encode_jxl_gainmap_raster(decoded.info.width, decoded.info.height, base, 3,
                                                base_color, true, options.lossless,
-                                               options.image_quality, options.effort);
+                                               options.image_quality, options.effort,
+                                               &decoded, &options);
   auto map_bytes = encode_jxl_gainmap_raster(map_width, map_height, map, channels,
                                               map_color, false, options.lossless,
                                               options.gainmap_quality / 100.0f, options.effort);

@@ -28,7 +28,7 @@ Direct HDR classification does not require native CICP/NCLX. The resolver may ob
 | Ultra HDR JPEG              | normalized Exif, SDR-base ICC and ISO gain-map metadata                           | public libultrahdr has no arbitrary source-XMP setter; stale gain-map XMP is not copied |
 | HDR PNG                     | normalized eXIf, XMP, cICP and (for PQ) target ICC                                | HLG outputs omit ICC; source color signaling is replaced by the selected output space   |
 | Direct HDR TIFF             | XMP, HDR-aware CICP ICC, Orientation 1 and Software tag                           | arbitrary source EXIF IFD cloning is not implemented                                    |
-| JPEG XL                     | normalized EXIF/XMP boxes and native PQ/HLG structured color (direct mode)        | direct output uses structured color without ICC; gain-map output currently omits EXIF/XMP boxes |
+| JPEG XL                     | normalized EXIF/XMP boxes and native PQ/HLG structured color (direct) or SDR base color (gain-map) | direct output uses structured color without ICC                                         |
 | AVIF                        | normalized Exif/XMP items plus target NCLX                                        | conflicting source ICC/color signaling is not copied                                    |
 | FP16 scRGB JPEG XR          | WIC pixel format and codec properties                                             | current WIC encoder does not clone Exif/XMP/ICC payloads                                |
 | Photo Frame UHDR JPEG | generated UHDR gain-map metadata; captions use source EXIF and fill missing camera fields from XMP | source EXIF/XMP are not copied; Lossless, EXIF and XMP are fixed off |

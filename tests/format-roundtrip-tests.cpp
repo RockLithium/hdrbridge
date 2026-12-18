@@ -22,7 +22,7 @@ constexpr unsigned width = 64, height = 48;
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
 }
-void fixture(const std::filesystem::path& path, bool rotated = false) {
+void fixture(const std::filesystem::path& path, bool rotated = false, bool with_xmp = false) {
   FILE* file = nullptr;
   if (_wfopen_s(&file, path.c_str(), L"wb") || !file) throw std::runtime_error("fixture open failed");
   png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
@@ -38,6 +38,16 @@ void fixture(const std::filesystem::path& path, bool rotated = false) {
   if (rotated) {
     const png_byte exif[]{'I','I',42,0,8,0,0,0,1,0,0x12,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0};
     png_write_chunk(png, reinterpret_cast<png_const_bytep>("eXIf"), exif, sizeof(exif));
+  }
+  if (with_xmp) {
+    static constexpr char kXmpPayload[] =
+        "XML:com.adobe.xmp\0\0\0\0\0"
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>"
+        "</x:xmpmeta>";
+    png_write_chunk(png, reinterpret_cast<png_const_bytep>("iTXt"),
+                    reinterpret_cast<const png_byte*>(kXmpPayload),
+                    sizeof(kXmpPayload) - 1u);
   }
   std::vector<png_byte> row(width * 6u);
   for (unsigned y = 0; y < height; ++y) {
@@ -304,14 +314,41 @@ int main() {
       hdrbridge::clear_input_cache();
       compare_preview(reference, hdrbridge::decode_preview(path, width), c.rmse, c.name);
     }
-    fixture(dir / "oriented.png", true);
+    fixture(dir / "oriented.png", true, true);
     const auto oriented = hdrbridge::inspect(dir / "oriented.png");
     require(oriented.width == height && oriented.height == width, "EXIF orientation dimensions");
+    require(oriented.exif_present && oriented.xmp_present, "source EXIF/XMP fixture present");
     hdrbridge::ConversionOptions oriented_options; oriented_options.mode = "png-pq16";
     const auto oriented_result = hdrbridge::convert(dir / "oriented.png", dir / "oriented-out.png", oriented_options);
     require(oriented_result.verification.passed && oriented_result.verification.exact_roundtrip &&
             oriented_result.verification.width == height && oriented_result.verification.height == width,
             "EXIF orientation roundtrip");
+    for (int mask = 0; mask < 4; ++mask) {
+      const bool copy_exif = (mask & 1) != 0;
+      const bool copy_xmp = (mask & 2) != 0;
+      hdrbridge::ConversionOptions gm_options;
+      gm_options.mode = "jxl-pq16";
+      gm_options.output_representation = "gainmap";
+      gm_options.multi_channel_gainmap = true;
+      gm_options.gainmap_scale = 2;
+      gm_options.effort = 3;
+      gm_options.copy_exif = copy_exif;
+      gm_options.copy_xmp = copy_xmp;
+      const auto gm_out = dir / ("gain-meta-" + std::to_string(mask) + ".jxl");
+      const auto gm_result = hdrbridge::convert(dir / "oriented.png", gm_out, gm_options);
+      require(gm_result.success && gm_result.verification.passed,
+              "gain-map JXL metadata verification mask=" + std::to_string(mask));
+      const auto gm_info = hdrbridge::inspect(gm_out);
+      require(gm_info.exif_present == copy_exif && gm_info.xmp_present == copy_xmp,
+              "gain-map JXL metadata presence mask=" + std::to_string(mask));
+      require(gm_info.gain_map_present && gm_info.original_orientation == 1,
+              "gain-map JXL metadata preserves jhgm and normalized orientation mask=" + std::to_string(mask));
+      hdrbridge::clear_input_cache();
+      if (mask == 3) {
+        require(hdrbridge::gainmap::extract_gain_map(gm_out, nullptr, true).channels == 3,
+                "gain-map JXL with EXIF/XMP extracts cleanly");
+      }
+    }
     hdrbridge::ConversionOptions icc_options; icc_options.mode = "png-pq16"; icc_options.diagnostic_icc_only = true;
     require(hdrbridge::convert(src, dir / "icc.png", icc_options).verification.passed, "ICC-only output");
     require(hdrbridge::inspect(dir / "icc.png").asset_kind == "direct-hdr", "ICC-only classification");
