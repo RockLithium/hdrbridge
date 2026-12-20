@@ -121,7 +121,7 @@ final class Options {
     j.put("gainmap_export_format", new String[] {"original", "png", "tiff", "jpeg"}[extraction]);
     boolean pf = photoFrame && format != 6;
     j.put("photo_frame", pf);
-    j.put("luma_adjust_mode", format == 6 ? "identity" : lumaMode);
+    j.put("luma_mode", format == 6 ? "identity" : lumaMode);
     j.put("luma_target_nits", lumaTargetNits);
     j.put("luma_multiplier", lumaMultiplier);
     j.put("luma_midtone_follow", lumaMidtoneFollow);
@@ -159,7 +159,7 @@ final class Options {
     }
     Options o = defaults(rawFormat);
     o.photoFrame = j.optBoolean("photoFrame", j.optBoolean("photo_frame", false));
-    o.lumaMode = j.optString("lumaMode", j.optString("luma_adjust_mode", "identity"));
+    o.lumaMode = j.optString("lumaMode", j.optString("luma_mode", j.optString("luma_adjust_mode", "identity")));
     o.lumaTargetNits = j.optDouble("lumaTargetNits", j.optDouble("luma_target_nits", 1000.0));
     o.lumaMultiplier = j.optDouble("lumaMultiplier", j.optDouble("luma_multiplier", 1.0));
     o.lumaMidtoneFollow = j.optDouble("lumaMidtoneFollow", j.optDouble("luma_midtone_follow", 0.50));

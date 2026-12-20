@@ -79,9 +79,9 @@ int main(int argc, char** argv) {
         else if (flag.rfind("--frame-caption1=", 0) == 0) options.frame_caption1 = flag.substr(17);
         else if (flag.rfind("--frame-caption2=", 0) == 0) options.frame_caption2 = flag.substr(17);
         else if (flag.rfind("--luma-mode=", 0) == 0) {
-          options.luma_adjust_mode = flag.substr(12);
-          if (options.luma_adjust_mode != "identity" && options.luma_adjust_mode != "nits" &&
-              options.luma_adjust_mode != "mult")
+          options.luma_mode = flag.substr(12);
+          if (options.luma_mode != "identity" && options.luma_mode != "nits" &&
+              options.luma_mode != "mult")
             throw std::runtime_error("--luma-mode expects identity, nits or mult");
         }
         else if (flag.rfind("--luma-nits=", 0) == 0) options.luma_target_nits = luma_value(flag, 0, 10000);

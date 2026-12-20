@@ -20,7 +20,7 @@ struct LuminanceParams {
 
   static LuminanceParams from_options(const ConversionOptions& options) {
     LuminanceParams p;
-    p.mode = options.luma_adjust_mode;
+    p.mode = options.luma_mode;
     p.target_nits = options.luma_target_nits;
     p.multiplier = options.luma_multiplier;
     p.midtone_follow = options.luma_midtone_follow;

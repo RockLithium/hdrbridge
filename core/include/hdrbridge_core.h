@@ -162,7 +162,7 @@ struct ConversionOptions {
   std::string gainmap_export_format = "original";
   bool photo_frame = false;
   // mode: "identity" | "nits" | "mult"
-  std::string luma_adjust_mode = "identity";
+  std::string luma_mode = "identity";
   double luma_target_nits = 1000.0;
   double luma_multiplier = 1.0;
   double luma_midtone_follow = 0.50;

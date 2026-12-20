@@ -223,7 +223,7 @@ int main(){try{
               "black scRGB image must pass exact WIC roundtrip and standalone verification");
     }
     jxr.photo_frame = false;
-    jxr.luma_adjust_mode = "mult";
+    jxr.luma_mode = "mult";
     jxr.luma_multiplier = 0.25;
     const auto dark = convert(sdr, temp.dir / "dimmed.jxr", jxr);
     require(dark.verification.passed && dark.verification.exact_roundtrip &&

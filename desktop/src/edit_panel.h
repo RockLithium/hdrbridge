@@ -141,7 +141,7 @@ class EditWorkbench {
     toggle_left_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdToggleLeft);
     header_label_ = mk(L"STATIC", HB_UI("PREVIEW"), SS_LEFT | SS_CENTERIMAGE, 0);
     readout_top_ = mk(L"STATIC", L"P99.95 —", SS_RIGHT | SS_CENTERIMAGE | SS_PATHELLIPSIS, 0);
-    frame_btn_ = mk(L"BUTTON", HB_UI("Frame"), BS_PUSHBUTTON, kIdFrameBtn);
+    frame_btn_ = mk(L"BUTTON", HB_UI("Frame"), BS_OWNERDRAW, kIdFrameBtn);
     hist_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdHistBtn);
     reset_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdResetBtn);
     toggle_right_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdToggleRight);
@@ -275,7 +275,7 @@ class EditWorkbench {
     }
     if (root_) InvalidateRect(root_, nullptr, TRUE);
     for (HWND h : {sl_nits_, sl_mult_, sl_bias_, sl_color_, curve_, hist_,
-                   eye_lift_, eye_color_, hist_btn_, reset_btn_,
+                   eye_lift_, eye_color_, frame_btn_, hist_btn_, reset_btn_,
                    toggle_left_btn_, toggle_right_btn_, sliders_toggle_btn_}) {
       if (h) InvalidateRect(h, nullptr, TRUE);
     }
@@ -388,6 +388,7 @@ class EditWorkbench {
     color_boost_ = std::clamp(color_boost, 0.0, 1.0);
     frame_on_ = !extracting_ && frame_on;
     if (frame_on_) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    if (frame_btn_) InvalidateRect(frame_btn_, nullptr, TRUE);
     hist_dirty_ = true;
     sync_controls();
     if (curve_) InvalidateRect(curve_, nullptr, TRUE);
@@ -405,6 +406,7 @@ class EditWorkbench {
     if (frame_on_ == frame_on) return;
     frame_on_ = frame_on;
     if (frame_on_) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    if (frame_btn_) InvalidateRect(frame_btn_, nullptr, TRUE);
     render();
   }
 
@@ -1912,6 +1914,20 @@ class EditWorkbench {
         HGDIOBJ op = SelectObject(dc, bp), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
         Rectangle(dc, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom);
         SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(bp);
+        if (di->CtlID == kIdFrameBtn) {
+          const bool disabled = (di->itemState & ODS_DISABLED) != 0;
+          const COLORREF text_col = disabled ? self->muted_
+              : (self->frame_on_ ? RGB(100, 180, 250) : self->fg_);
+          wchar_t text[64]{};
+          GetWindowTextW(di->hwndItem, text, 64);
+          HGDIOBJ of = self->font_ ? SelectObject(dc, self->font_) : nullptr;
+          SetBkMode(dc, TRANSPARENT);
+          SetTextColor(dc, text_col);
+          RECT tr = di->rcItem;
+          DrawTextW(dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+          if (of) SelectObject(dc, of);
+          return TRUE;
+        }
         if (di->CtlID == kIdEyeLift) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_lift_ ? RGB(230, 120, 80) : self->fg_, self->bypass_lift_, self->dpi_);
         else if (di->CtlID == kIdEyeColor) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_color_ ? RGB(230, 120, 80) : self->fg_, self->bypass_color_, self->dpi_);
         else if (di->CtlID == kIdHistBtn) icons::draw_lucide_histogram(dc, di->rcItem, self->show_hist_ ? RGB(100, 180, 250) : self->fg_, self->dpi_);
@@ -1954,6 +1970,7 @@ class EditWorkbench {
         if (id == kIdFrameBtn) {
           self->frame_on_ = !self->frame_on_;
           if (self->frame_on_) { self->ensure_frame_overlay(); self->rebuild_frame_bg(); }
+          InvalidateRect(self->frame_btn_, nullptr, TRUE);
           self->render();
           if (self->on_frame_changed) self->on_frame_changed(self->frame_on_);
           return 0;

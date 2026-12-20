@@ -146,7 +146,7 @@ public class OptionsTest {
     assertTrue(j.getBoolean("photo_frame"));
     assertFalse(j.getBoolean("copy_exif"));
     assertFalse(j.getBoolean("copy_xmp"));
-    assertEquals("nits", j.getString("luma_adjust_mode"));
+    assertEquals("nits", j.getString("luma_mode"));
     assertEquals(1200.0, j.getDouble("luma_target_nits"), 1e-6);
     assertEquals(0.25, j.getDouble("luma_midtone_follow"), 1e-6);
     assertEquals(0.15, j.getDouble("luma_color_boost"), 1e-6);

@@ -64,7 +64,7 @@ hdrbridge::ConversionOptions options_from_json(const std::string& input) {
   OPTION(overwrite); OPTION(gainmap_export_format);
   OPTION(frame_format); OPTION(frame_font_path); OPTION(frame_logo_path);
   OPTION(frame_caption1); OPTION(frame_caption2);
-  OPTION(photo_frame); OPTION(luma_adjust_mode); OPTION(luma_target_nits);
+  OPTION(photo_frame); OPTION(luma_mode); OPTION(luma_target_nits);
   OPTION(luma_multiplier); OPTION(luma_midtone_follow); OPTION(luma_color_boost);
 #undef OPTION
   return o;

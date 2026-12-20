@@ -146,7 +146,6 @@ enum ControlId {
   ,IDC_PREVIEW_TOGGLE
   ,IDC_LOOK_LABEL
   ,IDC_LUMA_SUMMARY
-  ,IDC_LUMA_ADJUST
   ,IDC_LUMA_RESET
   ,IDC_PHOTO_FRAME
   ,IDC_RIGHT_SPLITTER
@@ -401,7 +400,6 @@ struct AppState {
   HWND right_splitter = nullptr;
   HWND look_label = nullptr;
   HWND luma_summary = nullptr;
-  HWND luma_adjust = nullptr;
   HWND luma_reset = nullptr;
   HWND photo_frame_check = nullptr;
   std::string luma_mode = "identity";  // "identity" | "nits" | "mult"
@@ -477,14 +475,14 @@ struct AppState {
     std::string frame_format = "jpeg";
     std::wstring suffix;
   };
-  std::array<DesktopFormatOptions, 8> format_options{};
+  std::array<DesktopFormatOptions, 7> format_options{};
   bool has_main_backup = false;
   int backup_active_format = 0;
   bool backup_use_suffix = true;
   bool backup_use_source_folder = true;
   std::filesystem::path backup_selected_folder;
   int backup_collision = 0;
-  std::array<DesktopFormatOptions, 8> backup_format_options{};
+  std::array<DesktopFormatOptions, 7> backup_format_options{};
   PreviewWorker preview_worker;
   std::shared_ptr<std::atomic_bool> preview_cancel;
   uint64_t preview_generation = 0;
@@ -1159,8 +1157,8 @@ std::wstring default_suffix_for_format(int format_index, int transfer_index) {
 
 AppState::DesktopFormatOptions default_format_options(int format) {
   AppState::DesktopFormatOptions opt;
-  constexpr int kDefaultQuality[] = {95, 4, 6, 90, 95, 95, 95, 95};
-  const int idx = std::clamp(format, 0, 7);
+  constexpr int kDefaultQuality[] = {95, 4, 6, 90, 95, 95, 95};
+  const int idx = std::clamp(format, 0, 6);
   opt.quality = kDefaultQuality[idx];
   opt.frame_png_compression = 4;
   opt.frame_avif_quality = 95;
@@ -1270,7 +1268,7 @@ void carry_custom_suffix(int previous_format, const AppState::DesktopFormatOptio
 }
 
 void load_conversion_settings(AppState* state) {
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 7; ++i) {
     state->format_options[static_cast<size_t>(i)] = default_format_options(i);
   }
   state->active_format = 0;
@@ -1339,7 +1337,7 @@ void load_conversion_settings(AppState* state) {
           }
         }
       } catch (...) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 7; ++i) {
           state->format_options[static_cast<size_t>(i)] = default_format_options(i);
         }
         state->active_format = 0;
@@ -1361,8 +1359,6 @@ void load_conversion_settings(AppState* state) {
     const int legacy_gamut_cicp = saved_index(L"OutputGamutCicp", 9, 12);
     const int normal_scale = saved_index(L"GainMapResolution", 2, 2);
     const int uhdr_channels = saved_index(L"GainMapChannels", 1, 1);
-    const int frame_scale = saved_index(L"FrameGainMapResolution", 2, 2);
-    const int frame_channels = saved_index(L"FrameGainMapChannels", 1, 1);
     const bool copy_exif = saved_index(L"CopyExif", 1, 1) != 0;
     const bool copy_xmp = saved_index(L"CopyXmp", 1, 1) != 0;
     const bool lossless = saved_index(L"Lossless", 1, 1) != 0;
@@ -1378,18 +1374,18 @@ void load_conversion_settings(AppState* state) {
         legacy_enc[index] = std::clamp(static_cast<int>(*value), 1, compression ? 9 : 100);
       }
     }
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 7; ++i) {
       auto& opt = state->format_options[static_cast<size_t>(i)];
       opt.quality = legacy_enc[static_cast<size_t>(i)];
       opt.frame_png_compression = legacy_enc[8];
-      opt.scale_index = i == 7 ? frame_scale : normal_scale;
-      opt.channels = i == 7 ? frame_channels : (i == 0 ? uhdr_channels : 1);
+      opt.scale_index = normal_scale;
+      opt.channels = i == 0 ? uhdr_channels : 1;
       opt.exif = copy_exif;
       opt.xmp = copy_xmp;
       opt.compressed = tiff_compressed;
       opt.extraction = gm_export;
       if (i == 3 || i == 4) opt.lossless = lossless;
-      if (i == saved_format && i < 7) {
+      if (i == saved_format) {
         const int max_transfer = (i == 3 || i == 5) ? 2 : (i == 1 ? 1 : 0);
         opt.transfer = std::clamp(legacy_transfer, 0, max_transfer);
         if (legacy_gamut_cicp == 12 || legacy_gamut_cicp == 9) {
@@ -1410,7 +1406,7 @@ void reset_conversion_settings(AppState* state) {
   cancel_task_edit(state);
   state->editing_task = -1;
   state->has_main_backup = false;
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 7; ++i) {
     state->format_options[static_cast<size_t>(i)] = default_format_options(i);
   }
   state->active_format = 0;
@@ -1461,7 +1457,7 @@ void save_layout(AppState* state) {
   payload["activeFormat"] = format_index;
   payload["useSuffix"] = use_suffix_to_save;
   nlohmann::json formats = nlohmann::json::array();
-  for (size_t i = 0; i < 8; ++i) {
+  for (size_t i = 0; i < 7; ++i) {
     const auto& opt = saved_options[i];
     formats.push_back({
         {"quality", opt.quality},
@@ -1987,8 +1983,20 @@ std::wstring source_summary(const hdrbridge::SourceInfo& i) {
       out << i.bit_depth << L"-bit  ";
     }
     out << widen(i.pixel_format) << L"  •  "
-        << (!i.range_known ? HB_UI("Unknown range") : i.full_range ? HB_UI("Full range") : HB_UI("Limited range"))
-        << HB_UI("\r\n\r\nNATIVE SIGNAL\r\n");
+        << (!i.range_known ? HB_UI("Unknown range") : i.full_range ? HB_UI("Full range") : HB_UI("Limited range"));
+    if (!i.color_model.empty() || i.is_float || i.has_alpha) {
+      out << L"\r\n";
+      bool need_sep = false;
+      auto append_part = [&](const std::wstring& part) {
+        if (need_sep) out << L"  •  ";
+        out << part;
+        need_sep = true;
+      };
+      if (!i.color_model.empty()) append_part(widen(i.color_model));
+      if (i.is_float) append_part(HB_UI("Float"));
+      if (i.has_alpha) append_part(HB_UI("Alpha"));
+    }
+    out << HB_UI("\r\n\r\nNATIVE SIGNAL\r\n");
     if (i.native_color_present) {
       out << widen(i.native_color_description) << L"  " << i.native_primaries
           << L" / " << i.native_transfer << L" / " << i.native_matrix
@@ -2031,9 +2039,9 @@ std::wstring source_summary(const hdrbridge::SourceInfo& i) {
     if (i.asset_kind != "direct-hdr" && i.asset_kind != "gain-map-hdr") {
       out << HB_UI("\r\nReference white  203 nit (BT.2408)");
     }
-    if (!i.signal_warning.empty()) {
-      out << HB_UI("\r\nWarning    ") << widen(i.signal_warning);
-    }
+  }
+  if (!i.signal_warning.empty()) {
+    out << HB_UI("\r\nWarning    ") << widen(i.signal_warning);
   }
   out << HB_UI("\r\n\r\nSOURCE METADATA\r\nEXIF  ") << metadata_status_label(i.exif_status)
       << L"\r\nXMP   " << metadata_status_label(i.xmp_status)
@@ -2099,10 +2107,10 @@ std::wstring task_summary(const ConversionTask& task) {
     output_label += L" + ";
     output_label += HB_UI("Photo Frame");
   }
-  if (task.options.conversion.luma_adjust_mode == "nits") {
+  if (task.options.conversion.luma_mode == "nits") {
     output_label += L" · " + std::to_wstring(static_cast<int>(
         std::llround(task.options.conversion.luma_target_nits))) + L"nit";
-  } else if (task.options.conversion.luma_adjust_mode == "mult") {
+  } else if (task.options.conversion.luma_mode == "mult") {
     wchar_t mbuf[32]{};
     swprintf_s(mbuf, L" · %.2f×", task.options.conversion.luma_multiplier);
     output_label += mbuf;
@@ -2272,7 +2280,7 @@ TaskOptions capture_task_options(AppState* state) {
   auto& options = captured.conversion;
   options.mode = narrow(captured.mode);
   options.photo_frame = (index != 6) && state->photo_frame_enabled;
-  options.luma_adjust_mode = index == 6 ? "identity" : state->luma_mode;
+  options.luma_mode = index == 6 ? "identity" : state->luma_mode;
   options.luma_target_nits = state->luma_target_nits;
   options.luma_multiplier = state->luma_multiplier;
   options.luma_midtone_follow = state->luma_midtone_follow;
@@ -2823,7 +2831,6 @@ void layout(AppState* s, int width, int height) {
 
   ShowWindow(s->look_label, SW_HIDE);
   ShowWindow(s->luma_summary, SW_HIDE);
-  ShowWindow(s->luma_adjust, SW_HIDE);
   ShowWindow(s->luma_reset, SW_HIDE);
 
   const int format_index = static_cast<int>(SendMessageW(s->format, CB_GETCURSEL, 0, 0));
@@ -3608,7 +3615,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->look_label = add_control(window, L"STATIC", HB_UI("LOOK"), SS_LEFT, IDC_LOOK_LABEL);
     owned->luma_summary = add_control(window, L"STATIC", HB_UI("Original (1.00×)"), SS_LEFT | SS_PATHELLIPSIS, IDC_LUMA_SUMMARY);
     owned->photo_frame_check = add_control(window, L"BUTTON", HB_UI("Frame"), BS_AUTOCHECKBOX, IDC_PHOTO_FRAME);
-    owned->luma_adjust = add_control(window, L"BUTTON", HB_UI("Adjust…"), BS_PUSHBUTTON, IDC_LUMA_ADJUST);
     owned->luma_reset = add_control(window, L"BUTTON", HB_UI("Reset"), BS_PUSHBUTTON, IDC_LUMA_RESET);
     owned->output_label = add_control(window, L"STATIC", HB_UI("EXPORT"), SS_LEFT, IDC_OUTPUT_LABEL);
     owned->inspector_label = add_control(window, L"STATIC", HB_UI("SOURCE INSPECTOR"), SS_LEFT, IDC_INSPECTOR_LABEL);
@@ -4314,7 +4320,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_HSCROLL:
       if (reinterpret_cast<HWND>(lparam) == state->quality) {
         const int format_index = std::clamp(
-            static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 7);
+            static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
         auto& opt = state->format_options[static_cast<size_t>(format_index)];
         const bool compression = is_compression_slider(format_index, opt);
         const int value = std::clamp(
@@ -4358,14 +4364,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case IDC_VERSION:
           if (HIWORD(wparam) == STN_CLICKED) start_update_check(state, true);
           return 0;
-        case IDC_LUMA_ADJUST:
-          if (!state->preview_enabled) {
-            state->preview_enabled = true;
-            ui::set_text(state->preview_toggle, HB_UI("Hide"));
-            save_layout(state);
-          }
-          if (!state->input.empty()) request_preview(state, state->input);
-          break;
         case IDC_LUMA_RESET:
           state->luma_mode = "identity";
           state->luma_multiplier = 1.0;
@@ -4470,7 +4468,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             const auto& task = state->conversion_tasks[static_cast<size_t>(selected)];
             state->editing_task = selected;
             state->input = task.source;
-            state->luma_mode = task.options.conversion.luma_adjust_mode;
+            state->luma_mode = task.options.conversion.luma_mode;
             state->luma_target_nits = task.options.conversion.luma_target_nits;
             state->luma_multiplier = task.options.conversion.luma_multiplier;
             state->luma_midtone_follow = task.options.conversion.luma_midtone_follow;
@@ -4563,7 +4561,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             const int prev_format = state->active_format;
             const int next_format = std::clamp(
                 static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
-            if (prev_format >= 0 && prev_format < 8 && prev_format != next_format) {
+            if (prev_format >= 0 && prev_format < 7 && prev_format != next_format) {
               state->format_options[static_cast<size_t>(prev_format)].suffix =
                   control_text(state->name_suffix);
               carry_custom_suffix(

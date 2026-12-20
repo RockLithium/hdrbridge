@@ -31,6 +31,7 @@ inline constexpr Translation translations[] = {
   {L" (above slider)", L"（超出滑块上限）"},
   {L" (below slider)", L"（低于滑块下限）"},
   {L"\r\nReference white  203 nit (BT.2408)", L"\r\n参考白点  203 nit（BT.2408）"},
+  {L"\r\nWarning    ", L"\r\n警告    "},
   {L"ACTIVITY", L"活动记录"}, {L"TASKS", L"任务"}, {L"Add files", L"添加文件"},
   {L"Drop or add supported HDR still images", L"拖入或添加支持的 HDR 静态图像"},
   {L"Remove", L"移除"}, {L"Clear", L"清空"}, {L"No file selected", L"未选择文件"},
