@@ -81,13 +81,16 @@ int wmain(int argc, wchar_t** argv) {
   HWND main = wait_for_window(L"HDRBridgeMainWindow", process.dwProcessId, true, 8000);
   if (!main) { finish(); return 4; }
   HWND edit_root = child_with_class(main, L"HDRBridgeEditRoot");
-  if (!edit_root || IsWindowVisible(edit_root)) { finish(); return 5; }
-  HWND preview_button = child_with_text(main, L"Preview");
-  if (!preview_button) { finish(); return 6; }
+  if (!edit_root) { finish(); return 5; }
+  const bool initially_visible = IsWindowVisible(edit_root) != FALSE;
+  HWND toggle_button = child_with_text(main, initially_visible ? L"Hide" : L"Preview");
+  if (!toggle_button) { finish(); return 6; }
   SetWindowPos(main, nullptr, 40, 40, 1500, 900, SWP_NOZORDER);
-  click_button(main, preview_button);
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  if (!IsWindowVisible(edit_root)) { finish(); return 7; }
+  if (!initially_visible) {
+    click_button(main, toggle_button);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    if (!IsWindowVisible(edit_root)) { finish(); return 7; }
+  }
   HWND hide_button = child_with_text(main, L"Hide");
   if (!hide_button) { finish(); return 8; }
   HWND canvas = child_with_class(edit_root, L"HDRBridgeEditCanvas");
@@ -129,6 +132,13 @@ int wmain(int argc, wchar_t** argv) {
   click_button(main, child_with_text(main, L"Preview"));
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   if (!IsWindowVisible(edit_root)) { finish(); return 15; }
+  if (!initially_visible) {
+    HWND current_hide = child_with_text(main, L"Hide");
+    if (current_hide) {
+      click_button(main, current_hide);
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+  }
   finish();
   std::cout << "preview UI smoke passed\n";
   return 0;

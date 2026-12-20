@@ -77,23 +77,45 @@
       "enum": ["original", "png", "tiff", "jpeg"],
       "default": "original"
     },
-    "targetPeakNits": {
-      "description": "Zero means Faithful/Auto; otherwise an explicit libultrahdr target peak.",
-      "type": "number",
-      "anyOf": [
-        { "const": 0 },
-        { "minimum": 203, "maximum": 10000 }
-      ],
-      "default": 0
-    },
     "outputGamut": {
       "enum": ["rec2020", "p3"],
       "default": "rec2020"
     },
+    "outputRepresentation": {
+      "description": "Output HDR representation for formats supporting both direct HDR and ISO gain maps (AVIF, JPEG XL).",
+      "enum": ["direct", "gainmap"],
+      "default": "direct"
+    },
     "outputTransfer": {
-      "description": "Direct HDR transfer. HLG is limited to BT.2100/Rec.2020 outputs.",
+      "description": "Direct HDR transfer. PNG, JPEG XL, and AVIF support HLG with Rec.2020 or Display P3.",
       "enum": ["pq", "hlg"],
       "default": "pq"
+    },
+    "embedHdrIcc": {
+      "type": "boolean",
+      "default": true
+    },
+    "pngCompressionLevel": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9,
+      "default": 4
+    },
+    "tiffCompressionLevel": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9,
+      "default": 6
+    },
+    "tiffCompressed": {
+      "type": "boolean",
+      "default": true
+    },
+    "avifSpeed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9,
+      "default": 6
     },
     "jxlDistance": {
       "type": [
@@ -107,6 +129,57 @@
         "integer",
         "null"
       ]
+    },
+    "photoFrame": {
+      "description": "Enable optional Frame overlay on standard image outputs (disabled for gain-map extraction).",
+      "type": "boolean",
+      "default": false
+    },
+    "frameFontPath": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "frameCaption1": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "frameCaption2": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "lumaMode": {
+      "enum": ["identity", "nits", "mult"],
+      "default": "identity"
+    },
+    "lumaTargetNits": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10000,
+      "default": 1000
+    },
+    "lumaMultiplier": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 50,
+      "default": 1
+    },
+    "lumaMidtoneFollow": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 0.95,
+      "default": 0.5
+    },
+    "lumaColorBoost": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0
     },
     "copyExif": {
       "type": "boolean",

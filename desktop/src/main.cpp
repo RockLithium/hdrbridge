@@ -1128,6 +1128,9 @@ void load_split_layout(AppState* state) {
   if (const auto value = read_layout_value(L"FilesPanelHeight")) {
     state->files_panel_height = static_cast<int>(*value);
   }
+  if (const auto value = read_layout_value(L"PreviewEnabled")) {
+    state->preview_enabled = (*value != 0);
+  }
 }
 
 int saved_index(const wchar_t* name, int fallback, int maximum) {
@@ -1432,6 +1435,7 @@ void save_layout(AppState* state) {
   write_layout_value(key, L"TriRightWidth", static_cast<DWORD>(state->tri_right_width));
   write_layout_value(key, L"ActivityPanelHeight", static_cast<DWORD>(state->activity_panel_height));
   write_layout_value(key, L"FilesPanelHeight", static_cast<DWORD>(state->files_panel_height));
+  write_layout_value(key, L"PreviewEnabled", state->preview_enabled ? 1u : 0u);
   // If closing mid-task-edit, persist the main page's backed-up defaults rather than the task draft.
   auto saved_options = state->has_main_backup ? state->backup_format_options : state->format_options;
   const int format_index = state->has_main_backup
@@ -3768,7 +3772,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     if (state->edit_workbench) {
       state->edit_workbench->set_theme(state->dark, state->background_color,
           state->surface_color, state->text_color, state->muted_text_color, state->font);
+      if (state->preview_enabled) {
+        state->edit_workbench->set_params(
+            state->luma_mode, state->luma_target_nits, state->luma_multiplier,
+            state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
+      }
     }
+    ui::set_text(state->preview_toggle,
+                 state->preview_enabled ? HB_UI("Hide") : HB_UI("Preview"));
     refresh_inspector(state);
     refresh_activity(state);
     update_mode_ui(state);
@@ -4351,6 +4362,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           if (!state->preview_enabled) {
             state->preview_enabled = true;
             ui::set_text(state->preview_toggle, HB_UI("Hide"));
+            save_layout(state);
           }
           if (!state->input.empty()) request_preview(state, state->input);
           break;
@@ -4391,6 +4403,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                          state->preview_enabled ? HB_UI("Hide") : HB_UI("Preview"));
           RECT cr{}; GetClientRect(window, &cr);
           layout(state, cr.right, cr.bottom);
+          save_layout(state);
           break;
         }
         case IDC_OPEN: choose_source(state); break;

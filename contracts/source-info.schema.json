@@ -20,12 +20,15 @@
       "type": "string"
     },
     "assetKind": {
-      "enum": ["direct-hdr", "gain-map-hdr", "non-PQ/unknown"]
+      "enum": ["direct-hdr", "gain-map-hdr", "non-HDR"]
     },
     "gainMapPresent": {
       "type": "boolean"
     },
     "gainMapFamily": {
+      "type": "string"
+    },
+    "gainMapDefaultExportExtension": {
       "type": "string"
     },
     "gainMapItems": {
@@ -97,6 +100,13 @@
     "height": {
       "type": "integer"
     },
+    "orientation": {
+      "type": "object",
+      "properties": {
+        "source": { "type": "integer", "minimum": 0 },
+        "canonical": { "type": "integer", "minimum": 0 }
+      }
+    },
     "containerBrand": {
       "type": [
         "string",
@@ -124,6 +134,14 @@
         "null"
       ]
     },
+    "tileWidth": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "tileHeight": {
+      "type": "integer",
+      "minimum": 0
+    },
     "codec": {
       "type": [
         "string",
@@ -143,11 +161,7 @@
       "type": "string"
     },
     "range": {
-      "enum": [
-        "full",
-        "limited",
-        "unknown"
-      ]
+      "$ref": "#/$defs/rangeValue"
     },
     "color": {
       "type": "object",
@@ -186,6 +200,55 @@
         }
       }
     },
+    "nativeSignal": {
+      "type": "object",
+      "properties": {
+        "present": { "type": "boolean" },
+        "description": { "type": "string" },
+        "primaries": { "type": "integer" },
+        "transfer": { "type": "integer" },
+        "matrix": { "type": "integer" },
+        "range": { "$ref": "#/$defs/rangeValue" }
+      }
+    },
+    "iccSignal": {
+      "type": "object",
+      "properties": {
+        "present": { "type": "boolean" },
+        "description": { "type": "string" },
+        "version": { "type": "string" },
+        "cicpPresent": { "type": "boolean" },
+        "primaries": { "type": "integer" },
+        "transfer": { "type": "integer" },
+        "transferName": { "type": "string" },
+        "matrix": { "type": "integer" },
+        "range": { "$ref": "#/$defs/rangeValue" }
+      }
+    },
+    "resolvedColor": {
+      "type": "object",
+      "properties": {
+        "source": { "type": "string" },
+        "conflict": { "type": "boolean" },
+        "primaries": { "type": "integer" },
+        "transfer": { "type": "integer" },
+        "transferName": { "type": "string" },
+        "matrix": { "type": "integer" },
+        "representation": { "type": "string" }
+      }
+    },
+    "colorModel": {
+      "type": "string"
+    },
+    "isFloat": {
+      "type": "boolean"
+    },
+    "hasAlpha": {
+      "type": "boolean"
+    },
+    "signalWarning": {
+      "type": "string"
+    },
     "exifPresent": {
       "type": "boolean"
     },
@@ -206,6 +269,9 @@
     }
   },
   "$defs": {
+    "rangeValue": {
+      "enum": ["full", "limited", "unknown"]
+    },
     "metadataStatus": {
       "enum": ["present", "absent", "unsupported", "read-error"]
     },
