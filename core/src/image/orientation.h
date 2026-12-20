@@ -16,6 +16,10 @@ RasterTransformResult normalize_rgb16(std::vector<uint16_t>& rgb,
                                       uint32_t width,
                                       uint32_t height,
                                       uint8_t exif_orientation);
+RasterTransformResult normalize_rgb_float(std::vector<float>& rgb,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint8_t exif_orientation);
 RasterTransformResult normalize_plane16(std::vector<uint16_t>& plane,
                                         uint32_t width,
                                         uint32_t height,

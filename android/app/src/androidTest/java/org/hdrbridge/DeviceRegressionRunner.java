@@ -187,7 +187,7 @@ public final class DeviceRegressionRunner extends Instrumentation {
     } else if (!"content".equals(inputUri.getScheme())) throw new IOException("inputUri must be a content URI or an app-local file URI");
     if (outputName.isEmpty() || !outputName.equals(new File(outputName).getName()) || outputName.equals(".") || outputName.equals("..")
         || !outputName.toLowerCase(java.util.Locale.ROOT).endsWith(".jpg")) throw new IOException("outputName must be a .jpg filename");
-    String folderValue = getTargetContext().getSharedPreferences("android_options_v2", 0).getString("folder", "");
+    String folderValue = getTargetContext().getSharedPreferences(Options.PREFERENCES, 0).getString("folder", "");
     if (folderValue.isEmpty()) throw new IOException("No persisted SAF output folder in app preferences");
     Uri folder = Uri.parse(folderValue);
     Options appOptions = Options.defaults(0);
@@ -307,7 +307,7 @@ public final class DeviceRegressionRunner extends Instrumentation {
           dest = scanned[0];
           if (dest == null) throw new IOException("MediaScanner returned no content URI");
         } else if (saf) {
-          String folderValue = getTargetContext().getSharedPreferences("android_options_v2", 0).getString("folder", "");
+          String folderValue = getTargetContext().getSharedPreferences(Options.PREFERENCES, 0).getString("folder", "");
           if (folderValue.isEmpty()) throw new IOException("No persisted SAF output folder in app preferences");
           Uri folder = Uri.parse(folderValue);
           dest = AppModel.get(getTargetContext()).createUnique(folder, name);
@@ -486,7 +486,7 @@ public final class DeviceRegressionRunner extends Instrumentation {
   }
   private void writeReport(File file, JSONArray results, int passed, int total) throws Exception {
     JSONObject report = new JSONObject();
-    report.put("currentSettings", new JSONObject(getTargetContext().getSharedPreferences("android_options_v2", 0).getAll()));
+    report.put("currentSettings", new JSONObject(getTargetContext().getSharedPreferences(Options.PREFERENCES, 0).getAll()));
     report.put("jobs", results);
     report.put("passed", passed);
     report.put("total", total);

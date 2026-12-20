@@ -23,6 +23,7 @@ Primary dependencies:
 | Roboto | Photo Frame typography | Apache-2.0; license text retained with bundled assets |
 | stb | Photo Frame font rasterization | MIT; license text retained with bundled assets |
 | NanoSVG | Photo Frame SVG support | zlib; license text retained with bundled assets |
+| Lucide | Windows Edit & Preview vector icon paths | ISC (portions Feather / MIT); license text bundled in `licenses/lucide.txt` |
 | Expat | XMP parsing across Windows, Android and Web | MIT; exact installed text bundled |
 
 ## Linking

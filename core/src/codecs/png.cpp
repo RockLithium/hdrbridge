@@ -1,7 +1,9 @@
 #include "codecs/png.h"
 #include "color/icc_profile.h"
+#include "color/sdr_input.h"
 #include "color/signaling.h"
 #include "color/gamut.h"
+#include "color/luminance_mapping.h"
 #include "color/pq.h"
 #include "image/orientation.h"
 #include "infrastructure/files.h"
@@ -194,19 +196,65 @@ static void png_read_memory(png_structp png, png_bytep output, png_size_t length
   reader->offset += length;
 }
 
-bool find_png_cicp(const std::vector<uint8_t>& bytes, std::array<uint8_t, 4>& cicp) {
-  if (bytes.size() < 8 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0) return false;
+enum class PngCicpStatus { absent, invalid_syntax, invalid_values, valid };
+
+static PngCicpStatus parse_png_cicp(const std::vector<uint8_t>& bytes,
+                                    std::array<uint8_t, 4>& cicp,
+                                    std::string* reason = nullptr) {
+  if (bytes.size() < 8 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) != 0) {
+    return PngCicpStatus::absent;
+  }
   size_t offset = 8;
+  bool seen_plte = false;
+  bool seen_idat = false;
+  bool seen_cicp = false;
+  PngCicpStatus status = PngCicpStatus::absent;
   while (offset + 12 <= bytes.size()) {
     const uint32_t length = be32(bytes.data() + offset);
-    if (length > bytes.size() - offset - 12) return false;
-    if (std::memcmp(bytes.data() + offset + 4, "cICP", 4) == 0 && length == 4) {
+    if (length > bytes.size() - offset - 12) return status;
+    const uint8_t* type = bytes.data() + offset + 4;
+    if (std::memcmp(type, "PLTE", 4) == 0) seen_plte = true;
+    else if (std::memcmp(type, "IDAT", 4) == 0) seen_idat = true;
+    else if (std::memcmp(type, "IEND", 4) == 0) break;
+    else if (std::memcmp(type, "cICP", 4) == 0) {
+      if (seen_cicp) {
+        if (reason) *reason = "duplicate PNG cICP chunk";
+        return PngCicpStatus::invalid_syntax;
+      }
+      seen_cicp = true;
+      // PNG 3rd ed. §11.3.3.1: cICP must precede PLTE and IDAT.
+      if (seen_plte || seen_idat) {
+        if (reason) *reason = "PNG cICP chunk must precede PLTE and IDAT";
+        return PngCicpStatus::invalid_syntax;
+      }
+      if (length != 4) {
+        if (reason) *reason = "invalid PNG cICP chunk length";
+        return PngCicpStatus::invalid_syntax;
+      }
+      const uint32_t stored_crc = be32(bytes.data() + offset + 8 + length);
+      uLong calc_crc = crc32(0L, Z_NULL, 0);
+      calc_crc = crc32(calc_crc, bytes.data() + offset + 4, 4u + length);
+      if (static_cast<uint32_t>(calc_crc) != stored_crc) {
+        if (reason) *reason = "PNG cICP chunk CRC mismatch";
+        return PngCicpStatus::invalid_syntax;
+      }
       std::copy_n(bytes.data() + offset + 8, 4, cicp.begin());
-      return true;
+      if (cicp[2] != 0 || cicp[3] > 1) {
+        if (reason) *reason = cicp[2] != 0
+            ? "PNG cICP matrix must be 0 (RGB)"
+            : "PNG cICP video full-range flag must be 0 or 1";
+        status = PngCicpStatus::invalid_values;
+      } else {
+        status = PngCicpStatus::valid;
+      }
     }
     offset += static_cast<size_t>(length) + 12u;
   }
-  return false;
+  return status;
+}
+
+bool find_png_cicp(const std::vector<uint8_t>& bytes, std::array<uint8_t, 4>& cicp) {
+  return parse_png_cicp(bytes, cicp) == PngCicpStatus::valid;
 }
 
 Verification decode_png(const std::vector<uint8_t>& bytes,
@@ -264,7 +312,9 @@ Verification decode_png(const std::vector<uint8_t>& bytes,
   const bool has_icc = png_get_iCCP(png, info, &profile_name, &profile_compression, &profile, &profile_size) != 0 && profile_size > 0;
   png_destroy_read_struct(&png, &info, nullptr);
   std::array<uint8_t, 4> cicp{};
-  const bool has_cicp = find_png_cicp(bytes, cicp);
+  std::string cicp_error;
+  const PngCicpStatus cicp_status = parse_png_cicp(bytes, cicp, &cicp_error);
+  const bool has_cicp = cicp_status == PngCicpStatus::valid;
   const bool rec2020 = has_cicp && cicp == std::array<uint8_t, 4>{9, 16, 0, 1};
   const bool p3 = has_cicp && cicp == std::array<uint8_t, 4>{12, 16, 0, 1};
   const bool hlg = has_cicp && (cicp == std::array<uint8_t, 4>{9, 18, 0, 1} ||
@@ -318,10 +368,103 @@ static void png_input_warning(png_structp png, png_const_charp message) {
   }
 }
 
+// Keep libpng's jump target inside each call. Buffers and decoded image
+// objects live in the caller and unwind normally on a truncated IDAT.
+template<class Fn>
+static auto png_checked(png_structp png, Fn fn) {
+  if (setjmp(png_jmpbuf(png))) throw std::runtime_error("PNG input decode failed");
+  return fn();
+}
+
+static void read_png_rgb_alpha16(png_structp png, DecodedImage& decoded,
+                                 png_uint_32 width, png_uint_32 height,
+                                 int passes, png_size_t row_bytes, png_byte out_channels) {
+  const size_t pixel_count = static_cast<size_t>(width) * height;
+  decoded.rgb.resize(pixel_count * 3u);
+  if (out_channels == 4) decoded.alpha.resize(pixel_count);
+  if (passes == 1 && out_channels == 3) {
+    std::vector<png_bytep> rows(height);
+    for (uint32_t y = 0; y < height; ++y) {
+      rows[y] = reinterpret_cast<png_bytep>(decoded.rgb.data() + static_cast<size_t>(y) * width * 3u);
+    }
+    png_checked(png, [&] { png_read_image(png, rows.data()); });
+  } else if (passes == 1 && out_channels == 4) {
+    std::vector<uint16_t> row(static_cast<size_t>(width) * 4u);
+    for (uint32_t y = 0; y < height; ++y) {
+      png_checked(png, [&] { png_read_row(png, reinterpret_cast<png_bytep>(row.data()), nullptr); });
+      const size_t offset = static_cast<size_t>(y) * width;
+      for (uint32_t x = 0; x < width; ++x) {
+        const size_t s = static_cast<size_t>(x) * 4u;
+        const size_t d = (offset + x) * 3u;
+        decoded.rgb[d + 0u] = row[s + 0u];
+        decoded.rgb[d + 1u] = row[s + 1u];
+        decoded.rgb[d + 2u] = row[s + 2u];
+        decoded.alpha[offset + x] = row[s + 3u];
+      }
+    }
+  } else if (out_channels == 3 && row_bytes == static_cast<size_t>(width) * 3u * sizeof(uint16_t)) {
+    for (int pass = 0; pass < passes; ++pass) {
+      for (png_uint_32 y = 0; y < height; ++y) {
+        png_checked(png, [&] { png_read_row(png,
+                     reinterpret_cast<png_bytep>(decoded.rgb.data() + static_cast<size_t>(y) * width * 3u),
+                     nullptr); });
+      }
+    }
+  } else {
+    std::vector<png_byte> raster(static_cast<size_t>(row_bytes) * height);
+    for (int pass = 0; pass < passes; ++pass) {
+      for (png_uint_32 y = 0; y < height; ++y) {
+        png_checked(png, [&] { png_read_row(png, raster.data() + static_cast<size_t>(y) * row_bytes, nullptr); });
+      }
+    }
+    parallel_row_blocks(height, width, [&](size_t y_begin, size_t y_end) {
+      for (size_t y = y_begin; y < y_end; ++y) {
+        const auto* src = reinterpret_cast<const uint16_t*>(raster.data() + y * row_bytes);
+        const size_t offset = y * width;
+        for (uint32_t x = 0; x < width; ++x) {
+          const size_t s = static_cast<size_t>(x) * out_channels;
+          const size_t d = (offset + x) * 3u;
+          decoded.rgb[d + 0u] = src[s + 0u];
+          decoded.rgb[d + 1u] = src[s + 1u];
+          decoded.rgb[d + 2u] = src[s + 2u];
+          if (out_channels == 4) decoded.alpha[offset + x] = src[s + 3u];
+        }
+      }
+    });
+  }
+}
+
+static void decode_limited_hdr_png(DecodedImage& image, int depth,
+                                   const std::array<double, 9>& matrix,
+                                   const std::array<double, 3>& weights) {
+  const bool hlg = image.info.transfer == 18;
+  // libpng expands each 8-bit channel by 257. The nominal 16-bit video
+  // range, however, scales the same black/white codes by 256.
+  const double code_scale = depth == 8 ? 257.0 : 256.0;
+  std::vector<double> lut(65536);
+  for (size_t code = 0; code < lut.size(); ++code) {
+    const double signal = (code / code_scale - 16.0) / 219.0;
+    lut[code] = hlg ? transfer::extended_hlg_scene(signal) : transfer::extended_pq_to_nits(signal);
+  }
+  parallel_pixel_blocks(image.rgb.size() / 3u, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      auto* pixel = image.rgb.data() + 3 * i;
+      const double r = lut[pixel[0]], g = lut[pixel[1]], b = lut[pixel[2]];
+      const double gain = hlg ? 1000.0 * std::pow(
+          std::max(0.0, r * weights[0] + g * weights[1] + b * weights[2]), 0.2) : 1.0;
+      const auto rgb = apply_gamut_matrix(matrix, r, g, b);
+      for (size_t c = 0; c < 3; ++c)
+        pixel[c] = static_cast<uint16_t>(std::llround(forward_pq(rgb[c] * gain) * 65535.0));
+    }
+  });
+}
+
 DecodedImage decode_png_input(const std::filesystem::path& path) {
   const auto bytes = read_file(path);
   std::array<uint8_t, 4> cicp{};
-  const bool has_cicp = find_png_cicp(bytes, cicp);
+  std::string cicp_error;
+  const PngCicpStatus cicp_status = parse_png_cicp(bytes, cicp, &cicp_error);
+  const bool has_cicp = cicp_status == PngCicpStatus::valid;
   PngInputWarnings warnings;
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, &warnings, nullptr, png_input_warning);
   png_infop info = png ? png_create_info_struct(png) : nullptr;
@@ -329,13 +472,14 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
     if (png) png_destroy_read_struct(&png, nullptr, nullptr);
     throw std::runtime_error("cannot create PNG input decoder");
   }
-  if (setjmp(png_jmpbuf(png))) {
-    png_destroy_read_struct(&png, &info, nullptr);
-    throw std::runtime_error("PNG input decode failed");
-  }
+  struct InputGuard {
+    png_structp& png;
+    png_infop& info;
+    ~InputGuard() { if (png) png_destroy_read_struct(&png, &info, nullptr); }
+  } guard{png, info};
   PngMemoryReader reader{bytes.data(), bytes.size()};
-  png_set_read_fn(png, &reader, png_read_memory);
-  png_read_info(png, info);
+  png_checked(png, [&] { png_set_read_fn(png, &reader, png_read_memory); });
+  png_checked(png, [&] { png_read_info(png, info); });
   png_uint_32 width = 0, height = 0; int bit_depth = 0, color_type = 0, interlace = 0, compression = 0, filter = 0;
   png_get_IHDR(png, info, &width, &height, &bit_depth, &color_type, &interlace, &compression, &filter);
   DecodedImage decoded;
@@ -358,9 +502,21 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
   decoded.info.pixel_format = std::to_string(bit_depth) + "-bit " + color_layout;
   decoded.info.color_signal_kind = "Unknown";
   decoded.info.bit_depth = static_cast<uint32_t>(bit_depth);
-  decoded.info.chroma = color_type == PNG_COLOR_TYPE_RGB ? "4:4:4 RGB" :
-                        color_type == PNG_COLOR_TYPE_RGB_ALPHA ? "4:4:4 RGBA" :
-                        color_layout;
+  const bool has_trns_chunk = png_get_valid(png, info, PNG_INFO_tRNS) != 0;
+  decoded.info.chroma = color_type == PNG_COLOR_TYPE_RGB
+                            ? (has_trns_chunk ? "4:4:4 RGBA" : "4:4:4 RGB")
+                        : color_type == PNG_COLOR_TYPE_RGB_ALPHA ? "4:4:4 RGBA"
+                        : color_type == PNG_COLOR_TYPE_GRAY
+                            ? (has_trns_chunk ? "Gray+Alpha" : color_layout)
+                        : color_layout;
+  decoded.info.color_model = (color_type == PNG_COLOR_TYPE_GRAY ||
+                              color_type == PNG_COLOR_TYPE_GRAY_ALPHA) ? "Gray" : "RGB";
+  decoded.info.has_alpha = (color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
+                            color_type == PNG_COLOR_TYPE_GRAY_ALPHA ||
+                            has_trns_chunk);
+  if (cicp_status == PngCicpStatus::invalid_syntax || cicp_status == PngCicpStatus::invalid_values) {
+    decoded.info.signal_warning = cicp_error;
+  }
   if (has_cicp) {
     decoded.info.native_color_present = true;
     decoded.info.native_primaries = cicp[0];
@@ -376,8 +532,9 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
   png_uint_32 profile_size = 0;
   const bool has_icc = png_get_iCCP(png, info, &profile_name, &profile_compression,
                                     &profile_data, &profile_size) != 0 && profile_size > 0;
-  store_icc_signal(decoded.info, parse_icc_signal(has_icc ? profile_data : nullptr,
-                                                  has_icc ? profile_size : 0));
+  const auto parsed_icc = parse_icc_signal(has_icc ? profile_data : nullptr,
+                                           has_icc ? profile_size : 0);
+  store_icc_signal(decoded.info, parsed_icc);
   if (warnings.icc_illuminant) {
     // Some exported profiles round the D50 Z coordinate down by one s15Fixed16
     // unit. Keep the original profile and report larger deviations.
@@ -390,6 +547,69 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
   else if (has_icc && profile_name) decoded.info.profile = profile_name;
   resolve_color_signaling(decoded.info, true);
   decoded.info.color_signal_kind = decoded.info.resolved_signaling_source;
+  if (cicp_status == PngCicpStatus::invalid_values) {
+    if (decoded.info.icc_status == "present") {
+      decoded.info.signal_warning = cicp_error + "; fell back to ICC profile";
+    } else {
+      throw std::runtime_error("Invalid PNG cICP: " + cicp_error);
+    }
+  } else if (cicp_status == PngCicpStatus::invalid_syntax && decoded.info.icc_status == "present") {
+    decoded.info.signal_warning = cicp_error + "; fell back to ICC profile";
+  }
+  // An understood cICP has precedence over iCCP, even for an SDR source.
+  const bool sdr_cicp = has_cicp &&
+      specified_cicp(cicp[0]) && specified_cicp(cicp[1]) &&
+      supported_sdr_cicp(cicp[0], cicp[1]) && !hdr_transfer(cicp[1]);
+  if (sdr_cicp) {
+    decoded.info.asset_kind = "non-HDR";
+    decoded.info.transfer_kind = HdrTransfer::unknown;
+    decoded.info.primaries = cicp[0];
+    decoded.info.transfer = cicp[1];
+    decoded.info.matrix = cicp[2];
+    decoded.info.full_range = cicp[3] != 0;
+    decoded.info.range_known = true;
+    decoded.info.resolved_signaling_source = decoded.info.color_signal_kind = "Native";
+  }
+  if (decoded.info.color_signaling_conflict && (sdr_cicp || (has_cicp && hdr_color(cicp[0], cicp[1])))) {
+    decoded.info.signal_warning = "PNG cICP and ICC disagree; using cICP";
+    decoded.info.resolved_signaling_source = decoded.info.color_signal_kind = "Native";
+  }
+#if defined(_WIN32) || defined(__ANDROID__)
+  // Extended HDR primaries: valid RGB/Gray ICC or cHRM with explicit HDR transfer.
+  std::array<double, 8> custom_hdr_xy{};
+  std::vector<uint8_t> hdr_icc_bytes;
+  if (decoded.info.asset_kind != "direct-hdr" && !sdr_cicp) {
+    const uint16_t candidate_tc = has_cicp && hdr_transfer(cicp[1]) ? cicp[1]
+        : (parsed_icc.valid && hdr_transfer(parsed_icc.transfer) ? parsed_icc.transfer : 0);
+    if (candidate_tc != 0) {
+      std::array<double, 9> test_m{};
+      std::array<double, 3> test_w{};
+      const bool is_gray_hdr = (decoded.info.color_model == "Gray") &&
+          (has_cicp || parsed_icc.is_gray);
+      const bool icc_rgb_hdr = has_icc && parsed_icc.valid && !parsed_icc.is_cmyk &&
+          !parsed_icc.is_gray && (!has_cicp || !specified_cicp(cicp[0])) &&
+          icc_rgb_to_rec2020_and_luma({profile_data, profile_size}, test_m, test_w);
+      const bool chrm_hdr = has_cicp && !specified_cicp(cicp[0]) &&
+          png_get_cHRM(png, info, &custom_hdr_xy[0], &custom_hdr_xy[1],
+                       &custom_hdr_xy[2], &custom_hdr_xy[3],
+                       &custom_hdr_xy[4], &custom_hdr_xy[5],
+                       &custom_hdr_xy[6], &custom_hdr_xy[7]) != 0;
+      if (is_gray_hdr || icc_rgb_hdr || chrm_hdr) {
+        decoded.info.asset_kind = "direct-hdr";
+        decoded.info.transfer = candidate_tc;
+        decoded.info.transfer_kind = public_transfer_kind(candidate_tc);
+        decoded.info.primaries = has_cicp ? cicp[0] : (parsed_icc.primaries ? parsed_icc.primaries : 0);
+        decoded.info.full_range = has_cicp ? (cicp[3] != 0)
+            : (parsed_icc.cicp_present ? parsed_icc.full_range : true);
+        decoded.info.range_known = true;
+        decoded.info.resolved_signaling_source = icc_rgb_hdr ? "ICC"
+            : chrm_hdr ? "PNG cICP + cHRM" : (has_cicp ? "Native" : "ICC");
+        decoded.info.color_signal_kind = decoded.info.resolved_signaling_source;
+        if (icc_rgb_hdr) hdr_icc_bytes.assign(profile_data, profile_data + profile_size);
+      }
+    }
+  }
+#endif
   decoded.info.exif_status = "absent";
   decoded.info.xmp_status = "absent";
 #ifdef PNG_eXIf_SUPPORTED
@@ -422,85 +642,192 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
   };
   read_xmp();
   if (decoded.info.asset_kind != "direct-hdr") {
-    // A parsed header alone is not enough to call an SDR PNG decodable.
-    // Consume the complete image stream so truncated/corrupt IDAT data is a
-    // decode error, while avoiding allocation of a canonical HDR raster.
-    const int passes = png_set_interlace_handling(png);
-    png_read_update_info(png, info);
+#if defined(_WIN32) || defined(__ANDROID__)
+    std::vector<uint8_t> input_icc;
+    if (has_icc && !sdr_cicp) input_icc.assign(profile_data, profile_data + profile_size);
+    const bool use_cicp = sdr_cicp || (has_cicp &&
+        decoded.info.icc_status != "present" &&
+        (specified_cicp(cicp[0]) || specified_cicp(cicp[1])));
+    decoded.info.native_color_present = use_cicp;
+    auto input_color = sdr_input_color(decoded.info, input_icc, use_cicp);
+    decoded.info.native_color_present = has_cicp;
+    if (use_cicp && cicp[3] == 0 && (bit_depth >= 8 || color_type == PNG_COLOR_TYPE_PALETTE)) {
+      // Indexed PNG palette entries are always 8-bit values expanded by 257 to 16-bit (even for 1/2/4-bit indices).
+      const uint32_t effective_bits = color_type == PNG_COLOR_TYPE_PALETTE ? 8u : static_cast<uint32_t>(bit_depth);
+      const double levels = static_cast<double>((1u << effective_bits) - 1u);
+      const double scale = static_cast<double>(1u << (effective_bits - 8u));
+      input_color.signal_offset = 16.0 * scale / levels;
+      input_color.signal_scale = levels / (219.0 * scale);
+    }
+    if (!use_cicp && input_color.icc.empty()) {
+      int intent = 0;
+      if (png_get_sRGB(png, info, &intent)) {
+        decoded.info.resolved_signaling_source = "PNG sRGB";
+      } else {
+        auto& xy = input_color.xy;
+        const bool chromaticities = png_get_cHRM(png, info, &xy[0], &xy[1], &xy[2], &xy[3],
+                                                 &xy[4], &xy[5], &xy[6], &xy[7]) != 0;
+        double gamma = 0.0;
+        const bool transfer_gamma = png_get_gAMA(png, info, &gamma) && gamma > 0.0;
+        if (transfer_gamma) {
+          input_color.gamma = 1.0 / gamma;
+          decoded.info.transfer = gamma == 1.0 ? 8 : 0;
+        }
+        if (chromaticities) decoded.info.primaries = 0;
+        if (chromaticities || transfer_gamma) {
+          decoded.info.resolved_signaling_source = chromaticities && transfer_gamma
+              ? "PNG cHRM + gAMA" : chromaticities ? "PNG cHRM" : "PNG gAMA";
+        }
+      }
+    }
+    decoded.info.matrix = 0;
+    decoded.info.full_range = !use_cicp || cicp[3] != 0;
+    decoded.info.range_known = true;
+    decoded.info.color_signal_kind = decoded.info.resolved_signaling_source;
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_checked(png, [&] { png_set_palette_to_rgb(png); });
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_checked(png, [&] { png_set_expand_gray_1_2_4_to_8(png); });
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_checked(png, [&] { png_set_tRNS_to_alpha(png); });
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
+      png_checked(png, [&] { png_set_gray_to_rgb(png); });
+    }
+    if (bit_depth == 16) {
+      if constexpr (std::endian::native == std::endian::little) png_checked(png, [&] { png_set_swap(png); });
+    } else {
+      png_checked(png, [&] { png_set_expand_16(png); });
+      if constexpr (std::endian::native == std::endian::little) png_checked(png, [&] { png_set_swap(png); });
+    }
+    const int passes = png_checked(png, [&] { return png_set_interlace_handling(png); });
+    png_checked(png, [&] { png_read_update_info(png, info); });
+    const png_size_t row_bytes = png_get_rowbytes(png, info);
+    const png_byte out_channels = png_get_channels(png, info);
+    if (height != 0 && row_bytes > std::numeric_limits<size_t>::max() / height) {
+      throw std::runtime_error("PNG input dimensions are too large");
+    }
+    if ((out_channels == 3 || out_channels == 4) && width > 0 && height > 0) {
+      if (static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height ||
+          static_cast<size_t>(width) * height > std::numeric_limits<size_t>::max() / 3u) {
+        throw std::runtime_error("PNG input dimensions are too large");
+      }
+      read_png_rgb_alpha16(png, decoded, width, height, passes, row_bytes, out_channels);
+    } else if (passes == 1) {
+      std::vector<png_byte> row(row_bytes);
+      for (png_uint_32 y = 0; y < height; ++y) png_checked(png, [&] { png_read_row(png, row.data(), nullptr); });
+    } else {
+      std::vector<png_byte> raster(static_cast<size_t>(row_bytes) * height);
+      for (int pass = 0; pass < passes; ++pass) {
+        for (png_uint_32 y = 0; y < height; ++y) {
+          png_checked(png, [&] { png_read_row(png, raster.data() + static_cast<size_t>(y) * row_bytes, nullptr); });
+        }
+      }
+    }
+    png_checked(png, [&] { png_read_end(png, info); });
+    read_xmp();
+    png_destroy_read_struct(&png, &info, nullptr);
+    convert_sdr_input(decoded, input_color);
+    return decoded;
+#else
+    // Match release behavior on non-Win/Android (Web/WASM): validate the complete
+    // SDR IDAT stream without allocating a canonical raster or running color math.
+    const int passes = png_checked(png, [&] { return png_set_interlace_handling(png); });
+    png_checked(png, [&] { png_read_update_info(png, info); });
     const png_size_t row_bytes = png_get_rowbytes(png, info);
     if (height != 0 && row_bytes > std::numeric_limits<size_t>::max() / height) {
-      png_destroy_read_struct(&png, &info, nullptr);
       throw std::runtime_error("PNG input dimensions are too large");
     }
     if (passes == 1) {
       std::vector<png_byte> row(row_bytes);
-      for (png_uint_32 y = 0; y < height; ++y) png_read_row(png, row.data(), nullptr);
+      for (png_uint_32 y = 0; y < height; ++y) png_checked(png, [&] { png_read_row(png, row.data(), nullptr); });
     } else {
       // Adam7 rows must retain earlier-pass data for libpng's combine step.
       std::vector<png_byte> raster(static_cast<size_t>(row_bytes) * height);
       for (int pass = 0; pass < passes; ++pass) {
         for (png_uint_32 y = 0; y < height; ++y) {
-          png_read_row(png, raster.data() + static_cast<size_t>(y) * row_bytes, nullptr);
+          png_checked(png, [&] { png_read_row(png, raster.data() + static_cast<size_t>(y) * row_bytes, nullptr); });
         }
       }
     }
-    png_read_end(png, info);
+    png_checked(png, [&] { png_read_end(png, info); });
     read_xmp();
     png_destroy_read_struct(&png, &info, nullptr);
     return decoded;
+#endif
   }
-  if (bit_depth != 16 || (color_type != PNG_COLOR_TYPE_RGB &&
-                          color_type != PNG_COLOR_TYPE_RGB_ALPHA)) {
-    png_destroy_read_struct(&png, &info, nullptr);
-    throw std::runtime_error("direct HDR PNG input must be RGB16 or RGBA16");
+  const bool hdr_gray = color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA;
+  if ((bit_depth != 8 && bit_depth != 16) ||
+      (color_type != PNG_COLOR_TYPE_RGB &&
+       color_type != PNG_COLOR_TYPE_RGB_ALPHA &&
+       !hdr_gray)) {
+    throw std::runtime_error("direct HDR PNG input must be 8-bit or 16-bit RGB, RGBA, Gray, or Gray+Alpha");
   }
-  const bool rgba = color_type == PNG_COLOR_TYPE_RGB_ALPHA;
-  decoded.info.pixel_format = rgba ? "RGBA16 integer (straight alpha)" : "RGB16 integer";
-  if constexpr (std::endian::native == std::endian::little) png_set_swap(png);
-  png_read_update_info(png, info);
-  const size_t pixel_count = static_cast<size_t>(width) * height;
-  decoded.rgb.resize(pixel_count * 3u);
-  if (rgba) {
-    decoded.alpha.resize(pixel_count);
-    std::vector<uint16_t> row(static_cast<size_t>(width) * 4u);
-    for (uint32_t y = 0; y < height; ++y) {
-      png_read_row(png, reinterpret_cast<png_bytep>(row.data()), nullptr);
-      const size_t offset = static_cast<size_t>(y) * width;
-      for (uint32_t x = 0; x < width; ++x) {
-        const size_t source = static_cast<size_t>(x) * 4u;
-        const size_t target = (offset + x) * 3u;
-        decoded.rgb[target] = row[source];
-        decoded.rgb[target + 1u] = row[source + 1u];
-        decoded.rgb[target + 2u] = row[source + 2u];
-        decoded.alpha[offset + x] = row[source + 3u];
-      }
-    }
+  const bool has_trns = png_get_valid(png, info, PNG_INFO_tRNS) != 0;
+  const bool rgba = color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
+                    color_type == PNG_COLOR_TYPE_GRAY_ALPHA || has_trns;
+  const std::string bits_label = std::to_string(bit_depth);
+  decoded.info.pixel_format = hdr_gray
+      ? (rgba ? ("Gray" + bits_label + "+Alpha integer (straight alpha)")
+              : ("Gray" + bits_label + " integer"))
+      : (rgba ? ("RGBA" + bits_label + " integer (straight alpha)")
+              : ("RGB" + bits_label + " integer"));
+  if (has_trns) png_checked(png, [&] { png_set_tRNS_to_alpha(png); });
+  if (hdr_gray) png_checked(png, [&] { png_set_gray_to_rgb(png); });
+  if (bit_depth == 16) {
+    if constexpr (std::endian::native == std::endian::little) png_checked(png, [&] { png_set_swap(png); });
   } else {
-    std::vector<png_bytep> rows(height);
-    for (uint32_t y = 0; y < height; ++y) rows[y] = reinterpret_cast<png_bytep>(
-        decoded.rgb.data() + static_cast<size_t>(y) * width * 3u);
-    png_read_image(png, rows.data());
+    png_checked(png, [&] { png_set_expand_16(png); });
+    if constexpr (std::endian::native == std::endian::little) png_checked(png, [&] { png_set_swap(png); });
   }
-  png_read_end(png, info);
+  const int passes = png_checked(png, [&] { return png_set_interlace_handling(png); });
+  png_checked(png, [&] { png_read_update_info(png, info); });
+  const png_size_t row_bytes = png_get_rowbytes(png, info);
+  const png_byte out_channels = png_get_channels(png, info);
+  if (height != 0 && row_bytes > std::numeric_limits<size_t>::max() / height) {
+    throw std::runtime_error("PNG input dimensions are too large");
+  }
+  if ((out_channels == 3 || out_channels == 4) && width > 0 && height > 0) {
+    if (static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height ||
+        static_cast<size_t>(width) * height > std::numeric_limits<size_t>::max() / 3u) {
+      throw std::runtime_error("PNG input dimensions are too large");
+    }
+    read_png_rgb_alpha16(png, decoded, width, height, passes, row_bytes, out_channels);
+  }
+  png_checked(png, [&] { png_read_end(png, info); });
   read_xmp();
   png_destroy_read_struct(&png, &info, nullptr);
+  const bool narrow_range = (has_cicp && cicp[3] == 0) || (!has_cicp && !decoded.info.full_range);
+  if (narrow_range) {
+    const auto cp = decoded.info.primaries;
+    auto weights = luminance_weights_for_primaries(cp);
+    auto matrix = cp == 1 ? kRec709ToRec2020 : cp == 12 ? kP3ToRec2020 :
+        rgb_to_rec2020_matrix(chromaticities_for_primaries(cp));
+#if defined(_WIN32) || defined(__ANDROID__)
+    if (!hdr_icc_bytes.empty()) {
+      if (!icc_rgb_to_rec2020_and_luma(hdr_icc_bytes, matrix, weights))
+        throw std::runtime_error("cannot resolve limited-range HDR PNG ICC primaries");
+    } else if (custom_hdr_xy != std::array<double, 8>{}) {
+      matrix = rgb_to_rec2020_matrix(custom_hdr_xy);
+      weights = luminance_weights_for_xy(custom_hdr_xy);
+    }
+#endif
+    decode_limited_hdr_png(decoded, bit_depth, matrix, weights);
+    return decoded;
+  }
+#if defined(_WIN32) || defined(__ANDROID__)
+  if (!hdr_icc_bytes.empty()) {
+    convert_hdr_with_icc_to_rec2020_pq(decoded, hdr_icc_bytes, decoded.info.transfer);
+  } else if (decoded.info.transfer == 18) {
+    convert_hlg_to_rec2020_pq(decoded.rgb, decoded.info.primaries, custom_hdr_xy);
+  } else {
+    convert_pq_to_rec2020_pq(decoded.rgb, decoded.info.primaries, custom_hdr_xy);
+  }
+#else
   if (decoded.info.transfer == 18) {
-    const size_t count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
-    parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
-      for (size_t p = begin; p < end; ++p) {
-        const auto nits = transfer::hlg_to_linear_nits({
-            decoded.rgb[p * 3u] / 65535.0,
-            decoded.rgb[p * 3u + 1u] / 65535.0,
-            decoded.rgb[p * 3u + 2u] / 65535.0});
-        for (size_t c = 0; c < 3; ++c) decoded.rgb[p * 3u + c] =
-            static_cast<uint16_t>(std::llround(forward_pq(nits[c]) * 65535.0));
-      }
-    });
+    convert_hlg_to_rec2020_pq(decoded.rgb, decoded.info.primaries);
   } else if (decoded.info.primaries == 12) {
     convert_p3_pq_to_rec2020_pq(decoded.rgb);
   } else if (decoded.info.primaries == 1) {
     convert_rec709_pq_to_rec2020_pq(decoded.rgb);
   }
+#endif
   return decoded;
 }
 

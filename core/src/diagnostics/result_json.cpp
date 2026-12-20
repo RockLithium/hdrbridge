@@ -52,6 +52,10 @@ static json source_json(const SourceInfo& i) {
                              {"transferName", public_transfer_name(i.transfer)},
                              {"matrix", i.matrix},
                              {"representation", i.asset_kind}};
+  if (!i.color_model.empty()) result["colorModel"] = i.color_model;
+  result["isFloat"] = i.is_float;
+  result["hasAlpha"] = i.has_alpha;
+  if (!i.signal_warning.empty()) result["signalWarning"] = i.signal_warning;
   if (i.gain_map_present) {
     result["gainMapFamily"] = i.gain_map_family;
     result["gainMapDefaultExportExtension"] = i.gain_map_default_export_extension;
@@ -101,6 +105,7 @@ static json verification_json(const Verification& v) {
                               {"gainMapHeight", v.gain_map_height},
                               {"gainMapChannels", v.gain_map_channels},
                               {"gainMapChannelDifferenceMax", v.gain_map_channel_difference_max},
+                              {"inputGainMapFormulaChecked", v.input_gain_map_formula_checked},
                               {"inputGainMapFormulaMaxError", v.input_gain_map_formula_max_error},
                               {"reconstructionRmse", v.reconstruction_rmse},
                               {"reconstructionMaxAbsError", v.reconstruction_max_abs_error},

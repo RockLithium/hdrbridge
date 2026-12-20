@@ -79,7 +79,7 @@ final class UiSmokeRunner {
       launchMainActivity();
       languageDraftCheck();
       formatQualityChecks();
-      String folderPref = context.getSharedPreferences("android_options_v2", 0).getString("folder", "");
+      String folderPref = context.getSharedPreferences(Options.PREFERENCES, 0).getString("folder", "");
       require("Persisted output folder available", !folderPref.isEmpty());
       report.put("outputFolder", folderPref);
 
@@ -123,7 +123,7 @@ final class UiSmokeRunner {
       model.tasks.clear();
       for (AppModel.Source source : savedSources) source.selected = false;
     }
-    android.content.SharedPreferences prefs = context.getSharedPreferences("android_options_v2", 0);
+    android.content.SharedPreferences prefs = context.getSharedPreferences(Options.PREFERENCES, 0);
     savedPreferences = new HashMap<>(prefs.getAll());
     if (!prefs.getBoolean("notificationsAsked", false)) prefs.edit().putBoolean("notificationsAsked", true).commit();
   }
@@ -275,7 +275,7 @@ final class UiSmokeRunner {
   }
 
   private void resetSettingsCheck() throws Exception {
-    final android.content.SharedPreferences prefs = context.getSharedPreferences("android_options_v2", 0);
+    final android.content.SharedPreferences prefs = context.getSharedPreferences(Options.PREFERENCES, 0);
     final String folderBefore = prefs.getString("folder", "");
     final String languageBefore = UiStrings.language(context);
     final ArrayList<AppModel.Task> tasksBefore = new ArrayList<>(smokeTasks);
@@ -464,7 +464,10 @@ final class UiSmokeRunner {
     report.put("queueResults", results);
     require("HDR conversion completed", hasStatus(hdr, "Completed"));
     require("HDR task produced a new SAF output", hasOutput(hdr));
-    if (sdr != null) require("SDR task skipped", hasStatus(sdr, "Skipped"));
+    if (sdr != null) {
+      require("SDR conversion completed", hasStatus(sdr, "Completed"));
+      require("SDR task produced a new SAF output", hasOutput(sdr));
+    }
     if (corrupt != null) require("Corrupt task failed without aborting batch", hasStatus(corrupt, "Failed"));
     require("All smoke output URIs are new and recorded", createdOutputs.size() == countOutputs(smokeTasks));
     require("Every smoke output URI is unique", outputUris.size() == countOutputs(smokeTasks));
@@ -482,7 +485,7 @@ final class UiSmokeRunner {
     CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
     model.executor.execute(() -> { entered.countDown(); try { release.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); } });
     require("Executor gate entered", entered.await(3, TimeUnit.SECONDS));
-    AppModel.Task probe = new AppModel.Task(hdr, hdr.info == null ? Options.defaults(0) : activity.current.copy(), Uri.parse(context.getSharedPreferences("android_options_v2", 0).getString("folder", "")));
+    AppModel.Task probe = new AppModel.Task(hdr, hdr.info == null ? Options.defaults(0) : activity.current.copy(), Uri.parse(context.getSharedPreferences(Options.PREFERENCES, 0).getString("folder", "")));
     probe.filename = "HDRBridge_UI_Smoke_StopProbe.jpg";
     synchronized (model) { model.tasks.add(probe); }
     instrumentation.runOnMainSync(activity::refresh);
@@ -616,7 +619,7 @@ final class UiSmokeRunner {
       }
       for (Uri uri : createdOutputs) try { DocumentsContract.deleteDocument(context.getContentResolver(), uri); } catch (Exception ignored) {}
       for (File file : stagedFiles) file.delete();
-      android.content.SharedPreferences prefs = context.getSharedPreferences("android_options_v2", 0);
+      android.content.SharedPreferences prefs = context.getSharedPreferences(Options.PREFERENCES, 0);
       android.content.SharedPreferences.Editor edit = prefs.edit().clear();
       if (savedPreferences != null) for (Map.Entry<String, ?> entry : savedPreferences.entrySet()) {
         Object value = entry.getValue(); String key = entry.getKey();
@@ -630,7 +633,7 @@ final class UiSmokeRunner {
           edit.putStringSet(key, strings);
         }
       }
-      if (!edit.commit()) throw new IOException("Could not restore android_options_v2 preferences");
+      if (!edit.commit()) throw new IOException("Could not restore output preferences");
       if (activity != null) instrumentation.runOnMainSync(activity::finish);
     } catch (Exception e) {
       try { report.put("cleanupError", e.toString()); } catch (Exception ignored) {}

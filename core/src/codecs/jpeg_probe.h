@@ -11,6 +11,8 @@ struct Probe {
   uint32_t height = 0;
   uint32_t bit_depth = 0;
   uint32_t channels = 0;
+  bool adobe_present = false;
+  uint8_t adobe_transform = 0;  // 0=unknown/CMYK, 1=YCbCr, 2=YCCK
   bool exif_present = false;
   bool xmp_present = false;
   bool icc_present = false;

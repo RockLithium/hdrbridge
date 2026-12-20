@@ -5,30 +5,35 @@ import org.json.*;
 
 /** A detached task snapshot. Keys are also the native core option names. */
 final class Options {
+  static final String PREFERENCES = "android_options_v3";
   static final String[] MODES = {"ultrahdr", "png-pq16", "tiff-pq16", "jxl-pq16", "jxr-scrgb-fp16",
-      "avif-pq10", "gainmap-extract", "photo-frame"};
+      "avif-pq10", "gainmap-extract"};
   static final String[] LABELS = {"Ultra HDR JPEG", "HDR PNG", "HDR TIFF", "JPEG XL",
-      "JPEG XR FP16", "HDR AVIF", "Extract Gain Map", "Photo Frame"};
+      "JPEG XR FP16", "HDR AVIF", "Extract Gain Map"};
   int format, quality, transfer, scale, channels, extraction;
-  int frameJpegQuality = 95, framePngCompression = 4, frameAvifQuality = 95;
   boolean lossless, compressed, exif, xmp, useSuffix;
+  boolean photoFrame = false;
+  String lumaMode = "identity"; // "identity" | "nits" | "mult"
+  double lumaTargetNits = 1000.0;
+  double lumaMultiplier = 1.0;
+  double lumaMidtoneFollow = 0.50;
+  double lumaColorBoost = 0.0;
   String gamut, directGamut, gainmapGamut, suffix;
-  String frameFormat = "jpeg";
-  String caption1 = "", caption2 = "";
   static Options defaults(int f) {
+    int safeF = Math.max(0, Math.min(MODES.length - 1, f));
     Options o = new Options();
-    o.format = f;
-    o.quality = new int[] {95, 4, 6, 90, 100, 95, 95, 95}[f];
-    o.lossless = f == 1 || f == 2 || f == 3 || f == 4;
+    o.format = safeF;
+    o.quality = new int[] {95, 4, 6, 90, 100, 95, 95}[safeF];
+    o.lossless = safeF == 1 || safeF == 2 || safeF == 3 || safeF == 4;
     o.compressed = true;
-    o.exif = o.xmp = f != 7;
+    o.exif = o.xmp = true;
     o.useSuffix = true;
     o.scale = 1;
-    o.channels = (f == 0 || f == 7) ? 1 : 0;
+    o.channels = safeF == 0 ? 1 : 0;
     o.directGamut = "rec2020";
     o.gainmapGamut = "p3";
-    o.gamut = (f == 0 || f == 7) ? o.gainmapGamut : o.directGamut;
-    o.suffix = defaultSuffix(f, 0);
+    o.gamut = safeF == 0 ? o.gainmapGamut : o.directGamut;
+    o.suffix = defaultSuffix(safeF, 0);
     return o;
   }
   static String defaultSuffix(int f, int tr) {
@@ -45,30 +50,29 @@ final class Options {
         return "_scrgb-fp16";
       case 5:
         return tr == 2 ? "_gainmap" : tr == 1 ? "_direct-hlg10" : "_direct-pq10";
-      case 7:
-        return "_frame";
       default:
         return "_gainmap";
     }
   }
-  boolean framePng() {
-    return format == 7 && "png".equals(frameFormat);
+  void setFrameFromControls(boolean checked, boolean exifChecked, boolean xmpChecked) {
+    if (checked && !photoFrame && format != 6) {
+      exif = exifChecked;
+      xmp = xmpChecked;
+    }
+    photoFrame = checked && format != 6;
   }
-  boolean frameAvif() {
-    return format == 7 && "avif".equals(frameFormat);
-  }
-  boolean frameDirect() {
-    return framePng() || frameAvif();
+  boolean validSuffix() {
+    return !useSuffix || !suffix.matches(".*[\\\\/:*?\"<>|\\p{Cntrl}].*");
   }
   boolean compressionFormat() {
-    return format == 1 || format == 2 || framePng();
+    return format == 1 || format == 2;
   }
   void setGamut(String next) {
     String normalized = "p3".equals(next) ? "p3" : "rec2020";
-    if (format == 0 || (format == 7 && !frameDirect())) normalized = "p3";
+    if (format == 0) normalized = "p3";
     gamut = normalized;
     if (gainmap()) {
-      if (format != 0 && format != 7) gainmapGamut = normalized;
+      if (format != 0) gainmapGamut = normalized;
     } else {
       directGamut = normalized;
     }
@@ -88,74 +92,54 @@ final class Options {
       suffix = previous.suffix;
     }
   }
-  void setFrameFormat(String next) {
-    String normalized = "png".equals(next) ? "png" : "avif".equals(next) ? "avif" : "jpeg";
-    if (normalized.equals(frameFormat)) return;
-    if (framePng()) {
-      directGamut = "p3".equals(gamut) ? "p3" : "rec2020";
-      framePngCompression = Math.max(1, Math.min(9, quality));
-    } else if (frameAvif()) {
-      directGamut = "p3".equals(gamut) ? "p3" : "rec2020";
-      frameAvifQuality = Math.max(1, Math.min(100, quality));
-    } else {
-      frameJpegQuality = Math.max(1, Math.min(100, quality));
-    }
-    frameFormat = normalized;
-    if ("png".equals(normalized)) {
-      quality = framePngCompression;
-      gamut = "p3".equals(directGamut) ? "p3" : "rec2020";
-      lossless = true;
-    } else if ("avif".equals(normalized)) {
-      quality = frameAvifQuality;
-      gamut = "p3".equals(directGamut) ? "p3" : "rec2020";
-      lossless = false;
-    } else {
-      quality = frameJpegQuality;
-      gamut = "p3";
-      lossless = false;
-    }
-  }
   boolean gainmap() {
-    return format == 0 || (format == 7 && !frameDirect())
-        || ((format == 3 || format == 5) && transfer == 2);
+    return format == 0 || ((format == 3 || format == 5) && transfer == 2);
   }
   private String effectiveGamut() {
-    if (format == 0 || (format == 7 && !frameDirect()) || "p3".equals(gamut)) return "p3";
+    if (format == 0 || "p3".equals(gamut)) return "p3";
     if ("rec2020".equals(gamut)) return "rec2020";
     return gainmap() ? "p3" : "rec2020";
   }
   JSONObject json() throws JSONException {
     JSONObject j = new JSONObject();
     j.put("mode", MODES[format]);
-    j.put("frame_format", framePng() ? "png" : frameAvif() ? "avif" : "jpeg");
-    j.put("frame_caption1", caption1);
-    j.put("frame_caption2", caption2);
-    j.put("lossless", framePng() || (format != 7 && (lossless || format == 1 || format == 2)));
-    int jpegQuality = framePng() ? frameJpegQuality : quality;
-    j.put("image_quality", jpegQuality / 100.0);
-    j.put("base_quality", jpegQuality);
-    j.put("gainmap_quality", jpegQuality);
+    j.put("lossless", compressionFormat() || ((format == 3 || format == 4) && lossless));
+    j.put("image_quality", quality / 100.0);
+    j.put("base_quality", quality);
+    j.put("gainmap_quality", quality);
     j.put("png_compression_level",
-        format == 1 || framePng() ? Math.max(1, Math.min(9, quality)) : 4);
+        format == 1 ? Math.max(1, Math.min(9, quality)) : 4);
     j.put("tiff_compression_level", quality);
     j.put("tiff_compressed", compressed);
     j.put("gainmap_scale", scale);
-    j.put("multi_channel_gainmap", (format == 0 || (format == 7 && !frameDirect())) ? channels == 1 : gainmap());
+    j.put("multi_channel_gainmap", format == 0 ? channels == 1 : gainmap());
     j.put("output_gamut", effectiveGamut());
-    j.put("output_transfer", (format == 7 && !frameDirect()) ? "pq" : (transfer == 1 ? "hlg" : "pq"));
-    j.put("output_representation", transfer == 2 ? "gainmap" : "direct");
+    boolean supportsHlg = format == 1 || format == 3 || format == 5;
+    boolean supportsGainmapRep = format == 3 || format == 5;
+    j.put("output_transfer", (supportsHlg && transfer == 1) ? "hlg" : "pq");
+    j.put("output_representation", (supportsGainmapRep && transfer == 2) ? "gainmap" : "direct");
     j.put("gainmap_export_format", new String[] {"original", "png", "tiff", "jpeg"}[extraction]);
-    j.put("copy_exif", format != 7 && exif);
-    j.put("copy_xmp", format != 7 && xmp);
+    boolean pf = photoFrame && format != 6;
+    j.put("photo_frame", pf);
+    j.put("luma_adjust_mode", format == 6 ? "identity" : lumaMode);
+    j.put("luma_target_nits", lumaTargetNits);
+    j.put("luma_multiplier", lumaMultiplier);
+    j.put("luma_midtone_follow", lumaMidtoneFollow);
+    j.put("luma_color_boost", lumaColorBoost);
+    j.put("copy_exif", format != 6 && !pf && exif);
+    j.put("copy_xmp", format != 6 && !pf && xmp);
     return j;
   }
   JSONObject save() throws JSONException {
     JSONObject j = json();
     j.put("format", format);
     j.put("quality", quality);
-    j.put("frameJpegQuality", ("jpeg".equals(frameFormat) && format == 7) ? quality : frameJpegQuality);
-    j.put("framePngCompression", framePng() ? quality : framePngCompression);
-    j.put("frameAvifQuality", frameAvif() ? quality : frameAvifQuality);
+    j.put("photoFrame", photoFrame);
+    j.put("lumaMode", lumaMode);
+    j.put("lumaTargetNits", lumaTargetNits);
+    j.put("lumaMultiplier", lumaMultiplier);
+    j.put("lumaMidtoneFollow", lumaMidtoneFollow);
+    j.put("lumaColorBoost", lumaColorBoost);
     j.put("directGamut", directGamut);
     j.put("gainmapGamut", gainmapGamut);
     j.put("transferIndex", transfer);
@@ -164,37 +148,35 @@ final class Options {
     j.put("extractionIndex", extraction);
     j.put("useSuffix", useSuffix);
     j.put("suffix", suffix);
+    j.put("rawExif", exif);
+    j.put("rawXmp", xmp);
     return j;
   }
   static Options from(JSONObject j) {
-    int f = Math.max(0, Math.min(7, j.optInt("format", 0)));
-    Options o = defaults(f);
-    String ff = j.optString("frame_format", "jpeg");
-    o.frameFormat = "png".equals(ff) ? "png" : "avif".equals(ff) ? "avif" : "jpeg";
-    o.caption1 = j.optString("frame_caption1", "");
-    o.caption2 = j.optString("frame_caption2", "");
+    int rawFormat = j.optInt("format", 0);
+    if (rawFormat < 0 || rawFormat >= MODES.length) {
+      return defaults(0);
+    }
+    Options o = defaults(rawFormat);
+    o.photoFrame = j.optBoolean("photoFrame", j.optBoolean("photo_frame", false));
+    o.lumaMode = j.optString("lumaMode", j.optString("luma_adjust_mode", "identity"));
+    o.lumaTargetNits = j.optDouble("lumaTargetNits", j.optDouble("luma_target_nits", 1000.0));
+    o.lumaMultiplier = j.optDouble("lumaMultiplier", j.optDouble("luma_multiplier", 1.0));
+    o.lumaMidtoneFollow = j.optDouble("lumaMidtoneFollow", j.optDouble("luma_midtone_follow", 0.50));
+    o.lumaColorBoost = j.optDouble("lumaColorBoost", j.optDouble("luma_color_boost", 0.0));
+    if (o.format == 6) {
+      o.photoFrame = false;
+      o.lumaMode = "identity";
+    }
     o.quality = j.optInt("quality", o.quality);
     o.transfer = j.optInt("transferIndex", 0);
     o.scale = j.optInt("scaleIndex", o.scale);
     o.channels = j.optInt("channelsIndex", o.channels);
     o.extraction = j.optInt("extractionIndex", 0);
-    o.lossless = j.optBoolean("lossless", o.lossless);
+    if (o.format == 3 || o.format == 4) o.lossless = j.optBoolean("lossless", o.lossless);
     o.compressed = j.optBoolean("tiff_compressed", true);
-    o.exif = j.optBoolean("copy_exif", true);
-    o.xmp = j.optBoolean("copy_xmp", true);
-    if (f == 7) {
-      o.lossless = o.framePng();
-      o.exif = o.xmp = false;
-      int maxQuality = o.framePng() ? 9 : 100;
-      o.quality = Math.max(1, Math.min(maxQuality,
-          j.optInt("quality", o.framePng() ? 4 : 95)));
-      o.frameJpegQuality = Math.max(1, Math.min(100,
-          j.optInt("frameJpegQuality", (!o.framePng() && !o.frameAvif()) ? o.quality : 95)));
-      o.framePngCompression = Math.max(1, Math.min(9,
-          j.optInt("framePngCompression", o.framePng() ? o.quality : 4)));
-      o.frameAvifQuality = Math.max(1, Math.min(100,
-          j.optInt("frameAvifQuality", o.frameAvif() ? o.quality : 95)));
-    }
+    o.exif = j.optBoolean("rawExif", j.optBoolean("copy_exif", true));
+    o.xmp = j.optBoolean("rawXmp", j.optBoolean("copy_xmp", true));
     o.gamut = j.optString("output_gamut", o.gamut);
     o.gamut = o.effectiveGamut();
     String fallbackDirect = !o.gainmap() ? o.gamut : "rec2020";
@@ -206,6 +188,9 @@ final class Options {
     return o;
   }
   static Options load(SharedPreferences p, int f) {
+    if (f < 0 || f >= MODES.length) {
+      return defaults(0);
+    }
     try {
       return from(new JSONObject(p.getString("options_" + f, defaults(f).save().toString())));
     } catch (Exception e) {
@@ -225,10 +210,7 @@ final class Options {
   String filename(String source, String gainMapExtension) {
     int d = source.lastIndexOf('.');
     String base = d > 0 ? source.substring(0, d) : source;
-    String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png", ".jpg"}[format];
-    if (format == 7) {
-      ext = framePng() ? ".png" : frameAvif() ? ".avif" : ".jpg";
-    }
+    String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png"}[format];
     if (format == 6) {
       if (extraction == 1)
         ext = ".png";

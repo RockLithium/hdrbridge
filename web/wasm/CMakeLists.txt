@@ -81,7 +81,8 @@ target_include_directories(hdrbridge-web PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../../core/include"
   "${JXL_INCLUDE_DIR}"
   "${JXR_INCLUDE_DIR}"
-  "${HDRBRIDGE_UHDR_ROOT}")
+  "${HDRBRIDGE_UHDR_ROOT}"
+  "${HDRBRIDGE_UHDR_ROOT}/lib/include")
 
 target_compile_options(hdrbridge-web PRIVATE -O3 -fexceptions)
 target_compile_definitions(hdrbridge-web PRIVATE __ANSI__)

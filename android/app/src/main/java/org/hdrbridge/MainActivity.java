@@ -12,7 +12,7 @@ import android.widget.*;
 import java.util.*;
 
 public class MainActivity extends Activity {
-  static final int PICK = 1, TREE = 2, NOTIFICATIONS = 3;
+  static final int PICK = 1, TREE = 2, NOTIFICATIONS = 3, LOOK_EDIT = 4;
   private static final String[] DIRECT_GAMUT_LABELS = {"Rec.2020", "Display P3"};
   private static final String[] DIRECT_GAMUT_CODES = {"rec2020", "p3"};
   private static final String[] GAIN_MAP_GAMUT_LABELS = {"Display P3", "Rec.2020"};
@@ -24,9 +24,9 @@ public class MainActivity extends Activity {
   Options current;
   AppModel.Source activeSource;
   LinearLayout sourceList, taskList;
-  TextView details, summary, folderLabel;
-  LinearLayout filesPage, tasksPage, optionsPanel, optionsFooter;
-  Button filesTab, tasksTab, startButton, resetButton;
+  TextView details, summary, folderLabel, lookSummaryText, exportSummaryText;
+  LinearLayout filesPage, tasksPage, optionsPanel, optionsFooter, outputArea;
+  Button filesTab, tasksTab, startButton, resetButton, addToQueueBtn;
   ScrollView filesScroll, tasksScroll;
   boolean tasksSelected;
   final Map<Uri, String> outputNames = new WeakHashMap<>();
@@ -87,8 +87,13 @@ public class MainActivity extends Activity {
     }
     model = AppModel.get(this);
     updates = UpdateManager.get(this);
-    prefs = getSharedPreferences("android_options_v2", 0);
-    current = Options.load(prefs, prefs.getInt("format", 0));
+    prefs = getSharedPreferences(Options.PREFERENCES, 0);
+    int savedFormat = prefs.getInt("format", 0);
+    if (savedFormat < 0 || savedFormat >= Options.MODES.length) {
+      savedFormat = 0;
+      prefs.edit().putInt("format", 0).remove("options_7").apply();
+    }
+    current = Options.load(prefs, savedFormat);
     current.useSuffix = prefs.getBoolean("useSuffixGlobal", current.useSuffix);
     String f = prefs.getString("folder", "");
     if (!f.isEmpty())
@@ -211,15 +216,20 @@ public class MainActivity extends Activity {
       action.setVisibility(View.GONE);
     }
   }
+  boolean landscapeLayout() {
+    return getResources().getConfiguration().orientation
+        == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+  }
   int dp(int n) {
     return Math.round(n * getResources().getDisplayMetrics().density);
   }
   void build() {
+    final boolean land = landscapeLayout();
     LinearLayout root = new LinearLayout(this);
     root.setOrientation(LinearLayout.VERTICAL);
     root.setOnApplyWindowInsetsListener((v, i) -> {
-      v.setPadding(dp(12) + i.getSystemWindowInsetLeft(), dp(8) + i.getSystemWindowInsetTop(),
-          dp(12) + i.getSystemWindowInsetRight(), dp(8) + i.getSystemWindowInsetBottom());
+      v.setPadding(dp(12) + i.getSystemWindowInsetLeft(), dp(land ? 4 : 6) + i.getSystemWindowInsetTop(),
+          dp(12) + i.getSystemWindowInsetRight(), dp(land ? 4 : 6) + i.getSystemWindowInsetBottom());
       return i;
     });
     setContentView(root);
@@ -229,7 +239,7 @@ public class MainActivity extends Activity {
     title.setContentDescription("HDR Bridge");
     title.setOnClickListener(this::showLanguageMenu);
     title.setFocusable(true);
-    title.setTextSize(20);
+    title.setTextSize(land ? 18 : 20);
     title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
     LinearLayout header = row(root);
     header.setGravity(Gravity.CENTER_VERTICAL);
@@ -263,27 +273,40 @@ public class MainActivity extends Activity {
     Button reset = new Button(this);
     resetButton = reset;
     text(reset, "Reset settings");
-    reset.setTextSize(14);
+    reset.setTextSize(land ? 13 : 14);
     reset.setAllCaps(false);
     reset.setTag("reset_settings");
     reset.setPadding(dp(8), 0, dp(8), 0);
-    header.addView(reset, new LinearLayout.LayoutParams(-2, dp(36)));
+    reset.setMinHeight(0); reset.setMinimumHeight(0);
+    header.addView(reset, new LinearLayout.LayoutParams(-2, dp(land ? 30 : 36)));
     reset.setOnClickListener(v -> confirmResetSettings());
     FrameLayout pages = new FrameLayout(this);
     root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
     filesPage = new LinearLayout(this);
-    filesPage.setOrientation(LinearLayout.VERTICAL);
-    pages.addView(filesPage);
+    filesPage.setOrientation(land ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+    pages.addView(filesPage, new FrameLayout.LayoutParams(-1, -1));
     tasksPage = new LinearLayout(this);
-    tasksPage.setOrientation(LinearLayout.VERTICAL);
-    pages.addView(tasksPage);
-    heading(filesPage, "OUTPUT");
-    LinearLayout outputArea = new LinearLayout(this);
-    outputArea.setTag("output_region");
-    outputArea.setOrientation(LinearLayout.VERTICAL);
-    filesPage.addView(outputArea, new LinearLayout.LayoutParams(-1, -2));
+    tasksPage.setOrientation(land ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+    pages.addView(tasksPage, new FrameLayout.LayoutParams(-1, -1));
+
+    LinearLayout filesLeft = filesPage;
+    LinearLayout filesRight = filesPage;
+    if (land) {
+      filesLeft = new LinearLayout(this);
+      filesLeft.setOrientation(LinearLayout.VERTICAL);
+      LinearLayout.LayoutParams flLp = new LinearLayout.LayoutParams(0, -1, 1.0f);
+      flLp.setMarginEnd(dp(10));
+      filesPage.addView(filesLeft, flLp);
+      filesRight = new LinearLayout(this);
+      filesRight.setOrientation(LinearLayout.VERTICAL);
+      filesPage.addView(filesRight, new LinearLayout.LayoutParams(0, -1, 1.2f));
+
+      ((android.view.ViewGroup) header.getParent()).removeView(header);
+      filesLeft.addView(header, new LinearLayout.LayoutParams(-1, -2));
+    }
+
     folderLabel = new TextView(this);
-    folderLabel.setTextSize(14);
+    folderLabel.setTextSize(12);
     folderLabel.setSingleLine(true);
     folderLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
     folderLabel.setTextColor(accentColor());
@@ -291,17 +314,29 @@ public class MainActivity extends Activity {
     folderLabel.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_menu_save, 0, 0, 0);
     folderLabel.setCompoundDrawablePadding(dp(6));
     folderLabel.setOnClickListener(v -> pickFolder());
-    outputArea.addView(folderLabel, new LinearLayout.LayoutParams(-1, dp(32)));
+    filesLeft.addView(folderLabel, new LinearLayout.LayoutParams(-1, dp(land ? 26 : 28)));
+
+    outputArea = new LinearLayout(this);
+    outputArea.setTag("output_region");
+    outputArea.setOrientation(LinearLayout.VERTICAL);
+    filesLeft.addView(outputArea, land ? new LinearLayout.LayoutParams(-1, 0, 1)
+        : new LinearLayout.LayoutParams(-1, -2));
+
     ScrollView outputScroll = new ScrollView(this) {
       @Override protected void onMeasure(int widthSpec, int heightSpec) {
-        int max = (int) (getResources().getDisplayMetrics().heightPixels * 0.55f);
+        if (land) {
+          super.onMeasure(widthSpec, heightSpec);
+          return;
+        }
+        int max = (int) (getResources().getDisplayMetrics().heightPixels * 0.50f);
         int offered = View.MeasureSpec.getSize(heightSpec);
         int mode = View.MeasureSpec.getMode(heightSpec);
         if (mode != View.MeasureSpec.UNSPECIFIED) max = Math.min(max, offered);
         super.onMeasure(widthSpec, View.MeasureSpec.makeMeasureSpec(max, View.MeasureSpec.AT_MOST));
       }
     };
-    outputArea.addView(outputScroll, new LinearLayout.LayoutParams(-1, -2));
+    outputArea.addView(outputScroll, land ? new LinearLayout.LayoutParams(-1, -1)
+        : new LinearLayout.LayoutParams(-1, -2));
     LinearLayout outputContents = new LinearLayout(this);
     outputContents.setOrientation(LinearLayout.VERTICAL);
     outputScroll.addView(outputContents);
@@ -311,66 +346,137 @@ public class MainActivity extends Activity {
     optionsFooter = new LinearLayout(this);
     optionsFooter.setOrientation(LinearLayout.VERTICAL);
     outputContents.addView(optionsFooter);
-    heading(filesPage, "FILES");
-    LinearLayout r = row(filesPage);
-    button(r, "Add files", this::pick);
+    applyModeUi();
+    LinearLayout r = row(filesRight);
+    button(r, "Add files", this::pick, land ? 32 : 36);
     r.getChildAt(0).setTag("add_files");
-    button(r, "Clear", () -> { model.clearSources(); refresh(); });
+    button(r, "Clear", () -> { model.clearSources(); refresh(); }, land ? 32 : 36);
     filesScroll = new ScrollView(this);
     styleListPanel(filesScroll);
-    filesPage.addView(filesScroll, listLayout());
+    filesRight.addView(filesScroll, listLayout());
     sourceList = new LinearLayout(this);
     sourceList.setOrientation(LinearLayout.VERTICAL);
     filesScroll.addView(sourceList);
-    r = row(filesPage);
+    r = row(land ? filesLeft : filesRight);
     bottomBarSpacing(r);
-    button(r, "Add to queue", this::addTasks);
-    r.getChildAt(0).setTag("add_to_queue");
-    heading(tasksPage, "TASKS");
-    summary = new TextView(this);
-    tasksPage.addView(summary);
-    tasksScroll = new ScrollView(this);
-    styleListPanel(tasksScroll);
-    tasksPage.addView(tasksScroll, listLayout());
-    taskList = new LinearLayout(this);
-    taskList.setOrientation(LinearLayout.VERTICAL);
-    tasksScroll.addView(taskList);
-    r = row(tasksPage);
-    bottomBarSpacing(r);
-    button(r, "Remove all", () -> {
-      if (model.running) {
-        toast("Stop the queue before removing tasks");
-        return;
-      }
-      model.removeAllTasks();
-      refresh();
-    });
-    r.getChildAt(0).setTag("remove_all");
-    startButton = new Button(this);
-    startButton.setAllCaps(false);
-    startButton.setTextSize(14);
-    startButton.setTag("start_all");
-    startButton.setMinHeight(dp(36));
-    startButton.setPadding(dp(4), 0, dp(4), 0);
-    r.addView(startButton, buttonLayout());
-    startButton.setOnClickListener(v -> {
-      if (model.running) model.cancel();
-      else startQueue(null);
-    });
+    button(r, "Add to queue", this::addTasks, land ? 32 : 36);
+    addToQueueBtn = (Button) r.getChildAt(0);
+    addToQueueBtn.setTag("add_to_queue");
+
+    if (land) {
+      tasksScroll = new ScrollView(this);
+      styleListPanel(tasksScroll);
+      LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(0, -1, 1.55f);
+      tlLp.setMargins(0, dp(2), dp(10), dp(4));
+      tasksPage.addView(tasksScroll, tlLp);
+      taskList = new LinearLayout(this);
+      taskList.setOrientation(LinearLayout.VERTICAL);
+      tasksScroll.addView(taskList);
+
+      LinearLayout tasksRight = new LinearLayout(this);
+      tasksRight.setOrientation(LinearLayout.VERTICAL);
+      tasksRight.setPadding(0, dp(2), 0, dp(4));
+      tasksPage.addView(tasksRight, new LinearLayout.LayoutParams(0, -1, 0.58f));
+
+      TextView tasksTitle = new TextView(this);
+      tasksTitle.setText("HDR Bridge");
+      tasksTitle.setTextSize(16);
+      tasksTitle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+      tasksTitle.setOnClickListener(this::showLanguageMenu);
+      LinearLayout.LayoutParams ttlp = new LinearLayout.LayoutParams(-1, -2);
+      ttlp.bottomMargin = dp(6);
+      tasksRight.addView(tasksTitle, ttlp);
+
+      summary = new TextView(this);
+      summary.setTextSize(13);
+      summary.setLineSpacing(dp(3), 1f);
+      tasksRight.addView(summary, new LinearLayout.LayoutParams(-1, -2));
+
+      View spacer = new View(this);
+      tasksRight.addView(spacer, new LinearLayout.LayoutParams(-1, 0, 1));
+
+      Button removeAll = new Button(this);
+      text(removeAll, "Remove all");
+      removeAll.setAllCaps(false);
+      removeAll.setTextSize(14);
+      removeAll.setTag("remove_all");
+      removeAll.setMinHeight(0); removeAll.setMinimumHeight(0);
+      removeAll.setPadding(dp(4), 0, dp(4), 0);
+      removeAll.setOnClickListener(v -> {
+        if (model.running) {
+          toast("Stop the queue before removing tasks");
+          return;
+        }
+        model.removeAllTasks();
+        refresh();
+      });
+      LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(-1, dp(34));
+      rmLp.bottomMargin = dp(6);
+      tasksRight.addView(removeAll, rmLp);
+
+      startButton = new Button(this);
+      startButton.setAllCaps(false);
+      startButton.setTextSize(14);
+      startButton.setTag("start_all");
+      startButton.setMinHeight(0); startButton.setMinimumHeight(0);
+      startButton.setPadding(dp(4), 0, dp(4), 0);
+      tasksRight.addView(startButton, new LinearLayout.LayoutParams(-1, dp(34)));
+      startButton.setOnClickListener(v -> {
+        if (model.running) model.cancel();
+        else startQueue(null);
+      });
+    } else {
+      summary = new TextView(this);
+      tasksPage.addView(summary);
+      tasksScroll = new ScrollView(this);
+      styleListPanel(tasksScroll);
+      tasksPage.addView(tasksScroll, listLayout());
+      taskList = new LinearLayout(this);
+      taskList.setOrientation(LinearLayout.VERTICAL);
+      tasksScroll.addView(taskList);
+      r = row(tasksPage);
+      bottomBarSpacing(r);
+      button(r, "Remove all", () -> {
+        if (model.running) {
+          toast("Stop the queue before removing tasks");
+          return;
+        }
+        model.removeAllTasks();
+        refresh();
+      });
+      r.getChildAt(0).setTag("remove_all");
+      startButton = new Button(this);
+      startButton.setAllCaps(false);
+      startButton.setTextSize(14);
+      startButton.setTag("start_all");
+      startButton.setMinHeight(dp(36));
+      startButton.setPadding(dp(4), 0, dp(4), 0);
+      r.addView(startButton, buttonLayout());
+      startButton.setOnClickListener(v -> {
+        if (model.running) model.cancel();
+        else startQueue(null);
+      });
+    }
+
     r = row(root);
     filesTab = new Button(this);
     filesTab.setAllCaps(false);
+    filesTab.setMinHeight(0); filesTab.setMinimumHeight(0);
+    filesTab.setPadding(0, 0, 0, 0);
     text(filesTab, "FILES");
     filesTab.setTag("files_tab");
     tasksTab = new Button(this);
     tasksTab.setAllCaps(false);
+    tasksTab.setMinHeight(0); tasksTab.setMinimumHeight(0);
+    tasksTab.setPadding(0, 0, 0, 0);
     text(tasksTab, "TASKS");
     tasksTab.setTag("tasks_tab");
-    r.addView(filesTab, sizedButtonLayout(40));
-    r.addView(tasksTab, sizedButtonLayout(40));
+    r.addView(filesTab, sizedButtonLayout(land ? 30 : 34));
+    r.addView(tasksTab, sizedButtonLayout(land ? 30 : 34));
     filesTab.setOnClickListener(v -> showPage(false));
     tasksTab.setOnClickListener(v -> showPage(true));
     renderInline();
+    updateLookSummaries();
     showPage(tasksSelected);
   }
   void showPage(boolean tasks) {
@@ -454,6 +560,7 @@ public class MainActivity extends Activity {
     current = Options.defaults(format);
     saveCurrent();
     renderInline();
+    updateLookSummaries();
   }
   void inlineChoice(LinearLayout parent, boolean cell, String label, String[] values, int index,
       String tag, java.util.function.IntConsumer onChange) {
@@ -467,13 +574,14 @@ public class MainActivity extends Activity {
     text.setSingleLine(true);
     container.addView(text, cell ? new LinearLayout.LayoutParams(-1, -2)
         : new LinearLayout.LayoutParams(0, -2, 1));
+    final int spinnerH = dp(landscapeLayout() ? 32 : 36);
     Spinner control = new Spinner(this);
     control.setTag(tag);
-    control.setMinimumHeight(dp(36));
+    control.setMinimumHeight(spinnerH);
     control.setAdapter(new ChoiceAdapter(values));
     control.setSelection(index);
-    container.addView(control, cell ? new LinearLayout.LayoutParams(-1, dp(36))
-        : new LinearLayout.LayoutParams(0, dp(36), 2));
+    container.addView(control, cell ? new LinearLayout.LayoutParams(-1, spinnerH)
+        : new LinearLayout.LayoutParams(0, spinnerH, 2));
     control.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
       public void onNothingSelected(AdapterView<?> p) {}
       public void onItemSelected(AdapterView<?> p, View v, int n, long id) {
@@ -481,6 +589,7 @@ public class MainActivity extends Activity {
           onChange.accept(n);
           saveCurrent();
           renderInline();
+    updateLookSummaries();
         }
       }
     });
@@ -497,25 +606,16 @@ public class MainActivity extends Activity {
       current.carryCustomSuffixFrom(previous);
     });
     int f = current.format;
-    boolean gamut = f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == 7;
+    boolean gamut = f == 0 || f == 1 || f == 2 || f == 3 || f == 5;
     boolean transfer = f == 1 || f == 3 || f == 5;
     if (gamut) {
-      boolean jpegOnlyGamut = f == 0 || (f == 7 && !current.frameDirect());
+      boolean jpegOnlyGamut = f == 0;
       String[] labels = jpegOnlyGamut ? new String[]{"Display P3"}
           : current.gainmap() ? GAIN_MAP_GAMUT_LABELS : DIRECT_GAMUT_LABELS;
       String[] codes = jpegOnlyGamut ? new String[]{"p3"}
           : current.gainmap() ? GAIN_MAP_GAMUT_CODES : DIRECT_GAMUT_CODES;
       if (f == 0) {
         inlineChoice(optionsPanel, false, "Color gamut", labels,
-            Math.max(0, Arrays.asList(codes).indexOf(current.gamut)), "output_gamut",
-            n -> current.setGamut(codes[n]));
-      } else if (f == 7) {
-        LinearLayout pair = row(optionsPanel);
-        int frameIndex = current.framePng() ? 1 : current.frameAvif() ? 2 : 0;
-        inlineChoice(pair, true, "Format", new String[]{"Ultra HDR JPEG", "PNG", "HDR AVIF"},
-            frameIndex, "output_frame_format",
-            n -> current.setFrameFormat(n == 1 ? "png" : n == 2 ? "avif" : "jpeg"));
-        inlineChoice(pair, true, "Color gamut", labels,
             Math.max(0, Arrays.asList(codes).indexOf(current.gamut)), "output_gamut",
             n -> current.setGamut(codes[n]));
       } else {
@@ -534,12 +634,8 @@ public class MainActivity extends Activity {
         }
       }
     }
-    if (current.frameDirect()) {
-      inlineChoice(optionsPanel, false, "HDR Presentation", new String[]{"PQ / ST2084", "HLG"},
-          current.transfer, "output_transfer", n -> current.transfer = n);
-    }
     if (current.gainmap()) {
-      if (f == 0 || f == 7) {
+      if (f == 0) {
         LinearLayout pair = row(optionsPanel);
         inlineChoice(pair, true, "Gain map size", new String[]{"Quarter", "Half", "Full"},
             current.scale == 4 ? 0 : current.scale == 1 ? 2 : 1, "output_scale",
@@ -556,22 +652,43 @@ public class MainActivity extends Activity {
       inlineChoice(optionsPanel, false, "Export", new String[]{"Original", "PNG", "TIFF", "JPEG"},
           current.extraction, "output_extraction", n -> current.extraction = n);
     LinearLayout checks = row(optionsFooter);
-    boolean forcedLossless = f == 1 || f == 2 || current.framePng();
+    checks.setPadding(0, 0, 0, 0);
+    boolean forcedLossless = f == 1 || f == 2;
     CheckBox lossless = inlineCheck(checks, "Lossless",
-        current.framePng() || (f != 7 && (forcedLossless || current.lossless)),
+        forcedLossless || current.lossless,
         "output_lossless");
+    lossless.setSingleLine(true);
+    lossless.setMinimumHeight(dp(22)); lossless.setMinHeight(dp(22));
+    lossless.setPadding(0, 0, dp(4), 0);
     lossless.setEnabled(f == 3 || f == 4);
     lossless.setOnCheckedChangeListener((v, checked) -> {
       current.lossless = checked;
       saveCurrent();
       renderInline();
+    updateLookSummaries();
     });
-    CheckBox exif = inlineCheck(checks, "EXIF", f != 7 && current.exif, "output_exif");
-    exif.setEnabled(f != 7);
+    CheckBox exif = inlineCheck(checks, "EXIF", !current.photoFrame && f != 6 && current.exif, "output_exif");
+    exif.setSingleLine(true);
+    exif.setMinimumHeight(dp(22)); exif.setMinHeight(dp(22));
+    exif.setPadding(0, 0, dp(4), 0);
+    exif.setEnabled(!current.photoFrame && f != 6);
     exif.setOnCheckedChangeListener((v, checked) -> { current.exif = checked; saveCurrent(); });
-    CheckBox xmp = inlineCheck(checks, "XMP", f != 7 && current.xmp, "output_xmp");
-    xmp.setEnabled(f != 7);
+    CheckBox xmp = inlineCheck(checks, "XMP", !current.photoFrame && f != 6 && current.xmp, "output_xmp");
+    xmp.setSingleLine(true);
+    xmp.setMinimumHeight(dp(22)); xmp.setMinHeight(dp(22));
+    xmp.setPadding(0, 0, dp(4), 0);
+    xmp.setEnabled(!current.photoFrame && f != 6);
     xmp.setOnCheckedChangeListener((v, checked) -> { current.xmp = checked; saveCurrent(); });
+    CheckBox frameChk = inlineCheck(checks, "Frame", f != 6 && current.photoFrame, "output_frame");
+    frameChk.setSingleLine(true);
+    frameChk.setMinimumHeight(dp(22)); frameChk.setMinHeight(dp(22));
+    frameChk.setPadding(0, 0, 0, 0);
+    frameChk.setEnabled(f != 6);
+    frameChk.setOnCheckedChangeListener((v, checked) -> {
+      current.setFrameFromControls(checked, exif.isChecked(), xmp.isChecked());
+      saveCurrent();
+      renderInline();
+    });
     if (f != 6 || current.extraction == 3) {
       LinearLayout qualityRow = row(optionsFooter);
       qualityRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -628,13 +745,14 @@ public class MainActivity extends Activity {
     });
   }
   CheckBox inlineCheck(LinearLayout parent, String label, boolean checked, String tag) {
+    final boolean land = landscapeLayout();
     CheckBox check = new CheckBox(this);
     text(check, label);
-    check.setTextSize(14);
-    check.setMinHeight(dp(36));
+    check.setTextSize(land ? 12 : 14);
+    check.setMinHeight(dp(land ? 28 : 36));
     check.setTag(tag);
     check.setChecked(checked);
-    parent.addView(check, new LinearLayout.LayoutParams(0, dp(36), 1));
+    parent.addView(check, new LinearLayout.LayoutParams(0, dp(land ? 28 : 36), 1));
     return check;
   }
 
@@ -644,13 +762,17 @@ public class MainActivity extends Activity {
     return r;
   }
   void button(LinearLayout p, String text, Runnable action) {
+    button(p, text, action, 36);
+  }
+  void button(LinearLayout p, String text, Runnable action, int heightDp) {
     Button b = new Button(this);
     text(b, text);
     b.setAllCaps(false);
-    b.setTextSize(14);
-    b.setMinHeight(dp(36));
+    b.setTextSize(heightDp < 36 ? 13 : 14);
+    b.setMinHeight(0);
+    b.setMinimumHeight(0);
     b.setPadding(dp(4), 0, dp(4), 0);
-    p.addView(b, buttonLayout());
+    p.addView(b, sizedButtonLayout(heightDp));
     b.setOnClickListener(v -> action.run());
   }
   LinearLayout.LayoutParams buttonLayout() {
@@ -663,12 +785,12 @@ public class MainActivity extends Activity {
   }
   LinearLayout.LayoutParams listLayout() {
     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, 0, 1);
-    params.setMargins(0, dp(6), 0, dp(8));
+    params.setMargins(0, dp(4), 0, dp(4));
     return params;
   }
   void bottomBarSpacing(LinearLayout bar) {
     LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) bar.getLayoutParams();
-    params.bottomMargin = dp(6);
+    params.bottomMargin = dp(3);
     bar.setLayoutParams(params);
   }
   void styleListPanel(ScrollView scroll) {
@@ -713,6 +835,53 @@ public class MainActivity extends Activity {
       } catch (Exception e) {
         toast(AppModel.message(e));
       }
+    } else if (request == LOOK_EDIT) {
+      if (data.getBooleanExtra("action_queue", false)) {
+        try {
+          Options opt = Options.from(new org.json.JSONObject(data.getStringExtra("options_json")));
+          String chosen = data.getStringExtra("output_tree");
+          if (chosen != null) {
+            folder = Uri.parse(chosen);
+            prefs.edit().putString("folder", chosen).apply();
+          }
+          int editIdx = data.getIntExtra("editing_task_index", -1);
+          if (editIdx >= 0 && (editIdx >= model.tasks.size() ||
+              !model.tasks.get(editIdx).source.uri.equals(data.getData())))
+            throw new IllegalStateException("Task no longer available");
+          if (editIdx >= 0) {
+            AppModel.Task t = model.tasks.get(editIdx);
+            t.updateOptions(opt);
+          } else {
+            Uri srcUri = data.getData();
+            String srcName = data.getStringExtra("source_name");
+            AppModel.Source found = null;
+            for (AppModel.Source s : model.sources) {
+              if (s.uri.equals(srcUri)) { found = s; break; }
+            }
+            if (found == null && srcUri != null) {
+              found = model.add(srcUri, srcName != null ? srcName : displayName(srcUri));
+              model.inspect(found);
+            }
+            if (found != null) {
+              Uri destFolder = folder != null ? folder : null;
+              if (destFolder != null) {
+                synchronized (model) {
+                  model.tasks.add(new AppModel.Task(found, opt.copy(), destFolder));
+                }
+                showPage(true);
+              } else {
+                toast("Choose an output folder first");
+              }
+            }
+          }
+        } catch (Exception e) {
+          toast(AppModel.message(e));
+        }
+        refresh();
+        return;
+      }
+      refresh();
+      return;
     } else if (request == PICK) {
       ArrayList<Uri> uris = new ArrayList<>();
       if (data.getClipData() != null) {
@@ -785,7 +954,7 @@ public class MainActivity extends Activity {
     return s.isEmpty() ? "image" : s;
   }
   void addTasks() {
-    if (current.useSuffix && current.suffix.matches(".*[\\\\/:*?\"<>|\\p{Cntrl}].*")) {
+    if (!current.validSuffix()) {
       toast("Suffix contains an invalid character");
       return;
     }
@@ -801,7 +970,8 @@ public class MainActivity extends Activity {
       toast("Select files first");
       return;
     }
-    model.addTasks(current, folder);
+    Options snap = current.copy();
+    model.addTasks(snap, folder);
     refresh();
     toast("Added to queue");
     showPage(true);
@@ -838,6 +1008,10 @@ public class MainActivity extends Activity {
                           .append(j.optString("codec"))
                           .append(" • ")
                           .append(j.optString("pixelFormat"));
+    if (j.has("colorModel")) b.append("\n").append(j.optString("colorModel"));
+    if (j.optBoolean("isFloat")) b.append(" • Float");
+    if (j.optBoolean("hasAlpha")) b.append(" • Alpha");
+    if (j.has("signalWarning")) b.append("\n").append(j.optString("signalWarning"));
     section(b, j, "resolvedColor", "Resolved color");
     section(b, j, "nativeSignal", "Native color signal");
     section(b, j, "iccSignal", "ICC profile signal");
@@ -884,6 +1058,7 @@ public class MainActivity extends Activity {
     return close;
   }
   void refresh() {
+    updateLookSummaries();
     if (sourceList == null)
       return;
     folderLabel.setText(folder == null ? t("Choose output folder") : tf("Save to: %s", folderName(folder)));
@@ -935,7 +1110,7 @@ public class MainActivity extends Activity {
         box.addView(meta);
         line = row(box);
         line.setPadding(0, dp(2), 0, 0);
-        button(line, "Preview", () -> preview(s.uri));
+        button(line, "Edit & Preview", () -> preview(s.uri));
         line.getChildAt(0).setTag("source_preview");
         button(line, "Inspect", () -> showInspector(s));
         line.getChildAt(1).setTag("source_inspect");
@@ -1001,7 +1176,16 @@ public class MainActivity extends Activity {
         TextView first = new TextView(this);
         String sourceFormat = t.source.info == null ? "" : t.source.info.optString("format");
         if (sourceFormat.isEmpty()) sourceFormat = t("Image");
-        first.setText(sourceFormat + " → " + t(Options.LABELS[t.options.format]) + " • " + t(t.status));
+        String extraTag = "";
+        if (t.options.photoFrame && t.options.format != 6) {
+          extraTag += " + " + t("Photo Frame");
+        }
+        if (t.options.format != 6 && "nits".equals(t.options.lumaMode)) {
+          extraTag += " · " + Math.round(t.options.lumaTargetNits) + "nit";
+        } else if (t.options.format != 6 && "mult".equals(t.options.lumaMode)) {
+          extraTag += String.format(java.util.Locale.ROOT, " · %.2f×", t.options.lumaMultiplier);
+        }
+        first.setText(sourceFormat + " → " + t(Options.LABELS[t.options.format]) + extraTag + " • " + t(t.status));
         first.setTextSize(16);
         if (t.status.equals("Failed") || t.status.equals("Cancelled") || t.status.equals("Skipped"))
           first.setTextColor(Color.rgb(220, 60, 60));
@@ -1064,7 +1248,7 @@ public class MainActivity extends Activity {
     new AlertDialog.Builder(this)
         .setTitle(t.source.name)
         .setItems(UiStrings.choices(this, "Start task", "Clear status", "Edit settings", "Edit output base name",
-                      "Move up", "Move down", "Open source", "Open output", "Details", "Remove"),
+                      "Move up", "Move down", "Open source", "Open output", "Details", "Remove", "Edit & Preview"),
             (d, i) -> {
               if (i == 0) {
                 if (model.resetTask(t)) startQueue(t);
@@ -1092,6 +1276,8 @@ public class MainActivity extends Activity {
                     .setPositiveButton(t("Close"), null).show();
               } else if (i == 9) {
                 model.removeTask(t);
+              } else if (i == 10) {
+                previewTask(t, model.tasks.indexOf(t));
               }
               refresh();
             })
@@ -1115,6 +1301,7 @@ public class MainActivity extends Activity {
                 toast("Enter a valid base name");
                 return;
               }
+              t.customStem = n;
               t.filename = n + ext;
               t.status = "Ready";
               t.progress = 0;
@@ -1126,12 +1313,175 @@ public class MainActivity extends Activity {
         .setNegativeButton(t("Cancel"), null)
         .show();
   }
-  void preview(Uri u) {
+  LinearLayout makeSummaryBar(String labelKey, boolean isLook) {
+    LinearLayout bar = new LinearLayout(this);
+    bar.setOrientation(LinearLayout.HORIZONTAL);
+    bar.setGravity(Gravity.CENTER_VERTICAL);
+    bar.setPadding(dp(12), dp(6), dp(12), dp(6));
+    android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+    bg.setColor(themeColor(android.R.attr.colorBackgroundFloating));
+    bg.setStroke(dp(1), themeColor(android.R.attr.colorControlNormal));
+    bg.setCornerRadius(dp(8));
+    bar.setBackground(bg);
+    TextView title = new TextView(this);
+    text(title, labelKey);
+    title.setTextSize(13);
+    title.setTypeface(null, android.graphics.Typeface.BOLD);
+    bar.addView(title, new LinearLayout.LayoutParams(dp(52), -2));
+    TextView val = new TextView(this);
+    val.setTextSize(13);
+    val.setSingleLine(true);
+    val.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    bar.addView(val, new LinearLayout.LayoutParams(0, -2, 1));
+    TextView chev = new TextView(this);
+    chev.setText("›");
+    chev.setTextSize(18);
+    bar.addView(chev, new LinearLayout.LayoutParams(-2, -2));
+    bar.setTag(val);
+    return bar;
+  }
+
+  void updateLookSummaries() {
+    if (lookSummaryText != null) {
+      String lumaStr;
+      if ("identity".equals(current.lumaMode) ||
+          ("mult".equals(current.lumaMode) && Math.abs(current.lumaMultiplier - 1.0) <= 0.005 && current.lumaColorBoost <= 0.0)) {
+        lumaStr = t("Original (1.00×)");
+      } else if ("nits".equals(current.lumaMode)) {
+        lumaStr = Math.round(current.lumaTargetNits) + " nit · " +
+            String.format(java.util.Locale.ROOT, "%.2f", current.lumaMidtoneFollow);
+      } else {
+        lumaStr = String.format(java.util.Locale.ROOT, "%.2f× · %.2f", current.lumaMultiplier, current.lumaMidtoneFollow);
+      }
+      String frameStr = t(current.photoFrame ? "Frame On" : "Frame Off");
+      lookSummaryText.setText(lumaStr + " · " + frameStr);
+    }
+    if (exportSummaryText != null) {
+      String fmt = t(Options.LABELS[current.format]);
+      String xfer = current.format == 6 ? "" : (current.gainmap() ? " · Gain Map" : (current.transfer == 1 ? " · HLG" : " · PQ"));
+      String q = current.format == 6 ? "" : (current.compressionFormat() ? (" · L" + current.quality) : (" · Q" + current.quality));
+      exportSummaryText.setText(fmt + xfer + q);
+    }
+  }
+
+  void openLookEditor() {
+    Uri sourceUri = activeSource != null ? activeSource.uri
+        : (!model.sources.isEmpty() ? model.sources.get(0).uri : null);
+    if (sourceUri != null && android.os.Build.VERSION.SDK_INT >= 34 &&
+        getDisplay() != null && getDisplay().isHdr()) {
+      try {
+        Intent i = new Intent(this, HdrPreviewActivity.class)
+            .setData(sourceUri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .putExtra("open_editor", true)
+            .putExtra("luma_mode", current.lumaMode)
+            .putExtra("luma_target_nits", current.lumaTargetNits)
+            .putExtra("luma_mult", current.lumaMultiplier)
+            .putExtra("luma_bias", current.lumaMidtoneFollow)
+            .putExtra("luma_color_boost", current.lumaColorBoost)
+            .putExtra("photo_frame", current.photoFrame);
+        startActivityForResult(i, LOOK_EDIT);
+        return;
+      } catch (Exception ignored) {}
+    }
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(20), dp(10), dp(20), dp(8));
+    CheckBox pf = new CheckBox(this);
+    text(pf, "Enable Photo Frame");
+    pf.setChecked(current.photoFrame);
+    box.addView(pf);
+    TextView lbl = new TextView(this);
+    lbl.setText(t("Multiplier") + ": " + String.format(java.util.Locale.ROOT, "%.2f×", current.lumaMultiplier));
+    box.addView(lbl);
+    SeekBar sb = new SeekBar(this);
+    sb.setMax(775);
+    sb.setProgress(Math.max(0, Math.min(775, (int) Math.round(current.lumaMultiplier * 100.0) - 25)));
+    final double[] multVal = {current.lumaMultiplier};
+    final boolean[] touched = {false};
+    sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+      @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+        if (!u) return;
+        touched[0] = true;
+        multVal[0] = (p + 25) / 100.0;
+        lbl.setText(t("Multiplier") + ": " + String.format(java.util.Locale.ROOT, "%.2f×", multVal[0]));
+      }
+      @Override public void onStartTrackingTouch(SeekBar s) {}
+      @Override public void onStopTrackingTouch(SeekBar s) {}
+    });
+    box.addView(sb);
+    new AlertDialog.Builder(this)
+        .setTitle(t("LOOK"))
+        .setView(box)
+        .setPositiveButton(t("Save"), (d, w) -> {
+          current.photoFrame = pf.isChecked();
+          if (touched[0]) {
+            current.lumaMode = "mult";
+            current.lumaMultiplier = multVal[0];
+          }
+          try { prefs.edit().putString("options_" + current.format, current.save().toString()).apply(); }
+          catch (Exception ignored) {}
+          updateLookSummaries();
+        })
+        .setNeutralButton(t("Reset"), (d, w) -> {
+          current.lumaMode = "identity";
+          current.lumaMultiplier = 1.0;
+          current.lumaMidtoneFollow = 0.50;
+          current.lumaColorBoost = 0.0;
+          current.photoFrame = false;
+          try { prefs.edit().putString("options_" + current.format, current.save().toString()).apply(); }
+          catch (Exception ignored) {}
+          updateLookSummaries();
+        })
+        .setNegativeButton(t("Cancel"), null)
+        .show();
+  }
+
+  void applyModeUi() {
+    if (outputArea != null) outputArea.setVisibility(View.VISIBLE);
+    if (addToQueueBtn != null) addToQueueBtn.setVisibility(View.VISIBLE);
+  }
+  void previewTask(AppModel.Task t, int idx) {
     try {
       Intent i = new Intent(this, HdrPreviewActivity.class)
+                     .setData(t.source.uri)
+                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                     .putExtra("options_json", t.options.save().toString())
+                     .putExtra("source_name", t.source.name)
+                     .putExtra("editing_task_index", idx)
+                     .putExtra("start_chrome_visible", true)
+                     .putExtra("luma_mode", t.options.lumaMode)
+                     .putExtra("luma_target_nits", t.options.lumaTargetNits)
+                     .putExtra("luma_mult", t.options.lumaMultiplier)
+                     .putExtra("luma_bias", t.options.lumaMidtoneFollow)
+                     .putExtra("luma_color_boost", t.options.lumaColorBoost)
+                     .putExtra("photo_frame", t.options.photoFrame);
+      startActivityForResult(i, LOOK_EDIT);
+    } catch (Exception e) {
+      toast("HDR preview unavailable: " + AppModel.message(e));
+    }
+  }
+  void preview(Uri u) {
+    try {
+      Options snap = current.copy();
+      String name = "";
+      for (AppModel.Source s : model.sources) {
+        if (s.uri.equals(u)) { name = s.name; break; }
+      }
+      Intent i = new Intent(this, HdrPreviewActivity.class)
                      .setData(u)
-                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-      startActivity(i);
+                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                     .putExtra("options_json", snap.save().toString())
+                     .putExtra("source_name", name)
+                     .putExtra("editing_task_index", -1)
+                     .putExtra("start_chrome_visible", false)
+                     .putExtra("luma_mode", snap.lumaMode)
+                     .putExtra("luma_target_nits", snap.lumaTargetNits)
+                     .putExtra("luma_mult", snap.lumaMultiplier)
+                     .putExtra("luma_bias", snap.lumaMidtoneFollow)
+                     .putExtra("luma_color_boost", snap.lumaColorBoost)
+                     .putExtra("photo_frame", snap.photoFrame);
+      startActivityForResult(i, LOOK_EDIT);
     } catch (Exception e) {
       toast("HDR preview unavailable: " + AppModel.message(e));
     }
@@ -1157,11 +1507,11 @@ public class MainActivity extends Activity {
     final AppModel.Task task;
     final HashMap<Integer, Options> drafts = new HashMap<>();
     LinearLayout panel;
-    Spinner formatControl, frameFormatControl, transferControl, gamutControl, scaleControl,
+    Spinner formatControl, transferControl, gamutControl, scaleControl,
         channelsControl, extractControl, compressionControl;
-    EditText qualityControl, suffixControl, caption1Control, caption2Control;
+    EditText qualityControl, suffixControl;
     SeekBar qualitySlider;
-    CheckBox losslessControl, exifControl, xmpControl, suffixCheck;
+    CheckBox losslessControl, exifControl, xmpControl, frameControl, suffixCheck;
     boolean rebuilding;
     Editor(Options o, AppModel.Task t) {
       value = o.copy();
@@ -1226,13 +1576,7 @@ public class MainActivity extends Activity {
                 prefs.edit().putString("options_" + d.format, d.save().toString()).apply();
               prefs.edit().putString("options_" + value.format, value.save().toString()).apply();
             } else {
-              task.options = value.copy();
-              task.filename = value.filename(task.source.name, task.source.gainMapExtension());
-              task.status = "Ready";
-              task.progress = 0;
-              task.detail = "";
-              task.output = null;
-              task.hash = "";
+              task.updateOptions(value);
             }
             dialog.dismiss();
             refresh();
@@ -1283,44 +1627,17 @@ public class MainActivity extends Activity {
     void render() {
       rebuilding = true;
       panel.removeAllViews();
-      frameFormatControl = transferControl = gamutControl = scaleControl = channelsControl =
+      transferControl = gamutControl = scaleControl = channelsControl =
           extractControl = compressionControl = null;
       qualityControl = suffixControl = null;
       qualitySlider = null;
-      losslessControl = exifControl = xmpControl = suffixCheck = null;
+      losslessControl = exifControl = xmpControl = frameControl = suffixCheck = null;
       int f = value.format;
-      caption1Control = caption2Control = null;
-      if (f == 7) {
-        int frameIndex = value.framePng() ? 1 : value.frameAvif() ? 2 : 0;
-        frameFormatControl = spinner(
-            "Format", new String[] {"Ultra HDR JPEG", "PNG", "HDR AVIF"}, frameIndex);
-        frameFormatControl.setOnItemSelectedListener(
-            new android.widget.AdapterView.OnItemSelectedListener() {
-              public void onNothingSelected(android.widget.AdapterView<?> p) {}
-              public void onItemSelected(android.widget.AdapterView<?> p, View v, int n, long id) {
-                int currentFrame = value.framePng() ? 1 : value.frameAvif() ? 2 : 0;
-                if (rebuilding || n == currentFrame)
-                  return;
-                try {
-                  read();
-                  value.setFrameFormat(n == 1 ? "png" : n == 2 ? "avif" : "jpeg");
-                  render();
-                } catch (Exception e) {
-                  frameFormatControl.setSelection(currentFrame);
-                  toast(AppModel.message(e));
-                }
-              }
-            });
-        caption1Control = input("Caption 1 (empty: camera from EXIF)", value.caption1, false);
-        caption2Control = input("Caption 2 (empty: exposure from EXIF)", value.caption2, false);
-      }
       boolean gm = value.gainmap();
-      if (f == 1 || f == 3 || f == 5 || value.frameDirect()) {
+      if (f == 1 || f == 3 || f == 5) {
         String[] choices = (f == 3 || f == 5) ? new String[] {"PQ / ST2084", "HLG", "Gain Map"}
                                               : new String[] {"PQ / ST2084", "HLG"};
-        transferControl = spinner(
-            value.frameDirect() ? "HDR Presentation" : "Transfer / representation",
-            choices, value.transfer);
+        transferControl = spinner("Transfer / representation", choices, value.transfer);
         transferControl.setOnItemSelectedListener(
             new android.widget.AdapterView.OnItemSelectedListener() {
               public void onNothingSelected(android.widget.AdapterView<?> p) {}
@@ -1340,8 +1657,8 @@ public class MainActivity extends Activity {
               }
             });
       }
-      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == 7) {
-        boolean jpegOnlyGamut = f == 0 || (f == 7 && !value.frameDirect());
+      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5) {
+        boolean jpegOnlyGamut = f == 0;
         String[] labels = jpegOnlyGamut ? new String[] {"Display P3"}
             : gm ? GAIN_MAP_GAMUT_LABELS : DIRECT_GAMUT_LABELS;
         String[] codes = jpegOnlyGamut ? new String[] {"p3"}
@@ -1354,7 +1671,7 @@ public class MainActivity extends Activity {
             value.scale == 4       ? 0
                 : value.scale == 1 ? 2
                                    : 1);
-        if (f == 0 || f == 7)
+        if (f == 0)
           channelsControl =
               spinner("Gain map channels", new String[] {"Mono", "RGB"}, value.channels);
         else {
@@ -1402,9 +1719,6 @@ public class MainActivity extends Activity {
           if (qualitySlider != null)
             qualitySlider.setEnabled(!on);
         });
-      } else if (f == 7) {
-        losslessControl = check("Lossless", value.framePng());
-        losslessControl.setEnabled(false);
       } else if (f == 1 || f == 2) {
         TextView fixed = new TextView(MainActivity.this);
         text(fixed, "Lossless");
@@ -1442,10 +1756,19 @@ public class MainActivity extends Activity {
         }
         public void afterTextChanged(android.text.Editable e) {}
       });
-      exifControl = check("Copy EXIF", f != 7 && value.exif);
-      xmpControl = check("Copy XMP", f != 7 && value.xmp);
-      exifControl.setEnabled(f != 7);
-      xmpControl.setEnabled(f != 7);
+      exifControl = check("Copy EXIF", !value.photoFrame && f != 6 && value.exif);
+      xmpControl = check("Copy XMP", !value.photoFrame && f != 6 && value.xmp);
+      frameControl = check("Frame", f != 6 && value.photoFrame);
+      exifControl.setEnabled(!value.photoFrame && f != 6);
+      xmpControl.setEnabled(!value.photoFrame && f != 6);
+      frameControl.setEnabled(f != 6);
+      frameControl.setOnCheckedChangeListener((btn, checked) -> {
+        value.setFrameFromControls(checked, exifControl.isChecked(), xmpControl.isChecked());
+        exifControl.setChecked(!checked && f != 6 && value.exif);
+        xmpControl.setChecked(!checked && f != 6 && value.xmp);
+        exifControl.setEnabled(!checked && f != 6);
+        xmpControl.setEnabled(!checked && f != 6);
+      });
       suffixCheck = check("Use suffix", value.useSuffix);
       suffixControl = input("Output suffix", value.suffix, false);
       rebuilding = false;
@@ -1458,12 +1781,8 @@ public class MainActivity extends Activity {
       if (q < 1 || q > max)
         throw new IllegalArgumentException("Value must be between 1 and " + max);
       next.quality = q;
-      if (caption1Control != null) {
-        next.caption1 = caption1Control.getText().toString();
-        next.caption2 = caption2Control.getText().toString();
-      }
       if (gamutControl != null) {
-        boolean jpegOnlyGamut = f == 0 || (f == 7 && !value.frameDirect());
+        boolean jpegOnlyGamut = f == 0;
         String[] codes = jpegOnlyGamut ? new String[] {"p3"}
             : value.gainmap() ? GAIN_MAP_GAMUT_CODES : DIRECT_GAMUT_CODES;
         next.setGamut(codes[gamutControl.getSelectedItemPosition()]);
@@ -1480,11 +1799,17 @@ public class MainActivity extends Activity {
         next.compressed = compressionControl.getSelectedItemPosition() == 0;
       if (losslessControl != null)
         next.lossless = losslessControl.isChecked();
-      next.exif = exifControl.isChecked();
-      next.xmp = xmpControl.isChecked();
+      if (f != 6 && !value.photoFrame) {
+        next.exif = exifControl.isChecked();
+        next.xmp = xmpControl.isChecked();
+      } else {
+        next.exif = value.exif;
+        next.xmp = value.xmp;
+      }
+      next.photoFrame = frameControl != null && frameControl.isChecked() && f != 6;
       next.useSuffix = suffixCheck.isChecked();
       next.suffix = suffixControl.getText().toString();
-      if (next.suffix.matches(".*[\\\\/:*?\"<>|\\p{Cntrl}].*"))
+      if (!next.validSuffix())
         throw new IllegalArgumentException("Suffix contains an invalid character");
       value = next;
     }

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace hdrbridge::detail {
 
@@ -34,7 +36,8 @@ inline float half_to_float(uint16_t half) {
       int shift = 0;
       while ((mantissa & 0x400u) == 0) { mantissa <<= 1; ++shift; }
       mantissa &= 0x3ffu;
-      bits = sign | (static_cast<uint32_t>(127 - 15 - shift) << 23) | (mantissa << 13);
+      // Smallest subnormal (mantissa=1) shifts 10 times: 2^(127-14-10-127) = 2^-24.
+      bits = sign | (static_cast<uint32_t>(127 - 14 - shift) << 23) | (mantissa << 13);
     }
   } else if (exponent == 31) {
     bits = sign | 0x7f800000u | (mantissa << 13);
@@ -44,6 +47,17 @@ inline float half_to_float(uint16_t half) {
   float result = 0;
   std::memcpy(&result, &bits, sizeof(result));
   return result;
+}
+
+inline float half_to_float_finite(uint16_t half) {
+  const float value = half_to_float(half);
+  if (std::isnan(value)) return 0.0f;
+  if (std::isinf(value)) return std::signbit(value) ? -65504.0f : 65504.0f;
+  return value;
+}
+
+inline double half_to_double(uint16_t half) {
+  return static_cast<double>(half_to_float(half));
 }
 
 }  // namespace hdrbridge::detail

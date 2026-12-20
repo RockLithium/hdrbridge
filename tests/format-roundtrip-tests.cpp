@@ -153,8 +153,8 @@ void precision_regression(const std::filesystem::path& path) {
   require(transparent.width == 1 && transparent.height == 1 &&
           transparent.rgba_fp16.size() == 4 &&
           half(transparent.rgba_fp16[0]) == 0 && half(transparent.rgba_fp16[1]) == 0 &&
-          half(transparent.rgba_fp16[2]) == 0 && transparent.rgba_fp16[3] == 0x3c00u,
-          "transparent resized preview must be black");
+          half(transparent.rgba_fp16[2]) == 0 && transparent.rgba_fp16[3] == 0x0000u,
+          "transparent resized preview must be black with zero straight alpha");
 }
 void compare_export(const std::filesystem::path& path, const std::string& format,
                     const hdrbridge::gainmap::GainMapRaster& expected) {

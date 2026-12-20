@@ -309,6 +309,28 @@ double sample_map_bilinear(const std::vector<uint16_t>& map, uint32_t map_width,
 
 }  // namespace
 
+bool has_tiff_gain_map_subifd(TIFF* image) {
+  uint16_t count = 0;
+  toff_t* offsets = nullptr;
+  if (!TIFFGetField(image, TIFFTAG_SUBIFD, &count, &offsets) || !count || !offsets) return false;
+  const std::vector<toff_t> subifds(offsets, offsets + count);
+  const auto base = TIFFCurrentDirOffset(image);
+  bool found = false;
+  for (const auto offset : subifds) {
+    if (!TIFFSetSubDirectory(image, offset)) continue;
+    uint16_t photometric = 0;
+    uint32_t subfile_type = 0;
+    TIFFGetField(image, TIFFTAG_PHOTOMETRIC, &photometric);
+    TIFFGetField(image, TIFFTAG_SUBFILETYPE, &subfile_type);
+    if (photometric == kTiffGainMapPhotometric || (subfile_type & kTiffGainMapSubfileType) != 0) {
+      found = true;
+      break;
+    }
+  }
+  if (!TIFFSetSubDirectory(image, base)) throw std::runtime_error("cannot reopen TIFF primary image");
+  return found;
+}
+
 bool is_adobe_gainmap_tiff(const std::filesystem::path& path) {
   try {
     TiffGainMapData data;

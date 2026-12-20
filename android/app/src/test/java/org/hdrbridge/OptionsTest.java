@@ -112,16 +112,12 @@ public class OptionsTest {
     hlg.applyTransfer(1);
     assertEquals("photo_HDR.png", hlg.filename("photo.heic"));
 
-    Options frame = Options.defaults(7);
-    frame.suffix = "_HDR";
-    frame.setFrameFormat("png");
-    frame.applyTransfer(1);
-    assertEquals("photo_HDR.png", frame.filename("photo.heic"));
-
     Options avif = Options.defaults(5);
     avif.carryCustomSuffixFrom(Options.defaults(1));
     assertEquals("_direct-pq10", avif.suffix);
-    avif.carryCustomSuffixFrom(frame);
+    Options custom = Options.defaults(1);
+    custom.suffix = "_HDR";
+    avif.carryCustomSuffixFrom(custom);
     assertEquals("photo_HDR.avif", avif.filename("photo.png"));
   }
 
@@ -135,60 +131,35 @@ public class OptionsTest {
     assertEquals(Options.LABELS[format], suffixes[0], option.suffix);
   }
 
-  @Test public void frameSnapshotPreservesSettingsAndFilename() throws Exception {
-    Options o = Options.defaults(7);
-    assertEquals("photo_frame.jpg", o.filename("photo.png"));
-    o.caption1 = "Camera"; o.caption2 = "Exposure";
-    Options copy = o.copy(); o.caption1 = "Changed";
-    JSONObject jpeg = copy.json();
-    assertEquals("photo-frame", jpeg.getString("mode"));
-    assertEquals("Camera", jpeg.getString("frame_caption1"));
-    assertEquals("Exposure", jpeg.getString("frame_caption2"));
-    assertEquals("jpeg", jpeg.getString("frame_format"));
-    assertEquals("p3", jpeg.getString("output_gamut"));
-    assertFalse(jpeg.getBoolean("copy_exif"));
-    assertFalse(jpeg.getBoolean("copy_xmp"));
-    assertEquals("p3", Options.from(o.save().put("output_gamut", "rec709")).gamut);
+  @Test public void photoFrameAndLuminanceOptionsRoundTrip() throws Exception {
+    Options o = Options.defaults(0);
+    o.photoFrame = true;
+    o.exif = true;
+    o.xmp = true;
+    o.lumaMode = "nits";
+    o.lumaTargetNits = 1200.0;
+    o.lumaMultiplier = 2.0;
+    o.lumaMidtoneFollow = 0.25;
+    o.lumaColorBoost = 0.15;
+    Options copy = o.copy();
+    JSONObject j = copy.json();
+    assertTrue(j.getBoolean("photo_frame"));
+    assertFalse(j.getBoolean("copy_exif"));
+    assertFalse(j.getBoolean("copy_xmp"));
+    assertEquals("nits", j.getString("luma_adjust_mode"));
+    assertEquals(1200.0, j.getDouble("luma_target_nits"), 1e-6);
+    assertEquals(0.25, j.getDouble("luma_midtone_follow"), 1e-6);
+    assertEquals(0.15, j.getDouble("luma_color_boost"), 1e-6);
 
-    o.quality = 87;
-    o.setFrameFormat("png");
-    assertEquals("rec2020", o.gamut);
-    assertEquals(4, o.quality);
-    o.gamut = "p3";
-    o.quality = 7;
-    o.applyTransfer(1);
-    Options pngCopy = o.copy();
-    JSONObject png = pngCopy.json();
-    assertEquals("png", png.getString("frame_format"));
-    assertEquals("p3", png.getString("output_gamut"));
-    assertEquals("hlg", png.getString("output_transfer"));
-    assertEquals(7, png.getInt("png_compression_level"));
-    assertTrue(png.getBoolean("lossless"));
-    pngCopy.setFrameFormat("jpeg");
-    assertEquals(87, pngCopy.quality);
-    assertEquals("pq", pngCopy.json().getString("output_transfer"));
-    pngCopy.setFrameFormat("png");
-    assertEquals(7, pngCopy.quality);
-    assertEquals("p3", pngCopy.gamut);
+    copy.photoFrame = false;
+    JSONObject restored = copy.json();
+    assertFalse(restored.getBoolean("photo_frame"));
+    assertTrue(restored.getBoolean("copy_exif"));
+    assertTrue(restored.getBoolean("copy_xmp"));
 
-    pngCopy.setFrameFormat("avif");
-    assertEquals("photo_frame.avif", pngCopy.filename("photo.png"));
-    assertEquals("p3", pngCopy.gamut);
-    assertEquals(95, pngCopy.quality);
-    pngCopy.quality = 82;
-    pngCopy.setGamut("rec2020");
-    pngCopy.applyTransfer(1);
-    Options avifSaved = Options.from(pngCopy.save());
-    assertEquals("avif", avifSaved.frameFormat);
-    assertEquals(82, avifSaved.quality);
-    assertEquals("rec2020", avifSaved.gamut);
-    assertEquals("hlg", avifSaved.json().getString("output_transfer"));
-    assertFalse(avifSaved.json().getBoolean("lossless"));
-    avifSaved.setFrameFormat("png");
-    assertEquals(7, avifSaved.quality);
-    avifSaved.setFrameFormat("avif");
-    assertEquals(82, avifSaved.quality);
-    assertEquals("rec2020", avifSaved.gamut);
+    Options ext = Options.defaults(6);
+    ext.photoFrame = true;
+    assertFalse(ext.json().getBoolean("photo_frame"));
 
     Options avif = Options.defaults(5);
     avif.setGamut("p3");
@@ -199,6 +170,64 @@ public class OptionsTest {
     assertEquals("p3", avif.gamut);
     avif.applyTransfer(2);
     assertEquals("rec2020", avif.gamut);
+  }
+
+  @Test public void frameRoundTripRestoresEachMetadataPreference() throws Exception {
+    for (int f = 0; f < 6; ++f) {
+      for (int mask = 0; mask < 4; ++mask) {
+        Options o = Options.defaults(f);
+        boolean exif = (mask & 1) != 0, xmp = (mask & 2) != 0;
+        o.setFrameFromControls(true, exif, xmp);
+        Options task = o.copy();
+        assertFalse(task.json().getBoolean("copy_exif"));
+        assertFalse(task.json().getBoolean("copy_xmp"));
+        task.setFrameFromControls(false, false, false);
+        assertEquals(exif, task.json().getBoolean("copy_exif"));
+        assertEquals(xmp, task.json().getBoolean("copy_xmp"));
+      }
+    }
+  }
+
+  @Test public void taskEditsKeepCustomNameAndChangeOnlyExtension() {
+    AppModel.Task task = new AppModel.Task(new AppModel.Source(null, "camera.heic"), Options.defaults(1), null);
+    task.customStem = "My.edit";
+    task.updateOptions(Options.defaults(5));
+    assertEquals("My.edit.avif", task.filename);
+  }
+
+  @Test public void extractionAndLossyOptionsIgnoreStaleFlags() throws Exception {
+    Options ext = Options.defaults(6);
+    ext.lumaMode = "nits";
+    ext.photoFrame = true;
+    assertEquals("identity", ext.copy().lumaMode);
+    assertFalse(ext.copy().photoFrame);
+    assertFalse(ext.json().getBoolean("copy_exif"));
+    for (int f : new int[] {0, 5}) {
+      Options o = Options.defaults(f);
+      o.lossless = true;
+      assertFalse(o.copy().lossless);
+      o.suffix = "/invalid";
+      assertFalse(o.validSuffix());
+      o.useSuffix = false;
+      assertTrue(o.validSuffix());
+    }
+  }
+
+  @Test public void legacyPhotoFrameFormatMigratesToUltraHdrDefaults() throws Exception {
+    JSONObject legacy = new JSONObject()
+        .put("format", 7)
+        .put("mode", "photo-frame")
+        .put("suffix", "_frame")
+        .put("quality", 82)
+        .put("frame_format", "png")
+        .put("photoFrame", true);
+    Options migrated = Options.from(legacy);
+    assertEquals(0, migrated.format);
+    assertEquals("ultrahdr", migrated.json().getString("mode"));
+    assertFalse(migrated.photoFrame);
+    assertEquals("_ultrahdr", migrated.suffix);
+    assertEquals(95, migrated.quality);
+    assertEquals(0, migrated.save().getInt("format"));
   }
 
 }

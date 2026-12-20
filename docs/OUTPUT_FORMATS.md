@@ -30,11 +30,17 @@ Linear scRGB FP16, encoded through Windows WIC on Windows (or jxrlib on Web and 
 
 Exports the embedded gain-map image without reconstructing the HDR master. Original is the default: JPEG keeps its compressed scan data without re-encoding while removing parent-container metadata, OPPO `jxrs` HEIC exports its embedded JPEG payload, JPEG XL is copied byte-for-byte, TIFF remains TIFF, and auxiliary AVIF/HEIC items that are not independently usable fall back to lossless PNG. PNG and TIFF preserve decoded 16-bit samples; JPEG is an optional lossy 8-bit export. A three-channel gain map remains one RGB image; a mono map remains single-channel.
 
-## Photo Frame
+## Frame (Photo Frame)
 
-Adds a blurred border, camera logo and caption to an HDR image and exports **Ultra HDR JPEG**, **PNG** or **HDR AVIF**. Ultra HDR JPEG defaults to Display P3, a full-resolution RGB gain map and JPEG quality 95; gain-map resolution, channels and quality are configurable. PNG exports a lossless 16-bit RGB HDR PNG defaulting to Rec.2020, PQ/ST2084 and compression level 4; Display P3, HLG and compression level (1–9) are configurable. HDR AVIF exports a 10-bit 4:4:4 AVIF defaulting to Rec.2020, PQ/ST2084 and quality 95; Display P3, HLG and quality (1–100) are configurable, with Lossless fixed off.
+Available as a Frame toggle on all standard image outputs (disabled for Gain Map extraction) on Windows and Android. For gain-map outputs (Ultra HDR JPEG, gain-map AVIF/JXL), the unframed SDR/HDR pair is framed with shared geometry and the gain map is recomputed from the framed pair.
 
-The caption uses source EXIF and fills missing camera fields from XMP. A matching camera or device logo replaces the manufacturer name, and repeated brand prefixes are removed from the model; otherwise the manufacturer is prepended when missing from the model. Missing fields and their units are omitted. Source EXIF/XMP are not copied and EXIF/XMP controls are fixed off; Ultra HDR JPEG generates new HDR gain-map metadata, PNG writes HDR cICP signaling (and target ICC for PQ), and AVIF writes target NCLX signaling.
+The caption reads camera fields from EXIF and fills gaps from XMP when available. Gain-map JPEG inputs omit the original XMP packet, so fields present only in that packet may be absent from the caption. Matching logos replace the manufacturer name and repeated brand prefixes are stripped. Missing fields and units are omitted.
+
+Enabling Frame clears and disables both source metadata checkboxes. Turning Frame off restores each checkbox to its previous state. This applies to the Windows task dialogs and the Android task and preview export settings.
+
+## Luminance adjustment
+
+Windows and Android support optional luminance mapping (target peak nits or multiplier, midtone follow `0.05–0.95`, color boost `0–100%`) before encoding. Identity (`1.00×`) is a passthrough.
 
 ## Naming and output safety
 

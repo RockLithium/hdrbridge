@@ -27,12 +27,13 @@ Available outputs:
 - FP16 linear scRGB JPEG XR;
 - 10-bit 4:4:4 HDR AVIF in PQ or HLG;
 - RGB gain-map AVIF;
-- embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images;
-- Photo Frame: Ultra HDR JPEG, 16-bit PQ/HLG HDR PNG or 10-bit 4:4:4 PQ/HLG HDR AVIF with a blurred border, camera logo and caption.
+- embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images.
+
+Optional Frame overlay (blurred border, camera logo and caption) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs. SDR images are also accepted on Windows and Android.
 
 See [output formats](docs/OUTPUT_FORMATS.md) for controls and defaults.
 
-The Inspector reports the encoded source representation, metadata, gain-map components and reconstructed HDR separately. The task queue is sequential so large images do not accumulate in memory; tasks retain independent settings, status and progress, and a bad or non-HDR file does not stop the rest of the queue.
+The Inspector reports the encoded source representation, metadata, gain-map components and reconstructed HDR separately. The task queue is sequential so large images do not accumulate in memory; tasks retain independent settings, status and progress, and a bad or unsupported file does not stop the rest of the queue.
 
 Download the Windows x64 installer or portable ZIP from [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases). The installer supports in-place upgrades. Both builds are unsigned; Windows may show a SmartScreen or unknown-publisher warning.
 
@@ -44,7 +45,7 @@ The browser version lives in [`web/`](web/) and is built independently from the 
 
 ## Android application
 
-The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English/Simplified Chinese interface, a file library, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native HDR preview uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface. See the Android guide for usage and platform limitations.
+The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English/Simplified Chinese interface, a file library, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native Edit & Preview uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface. See the Android guide for usage and platform limitations.
 
 ## Build on Windows
 

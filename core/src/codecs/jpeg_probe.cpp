@@ -45,6 +45,10 @@ Probe inspect(const void* bytes, size_t size) {
       result.height = (static_cast<uint32_t>(payload[1]) << 8) | payload[2];
       result.width = (static_cast<uint32_t>(payload[3]) << 8) | payload[4];
       result.channels = payload[5];
+    } else if (marker == 0xee && payload_size >= 12 &&
+               std::memcmp(payload, "Adobe", 5) == 0) {
+      result.adobe_present = true;
+      result.adobe_transform = payload[11];
     } else if (marker == 0xe1) {
       const bool exif = payload_size >= 6 && std::memcmp(payload, "Exif\0\0", 6) == 0;
       constexpr char kXmpId[] = "http://ns.adobe.com/xap/1.0/";

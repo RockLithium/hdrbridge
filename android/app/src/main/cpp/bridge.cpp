@@ -64,6 +64,8 @@ hdrbridge::ConversionOptions options_from_json(const std::string& input) {
   OPTION(overwrite); OPTION(gainmap_export_format);
   OPTION(frame_format); OPTION(frame_font_path); OPTION(frame_logo_path);
   OPTION(frame_caption1); OPTION(frame_caption2);
+  OPTION(photo_frame); OPTION(luma_adjust_mode); OPTION(luma_target_nits);
+  OPTION(luma_multiplier); OPTION(luma_midtone_follow); OPTION(luma_color_boost);
 #undef OPTION
   return o;
 }
@@ -165,11 +167,14 @@ extern "C" JNIEXPORT jfloatArray JNICALL
 Java_org_hdrbridge_NativeBridge_previewStats(JNIEnv* env, jclass, jlong handle) {
   const auto* renderer = preview_renderer(handle);
   if (!renderer) return nullptr;
-  auto result = env->NewFloatArray(3);
+  auto result = env->NewFloatArray(5);
   if (result) {
     const jfloat values[]{static_cast<float>(renderer->width()),
-                          static_cast<float>(renderer->height()), renderer->peakRatio()};
-    env->SetFloatArrayRegion(result, 0, 3, values);
+                          static_cast<float>(renderer->height()),
+                          renderer->peakRatio(),
+                          renderer->referenceNits(),
+                          renderer->isSdr() ? 1.0f : 0.0f};
+    env->SetFloatArrayRegion(result, 0, 5, values);
   }
   return result;
 }
@@ -200,6 +205,70 @@ Java_org_hdrbridge_NativeBridge_previewRender(JNIEnv*, jclass, jlong handle, jin
 extern "C" JNIEXPORT void JNICALL
 Java_org_hdrbridge_NativeBridge_previewDetachSurface(JNIEnv*, jclass, jlong handle) {
   if (auto* renderer = preview_renderer(handle)) renderer->detach();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_hdrbridge_NativeBridge_previewSetLuma(JNIEnv*, jclass, jlong handle,
+                                               jint mode, jfloat targetNits, jfloat mult,
+                                               jfloat bias, jfloat colorBoost, jint bypass) {
+  if (auto* renderer = preview_renderer(handle)) {
+    renderer->setLumaParams(mode, targetNits, mult, bias, colorBoost, bypass != 0);
+  }
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_org_hdrbridge_NativeBridge_previewHistogram(JNIEnv* env, jclass, jlong handle) {
+  const auto* renderer = preview_renderer(handle);
+  if (!renderer) return nullptr;
+  auto arr = env->NewIntArray(768);
+  if (arr) env->SetIntArrayRegion(arr, 0, 768, renderer->histogramBins());
+  return arr;
+}
+
+extern "C" JNIEXPORT jintArray JNICALL
+Java_org_hdrbridge_NativeBridge_previewHistogramLive(JNIEnv* env, jclass, jlong handle, jint bypass) {
+  const auto* renderer = preview_renderer(handle);
+  if (!renderer) return nullptr;
+  int bins[768]{};
+  renderer->computeLiveHistogram(bins, bypass != 0);
+  auto arr = env->NewIntArray(768);
+  if (arr) env->SetIntArrayRegion(arr, 0, 768, bins);
+  return arr;
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_hdrbridge_NativeBridge_previewCaptions(JNIEnv* env, jclass, jlong handle) {
+  const auto* renderer = preview_renderer(handle);
+  jclass strClass = env->FindClass("java/lang/String");
+  if (!strClass) return nullptr;
+  jstring empty = java_string(env, "");
+  jobjectArray arr = env->NewObjectArray(2, strClass, empty);
+  if (empty) env->DeleteLocalRef(empty);
+  env->DeleteLocalRef(strClass);
+  if (!arr || !renderer) return arr;
+  try {
+    jstring c1 = java_string(env, renderer->frameCaption1());
+    if (c1) { env->SetObjectArrayElement(arr, 0, c1); env->DeleteLocalRef(c1); }
+    jstring c2 = java_string(env, renderer->frameCaption2());
+    if (c2) { env->SetObjectArrayElement(arr, 1, c2); env->DeleteLocalRef(c2); }
+  } catch (...) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
+  return arr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_hdrbridge_NativeBridge_previewSetFrame(JNIEnv*, jclass, jlong handle, jint enabled) {
+  if (auto* renderer = preview_renderer(handle)) renderer->setFrameEnabled(enabled != 0);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_hdrbridge_NativeBridge_previewSetFrameAssets(JNIEnv* env, jclass, jlong handle,
+                                                      jstring fontPath, jstring logoDir) {
+  if (auto* renderer = preview_renderer(handle)) {
+    renderer->setFrameAssets(fontPath ? str(env, fontPath) : std::string{},
+                             logoDir ? str(env, logoDir) : std::string{});
+  }
 }
 
 extern "C" JNIEXPORT void JNICALL

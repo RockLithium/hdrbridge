@@ -1,6 +1,8 @@
 set(UHDR_MAX_DIMENSION 65500 CACHE STRING "Maximum Ultra HDR JPEG dimension permitted by JPEG" FORCE)
 
 function(hdrbridge_patch_ultrahdr source_dir)
+  # Scalar and threaded Web builds may configure the same dependency concurrently.
+  file(LOCK "${source_dir}/.hdrbridge-patch.lock" GUARD FUNCTION TIMEOUT 90)
   file(COPY "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../core/src/codecs/uhdr_limits.h" DESTINATION "${source_dir}/lib/src")
   set(path "${source_dir}/lib/src/ultrahdr_api.cpp")
   file(READ "${path}" contents)

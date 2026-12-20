@@ -17,6 +17,7 @@ struct ReconstructedHdr {
   double color_conversion_ms = 0.0;
   double reconstruction_ms = 0.0;
   double orientation_ms = 0.0;
+  bool independent_formula_checked = false;
   double independent_formula_max_error = 0.0;
   uint16_t max_cll = 0;
   uint16_t max_pall = 0;

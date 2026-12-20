@@ -6,17 +6,21 @@
 #include "codecs/tiff.h"
 #include "codecs/ultrahdr.h"
 #include "color/gamut.h"
+#include "color/luminance_mapping.h"
 #include "color/scrgb.h"
 #include "image/alpha.h"
 #include "image/resize.h"
 #include "image/hdr_stats.h"
 #include "infrastructure/progress.h"
 #include "infrastructure/files.h"
+#include "infrastructure/source_revision.h"
 #include "infrastructure/timing.h"
 #include "infrastructure/output_transaction.h"
 #include "diagnostics/digest.h"
 #include "diagnostics/result_json.h"
 #include "operations/gainmap_extract.h"
+#include <algorithm>
+#include <cmath>
 #include <optional>
 #include <stdexcept>
 
@@ -35,11 +39,6 @@ ConversionResult convert(const std::filesystem::path& input,
                          std::atomic_bool* cancel) {
   const auto total_start = Clock::now();
   TimingDiagnostics timings;
-#if defined(_WIN32) || defined(__ANDROID__)
-  if (options.mode == "photo-frame") {
-    return convert_photo_frame(input, output, options, progress, cancel);
-  }
-#endif
   if (options.mode == "gainmap-extract") {
     return convert_gainmap_extract(input, output, options, progress, cancel);
   }
@@ -82,45 +81,137 @@ ConversionResult convert(const std::filesystem::path& input,
   const auto& temp = transaction.stage_path();
   try {
     check_cancel(cancel);
+#if defined(_WIN32) || defined(__ANDROID__)
+    const auto frame_font = options.photo_frame
+        ? std::filesystem::path(std::u8string(options.frame_font_path.begin(), options.frame_font_path.end()))
+        : std::filesystem::path{};
+    const auto input_revision = options.photo_frame ? source_revision(input) : SourceRevision{};
+    const auto font_revision = options.photo_frame ? source_revision(frame_font) : SourceRevision{};
+#endif
     auto decoded_pointer = decode_input(input, progress, cancel, timings);
-    std::optional<DecodedImage> composited_source;
-    const bool preserves_alpha = options.mode == "png-pq16" ||
-                                 options.mode == "jxr-scrgb-fp16";
-    if (!decoded_pointer->alpha.empty()) {
-      if (options.mode == "ultrahdr") {
-        report(progress, 44,
-               "Compositing source alpha over black in linear light for JPEG output");
-        composited_source = *decoded_pointer;
-        composite_straight_alpha_over_black(*composited_source);
-      } else if (!preserves_alpha) {
-        report(progress, 44,
-               "Compositing source alpha over black in linear light for RGB-only encoder path");
-        composited_source = *decoded_pointer;
-        composite_straight_alpha_over_black(*composited_source);
-      }
-    }
-    const DecodedImage& decoded = composited_source ? *composited_source
-                                                    : *decoded_pointer;
-    if (decoded.info.asset_kind != "direct-hdr" &&
-        decoded.info.asset_kind != "gain-map-hdr") {
+    const bool source_is_sdr =
+        decoded_pointer->info.asset_kind != "direct-hdr" &&
+        decoded_pointer->info.asset_kind != "gain-map-hdr";
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    if (source_is_sdr) {
       throw std::runtime_error("No HDR data");
     }
+#endif
+    if (decoded_pointer->rgb.empty()) {
+      throw std::runtime_error("Input image could not be decoded");
+    }
+    std::optional<DecodedImage> working_copy;
+    const LuminanceParams luma_params = LuminanceParams::from_options(options);
+    double ref_peak = 0.0;
+    bool need_luma = false;
+    if (luma_params.mode != "identity" && !luma_params.mode.empty()) {
+      ref_peak = source_is_sdr
+          ? kBt2408WhiteNits
+          : measure_hdr_luminance(*decoded_pointer, cancel).reference();
+      need_luma = ref_peak > 0.0 && resolve_target_peak_nits(luma_params, ref_peak) != ref_peak;
+    }
+#if defined(_WIN32) || defined(__ANDROID__)
+    const bool applying_photo_frame = options.photo_frame;
+#else
+    const bool applying_photo_frame = false;
+#endif
+    const bool preserves_alpha = !applying_photo_frame &&
+                                 (options.mode == "png-pq16" ||
+                                  options.mode == "jxr-scrgb-fp16");
+    // Photo Frame composites source alpha onto the blurred frame background
+    // directly inside compose_photo_frame_decoded / compose_gainmap_photo_frame_pair;
+    // do not flatten alpha to black beforehand.
+    const bool need_alpha_composite = !decoded_pointer->alpha.empty() &&
+                                      !applying_photo_frame &&
+                                      (options.mode == "ultrahdr" || !preserves_alpha);
+    const bool is_gainmap_output =
+        options.mode == "ultrahdr" ||
+        (options.output_representation == "gainmap" &&
+         (options.mode == "avif-pq10" || options.mode == "jxl-pq16"));
+    const bool is_gainmap_frame = applying_photo_frame && is_gainmap_output;
+    if (need_alpha_composite || need_luma) {
+      working_copy = *decoded_pointer;
+    }
+    if (working_copy && need_luma) {
+      // Match preview and alpha-preserving PNG/JXR order: map straight RGB
+      // luminance FIRST, then composite alpha over black for RGB-only outputs.
+      report(progress, 45, "Applying luminance mapping and color boost");
+      apply_luminance_mapping(*working_copy, luma_params, ref_peak, cancel);
+    }
+    if (working_copy && need_alpha_composite) {
+      report(progress, 46,
+             options.mode == "ultrahdr"
+                 ? "Compositing source alpha over black in linear light for JPEG output"
+                 : "Compositing source alpha over black in linear light for RGB-only encoder path");
+      composite_straight_alpha_over_black(*working_copy);
+    }
+    ConversionOptions effective_options = options;
+#if defined(_WIN32) || defined(__ANDROID__)
+    if (options.photo_frame) {
+      effective_options.copy_exif = false;
+      effective_options.copy_xmp = false;
+      if (!is_gainmap_frame) {
+        report(progress, 46, "Composing Photo Frame");
+        const DecodedImage& frame_src = working_copy ? *working_copy : *decoded_pointer;
+        working_copy = compose_photo_frame_decoded(frame_src, options, progress, cancel);
+      }
+    }
+    auto attach_gainmap_frame_checks = [](Verification& v, const GainMapFramePair& framed) {
+      v.checks.push_back("frame main image origin=" + std::to_string(framed.origin_x) + "," +
+                         std::to_string(framed.origin_y) + " size=" +
+                         std::to_string(framed.source_w) + "x" + std::to_string(framed.source_h));
+      v.checks.push_back("frame HDR interior max code error=" + std::to_string(framed.hdr_interior_error));
+      v.checks.push_back("frame SDR interior max code error=" + std::to_string(framed.sdr_interior_error));
+      v.checks.push_back("frame decoration max paired PQ16 error=" + std::to_string(framed.decoration_error));
+      v.passed = v.passed && framed.hdr_interior_error == 0 &&
+                 framed.sdr_interior_error == 0 && framed.decoration_error <= 1;
+    };
+#else
+    (void)is_gainmap_frame;
+#endif
+    const DecodedImage& decoded = working_copy ? *working_copy : *decoded_pointer;
     const HdrStats stats = measure_hdr(decoded);
     std::vector<uint8_t> bytes;
     Verification verification;
     if (options.mode == "jxl-pq16") {
       if (options.output_representation == "gainmap") {
-        report(progress, 48, "Encoding SDR base and ISO 21496-1 jhgm JPEG XL gain map");
-        const auto encode_start = Clock::now();
-        bytes = encode_gainmap_jxl(decoded, options);
-        timings.encode_ms = elapsed_ms(encode_start);
-        timings.gain_map_ms += timings.encode_ms;
-        write_file(temp, bytes);
-        check_cancel(cancel);
-        report(progress, 88, "Verifying JPEG XL jhgm metadata and HDR reconstruction");
-        const auto verification_start = Clock::now();
-        verification = verify_gainmap_jxl(temp, decoded, options, cancel);
-        timings.verification_ms = elapsed_ms(verification_start);
+#if defined(_WIN32) || defined(__ANDROID__)
+        if (is_gainmap_frame) {
+          report(progress, 46, "Building unframed SDR/HDR pair and composing paired Photo Frame for JPEG XL");
+          std::vector<uint16_t> unframed_sdr, unframed_hdr;
+          build_simple_gainmap_pair(decoded, options.output_gamut, unframed_sdr, unframed_hdr);
+          const auto framed = compose_gainmap_photo_frame_pair(
+              decoded, unframed_hdr, unframed_sdr,
+              options.output_gamut, options.output_gamut,
+              effective_options, progress, cancel);
+          report(progress, 62, "Encoding framed SDR base and recomputed ISO 21496-1 jhgm JPEG XL gain map");
+          const auto encode_start = Clock::now();
+          bytes = encode_gainmap_jxl_from_pair(framed.hdr, framed.sdr_rgb, framed.hdr_rgb, effective_options);
+          timings.encode_ms = elapsed_ms(encode_start);
+          timings.gain_map_ms += timings.encode_ms;
+          write_file(temp, bytes);
+          check_cancel(cancel);
+          report(progress, 88, "Verifying framed JPEG XL jhgm metadata and HDR reconstruction");
+          const auto verification_start = Clock::now();
+          verification = verify_gainmap_jxl(temp, framed.hdr, effective_options, cancel);
+          timings.verification_ms = elapsed_ms(verification_start);
+          attach_hdr_stats(verification, measure_hdr(framed.hdr));
+          attach_gainmap_frame_checks(verification, framed);
+        } else
+#endif
+        {
+          report(progress, 48, "Encoding SDR base and ISO 21496-1 jhgm JPEG XL gain map");
+          const auto encode_start = Clock::now();
+          bytes = encode_gainmap_jxl(decoded, effective_options);
+          timings.encode_ms = elapsed_ms(encode_start);
+          timings.gain_map_ms += timings.encode_ms;
+          write_file(temp, bytes);
+          check_cancel(cancel);
+          report(progress, 88, "Verifying JPEG XL jhgm metadata and HDR reconstruction");
+          const auto verification_start = Clock::now();
+          verification = verify_gainmap_jxl(temp, decoded, effective_options, cancel);
+          timings.verification_ms = elapsed_ms(verification_start);
+        }
       } else {
       report(progress, 48, options.output_transfer == "hlg"
           ? "Encoding JPEG XL BT.2100 HLG master"
@@ -134,7 +225,7 @@ ConversionResult convert(const std::filesystem::path& input,
       timings.color_conversion_ms += elapsed_ms(color_start);
       const auto& pixels = converted.empty() ? decoded.rgb : converted;
       const auto encode_start = Clock::now();
-      bytes = encode_jxl(decoded, options, pixels);
+      bytes = encode_jxl(decoded, effective_options, pixels);
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
       write_file(temp, bytes);
@@ -153,7 +244,7 @@ ConversionResult convert(const std::filesystem::path& input,
       report(progress, 65, "Encoding JPEG XR FP16 scRGB with Windows WIC");
 #endif
       const auto encode_start = Clock::now();
-      encode_jxr(temp, decoded.info.width, decoded.info.height, half, options);
+      encode_jxr(temp, decoded.info.width, decoded.info.height, half, effective_options);
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
 #ifdef __ANDROID__
@@ -177,37 +268,87 @@ ConversionResult convert(const std::filesystem::path& input,
       verification.checks.push_back("Windows WIC compatibility covered by release regression");
 #else
       verification = decode_jxr(temp, options.lossless ? &half : nullptr);
+      if (verification.width != decoded.info.width || verification.height != decoded.info.height) {
+        verification.passed = false;
+        verification.checks.push_back("WIC JPEG XR dimensions differ from the encoded raster");
+      }
 #endif
       timings.verification_ms = elapsed_ms(verification_start);
       bytes = read_file(temp);
     } else if (options.mode == "ultrahdr") {
-      report(progress, 48, "Encoding faithful SDR base and ISO 21496-1 gain map with measured capacity");
       std::optional<DecodedImage> resized;
       const DecodedImage* uhdr_source = &decoded;
       HdrStats uhdr_stats = stats;
+      // Preserving the subject, aspect ratio and 4% top/bottom padding
+      // expands both axes by at least 8%. Reject impossible layouts before
+      // making the unframed pair. The actual caption layout is checked too.
+      if (is_gainmap_frame && std::floor(1.08 * std::max(decoded.info.width, decoded.info.height)) > 65500)
+        throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
       if (decoded.info.width > 65500u || decoded.info.height > 65500u) {
         report(progress, 50, "Resampling linear HDR to the JPEG 65500-pixel codec limit");
         resized = resize_linear_hdr_to_fit(decoded, 65500u);
         uhdr_source = &*resized;
         uhdr_stats = measure_hdr(*uhdr_source);
       }
-      if (uhdr_stats.chosen_target_nits <= 203.0) {
-        uhdr_stats.chosen_target_nits = 204.0;
-        uhdr_stats.reason += uhdr_stats.reason.empty() ? "" : "; ";
-        uhdr_stats.reason +=
-            "adjusted to 204 nits because Ultra HDR capacity max must be greater than 1.0";
+#if defined(_WIN32) || defined(__ANDROID__)
+      if (is_gainmap_frame) {
+        report(progress, 46, "Generating unframed Ultra HDR SDR base and composing paired Photo Frame");
+        const std::vector<uint16_t> unframed_hdr = options.output_gamut == "p3"
+            ? convert_rec2020_pq_to_p3_pq(*uhdr_source)
+            : options.output_gamut == "rec709" ? convert_rec2020_pq_to_rec709_pq(*uhdr_source)
+            : uhdr_source->rgb;
+        const auto unframed_sdr = build_ultrahdr_sdr_base_srgb16(
+            unframed_hdr, uhdr_source->info.width, uhdr_source->info.height, options.output_gamut);
+        const auto framed = compose_gainmap_photo_frame_pair(
+            *uhdr_source, unframed_hdr, unframed_sdr,
+            options.output_gamut, "p3",
+            effective_options, progress, cancel);
+        if (framed.hdr.info.width > 65500u || framed.hdr.info.height > 65500u) {
+          throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
+        }
+        uhdr_stats = measure_hdr(framed.hdr);
+        if (uhdr_stats.chosen_target_nits <= 203.0) {
+          uhdr_stats.chosen_target_nits = 204.0;
+          uhdr_stats.reason += uhdr_stats.reason.empty() ? "" : "; ";
+          uhdr_stats.reason +=
+              "adjusted to 204 nits because Ultra HDR capacity max must be greater than 1.0";
+        }
+        report(progress, 62, "Encoding framed Ultra HDR SDR base and recomputed ISO 21496-1 gain map");
+        const auto gain_map_start = Clock::now();
+        bytes = encode_ultrahdr_with_base(
+            framed.hdr, framed.hdr_rgb, framed.sdr_rgb, "p3", effective_options, uhdr_stats);
+        const double gain_map_encode_ms = elapsed_ms(gain_map_start);
+        timings.gain_map_ms += gain_map_encode_ms;
+        timings.encode_ms = gain_map_encode_ms;
+        check_cancel(cancel);
+        write_file(temp, bytes);
+        report(progress, 88, "Verifying framed gain-map capacity and linear-light HDR reconstruction");
+        const auto verification_start = Clock::now();
+        verification = decode_ultrahdr(bytes, &framed.hdr, &uhdr_stats, &effective_options);
+        timings.verification_ms = elapsed_ms(verification_start);
+        attach_gainmap_frame_checks(verification, framed);
+      } else
+#endif
+      {
+        report(progress, 48, "Encoding faithful SDR base and ISO 21496-1 gain map with measured capacity");
+        if (uhdr_stats.chosen_target_nits <= 203.0) {
+          uhdr_stats.chosen_target_nits = 204.0;
+          uhdr_stats.reason += uhdr_stats.reason.empty() ? "" : "; ";
+          uhdr_stats.reason +=
+              "adjusted to 204 nits because Ultra HDR capacity max must be greater than 1.0";
+        }
+        const auto gain_map_start = Clock::now();
+        bytes = encode_ultrahdr(*uhdr_source, effective_options, uhdr_stats);
+        const double gain_map_encode_ms = elapsed_ms(gain_map_start);
+        timings.gain_map_ms += gain_map_encode_ms;
+        timings.encode_ms = gain_map_encode_ms;
+        check_cancel(cancel);
+        write_file(temp, bytes);
+        report(progress, 88, "Verifying gain-map capacity and linear-light HDR reconstruction");
+        const auto verification_start = Clock::now();
+        verification = decode_ultrahdr(bytes, uhdr_source, &uhdr_stats, &effective_options);
+        timings.verification_ms = elapsed_ms(verification_start);
       }
-      const auto gain_map_start = Clock::now();
-      bytes = encode_ultrahdr(*uhdr_source, options, uhdr_stats);
-      const double gain_map_encode_ms = elapsed_ms(gain_map_start);
-      timings.gain_map_ms += gain_map_encode_ms;
-      timings.encode_ms = gain_map_encode_ms;
-      check_cancel(cancel);
-      write_file(temp, bytes);
-      report(progress, 88, "Verifying gain-map capacity and linear-light HDR reconstruction");
-      const auto verification_start = Clock::now();
-      verification = decode_ultrahdr(bytes, uhdr_source, &uhdr_stats, &options);
-      timings.verification_ms = elapsed_ms(verification_start);
     } else if (options.mode == "png-pq16") {
       const char* png_layout = decoded.alpha.empty() ? "RGB16" : "RGBA16";
       report(progress, 52, options.output_transfer == "hlg"
@@ -224,7 +365,7 @@ ConversionResult convert(const std::filesystem::path& input,
       timings.color_conversion_ms += elapsed_ms(color_start);
       const auto& pixels = converted.empty() ? decoded.rgb : converted;
       const auto encode_start = Clock::now();
-      bytes = encode_png(decoded, options, pixels);
+      bytes = encode_png(decoded, effective_options, pixels);
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
       write_file(temp, bytes);
@@ -252,7 +393,7 @@ ConversionResult convert(const std::filesystem::path& input,
       timings.color_conversion_ms += elapsed_ms(color_start);
       const auto& pixels = converted.empty() ? decoded.rgb : converted;
       const auto encode_start = Clock::now();
-      encode_tiff(temp, decoded, options, pixels);
+      encode_tiff(temp, decoded, effective_options, pixels);
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
       report(progress, 88, "Verifying TIFF RGB16 equality and direct-HDR ICC");
@@ -263,17 +404,44 @@ ConversionResult convert(const std::filesystem::path& input,
       attach_hdr_stats(verification, stats);
     } else if (options.mode == "avif-pq10") {
       if (options.output_representation == "gainmap") {
-        report(progress, 52, "Encoding SDR base and ISO 21496-1 gain map AVIF");
-        const auto encode_start = Clock::now();
-        encode_gainmap_avif(temp, decoded, options);
-        timings.encode_ms = elapsed_ms(encode_start);
-        timings.gain_map_ms += timings.encode_ms;
-        check_cancel(cancel);
-        bytes = read_file(temp);
-        report(progress, 88, "Verifying AVIF gain-map item graph and HDR reconstruction");
-        const auto verification_start = Clock::now();
-        verification = verify_gainmap_avif(temp, decoded, cancel);
-        timings.verification_ms = elapsed_ms(verification_start);
+#if defined(_WIN32) || defined(__ANDROID__)
+        if (is_gainmap_frame) {
+          report(progress, 48, "Building unframed SDR/HDR pair and composing paired Photo Frame for AVIF");
+          std::vector<uint16_t> unframed_sdr, unframed_hdr;
+          build_simple_gainmap_pair(decoded, options.output_gamut, unframed_sdr, unframed_hdr);
+          const auto framed = compose_gainmap_photo_frame_pair(
+              decoded, unframed_hdr, unframed_sdr,
+              options.output_gamut, options.output_gamut,
+              effective_options, progress, cancel);
+          report(progress, 62, "Encoding framed SDR base and recomputed ISO 21496-1 gain map AVIF");
+          const auto encode_start = Clock::now();
+          encode_gainmap_avif_from_pair(temp, framed.hdr.info.width, framed.hdr.info.height,
+                                        framed.sdr_rgb, framed.hdr_rgb, framed.hdr, effective_options);
+          timings.encode_ms = elapsed_ms(encode_start);
+          timings.gain_map_ms += timings.encode_ms;
+          check_cancel(cancel);
+          bytes = read_file(temp);
+          report(progress, 88, "Verifying framed AVIF gain-map item graph and HDR reconstruction");
+          const auto verification_start = Clock::now();
+          verification = verify_gainmap_avif(temp, framed.hdr, effective_options, cancel);
+          timings.verification_ms = elapsed_ms(verification_start);
+          attach_hdr_stats(verification, measure_hdr(framed.hdr));
+          attach_gainmap_frame_checks(verification, framed);
+        } else
+#endif
+        {
+          report(progress, 52, "Encoding SDR base and ISO 21496-1 gain map AVIF");
+          const auto encode_start = Clock::now();
+          encode_gainmap_avif(temp, decoded, effective_options);
+          timings.encode_ms = elapsed_ms(encode_start);
+          timings.gain_map_ms += timings.encode_ms;
+          check_cancel(cancel);
+          bytes = read_file(temp);
+          report(progress, 88, "Verifying AVIF gain-map item graph and HDR reconstruction");
+          const auto verification_start = Clock::now();
+          verification = verify_gainmap_avif(temp, decoded, effective_options, cancel);
+          timings.verification_ms = elapsed_ms(verification_start);
+        }
       } else {
       report(progress, 52, options.output_transfer == "hlg"
           ? "Encoding direct 10-bit 4:4:4 BT.2100 HLG AVIF"
@@ -287,7 +455,7 @@ ConversionResult convert(const std::filesystem::path& input,
       timings.color_conversion_ms += elapsed_ms(color_start);
       const auto& pixels = converted.empty() ? decoded.rgb : converted;
       const auto encode_start = Clock::now();
-      encode_avif(temp, decoded, options, pixels);
+      encode_avif(temp, decoded, effective_options, pixels);
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
       report(progress, 88, "Verifying AV1 10-bit 4:4:4 and HDR CICP signaling");
@@ -303,24 +471,30 @@ ConversionResult convert(const std::filesystem::path& input,
     if (options.mode != "ultrahdr" && verification.chosen_target_peak_nits == 0.0) {
       attach_hdr_stats(verification, stats);
     }
-    verification.input_gain_map_formula_max_error = decoded.gain_map_formula_max_error;
-    verification.transfer_conversion_rmse = decoded.transfer_conversion_rmse;
+    // The frame owns a new raster, but input diagnostics belong to the decoder.
+    const auto& source_diagnostics = *decoded_pointer;
+    verification.input_gain_map_formula_checked = source_diagnostics.gain_map_formula_checked;
+    verification.input_gain_map_formula_max_error = source_diagnostics.gain_map_formula_max_error;
+    verification.transfer_conversion_rmse = source_diagnostics.transfer_conversion_rmse;
     verification.transfer_conversion_max_abs_error =
-        decoded.transfer_conversion_max_abs_error;
-    verification.source_to_canonical_rmse = decoded.source_to_canonical_rmse;
+        source_diagnostics.transfer_conversion_max_abs_error;
+    verification.source_to_canonical_rmse = source_diagnostics.source_to_canonical_rmse;
     verification.source_to_canonical_max_abs_error =
-        decoded.source_to_canonical_max_abs_error;
-    if (decoded.info.transfer == 18) {
+        source_diagnostics.source_to_canonical_max_abs_error;
+    if (source_diagnostics.info.transfer == 18) {
       verification.checks.push_back(
           "BT.2100 HLG OETF/OOTF transfer conversion error recorded");
     }
-    if (decoded.info.gain_map_family == "adobe-iso-tmap") {
+    if (source_diagnostics.info.gain_map_family == "adobe-iso-tmap" &&
+        !source_diagnostics.gain_map_formula_checked) {
+      verification.checks.push_back("independent ISO gain-map formula sample check not applicable");
+    } else if (source_diagnostics.gain_map_formula_checked) {
       verification.checks.push_back(
-          decoded.gain_map_formula_max_error <= (2.5 / 65535.0)
+          source_diagnostics.gain_map_formula_max_error <= (2.5 / 65535.0)
               ? "independent ISO gain-map formula sample check agrees with libavif reconstruction"
               : "independent ISO gain-map formula sample check exceeded tolerance");
       verification.passed = verification.passed &&
-                            decoded.gain_map_formula_max_error <= (2.5 / 65535.0);
+                            source_diagnostics.gain_map_formula_max_error <= (2.5 / 65535.0);
     }
     if (!verification.passed) throw std::runtime_error("output verification failed: " + verification_error_json(verification));
     ConversionResult result;
@@ -332,6 +506,12 @@ ConversionResult convert(const std::filesystem::path& input,
     result.verification = std::move(verification);
     result.timings = timings;
     check_cancel(cancel);
+#if defined(_WIN32) || defined(__ANDROID__)
+    if ((input_revision.valid && input_revision != source_revision(input)) ||
+        (font_revision.valid && font_revision != source_revision(frame_font))) {
+      throw std::runtime_error("Photo Frame input or font changed during conversion");
+    }
+#endif
     if (!transaction.commit(options.overwrite, commit_error)) {
       throw std::runtime_error(commit_error);
     }

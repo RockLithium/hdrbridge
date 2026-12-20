@@ -54,6 +54,7 @@ else()
     GIT_TAG b2aacb366e1542cfc29605cb0d8a0ebd06bb07f8
     PATCH_COMMAND "${CMAKE_COMMAND}" "-DHDRBRIDGE_UHDR_SOURCE=<SOURCE_DIR>" -P "${HDRBRIDGE_ROOT}/cmake/PatchUltraHdr.cmake")
   FetchContent_MakeAvailable(libultrahdr)
+  set(HDRBRIDGE_UHDR_ROOT "${libultrahdr_SOURCE_DIR}")
 endif()
 add_library(hdrbridge_jni SHARED bridge.cpp hdr_preview.cpp)
 include("${HDRBRIDGE_ROOT}/cmake/HdrBridgeCoreSources.cmake")

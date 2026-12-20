@@ -194,12 +194,13 @@ int main() {
     write_png(sdr, a, false);
     const auto sdr_info = hdrbridge::inspect(sdr);
     require(sdr_info.asset_kind == "non-HDR", "SDR fixture was misclassified");
-    require(conversion_fails(sdr, root / "sdr-output.png"),
-            "non-HDR input unexpectedly converted to HDR PNG");
-    auto after_sdr_failure = convert(source, root / "after-sdr-failure.png");
-    require(after_sdr_failure.success && !after_sdr_failure.timings.canonical_cache_hit,
-            "cache miss after failed SDR decode was not reported");
-    require(read_png(after_sdr_failure.output_path) == b, "cached HDR pixels changed after failed SDR conversion");
+    auto sdr_converted = convert(sdr, root / "sdr-output.png");
+    require(sdr_converted.success && sdr_converted.verification.passed,
+            "SDR input should convert in unified Edit/Convert pipeline");
+    auto after_sdr = convert(source, root / "after-sdr.png");
+    require(after_sdr.success && !after_sdr.timings.canonical_cache_hit,
+            "cache miss after switching back from SDR was not reported");
+    require(read_png(after_sdr.output_path) == b, "cached HDR pixels changed after SDR conversion");
 
     { std::ofstream stream(corrupt, std::ios::binary); stream << "not a PNG"; }
     require(conversion_fails(corrupt, root / "corrupt-output.png"),

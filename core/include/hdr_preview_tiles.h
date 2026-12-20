@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hdrbridge_threads.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -7,7 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace hdrbridge::preview {
@@ -76,7 +81,69 @@ inline uint16_t float_to_half(float value) {
   return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10u) | (mantissa >> 13u));
 }
 
+template <typename Function>
+inline void parallel_rows(size_t rows, size_t width, Function&& function) {
+  if (rows == 0u) return;
+  constexpr size_t kMinOutputPixelsPerWorker = 131072u;
+  const unsigned hardware = hdrbridge::default_worker_count();
+  const size_t safe_width = std::max<size_t>(1u, width);
+  const uint64_t total_work =
+      rows > std::numeric_limits<uint64_t>::max() / safe_width
+          ? std::numeric_limits<uint64_t>::max()
+          : static_cast<uint64_t>(rows) * safe_width;
+  const size_t useful_workers = std::max<size_t>(
+      1u, static_cast<size_t>((total_work + kMinOutputPixelsPerWorker - 1u) /
+                              kMinOutputPixelsPerWorker));
+  const size_t workers = std::min({static_cast<size_t>(hardware), useful_workers, rows});
+  if (workers <= 1u || total_work < kMinOutputPixelsPerWorker * 2u) {
+    function(0u, rows);
+    return;
+  }
+  std::vector<std::thread> threads;
+  threads.reserve(workers);
+  std::mutex error_mutex;
+  std::exception_ptr error;
+  const auto run = [&](size_t worker) {
+    const size_t begin = static_cast<size_t>(
+        static_cast<uint64_t>(rows) * worker / workers);
+    const size_t end = static_cast<size_t>(
+        static_cast<uint64_t>(rows) * (worker + 1u) / workers);
+    try {
+      function(begin, end);
+    } catch (...) {
+      std::lock_guard lock(error_mutex);
+      if (!error) error = std::current_exception();
+    }
+  };
+  try {
+    for (size_t worker = 1u; worker < workers; ++worker) {
+      threads.emplace_back(run, worker);
+    }
+  } catch (...) {
+    for (auto& thread : threads) thread.join();
+    throw;
+  }
+  run(0u);
+  for (auto& thread : threads) thread.join();
+  if (error) std::rethrow_exception(error);
+}
+
 }  // namespace detail
+
+// Keep mips straight while building them. For GPU sampling only, convert
+// every level to premultiplied linear scRGB before hardware interpolation.
+inline void premultiply_for_upload(std::vector<uint16_t>& rgba, std::atomic_bool* cancel = nullptr) {
+  const auto& lut = detail::half_to_float_lut();
+  detail::parallel_rows(rgba.size() / 4, 1, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      if (cancel && ((i - begin) & 16383u) == 0 && cancel->load()) return;
+      auto* px = rgba.data() + 4 * i;
+      if (px[3] == 0x3c00u) continue;
+      const float alpha = std::clamp(lut[px[3]], 0.f, 1.f);
+      for (int c = 0; c < 3; ++c) px[c] = detail::float_to_half(lut[px[c]] * alpha);
+    }
+  });
+}
 
 struct TileSpan {
   uint32_t offset;
@@ -172,7 +239,8 @@ inline std::vector<Tile> texture_tiles(uint32_t width, uint32_t height, uint32_t
 // Box-filter a linear scRGB RGBA16F image by 2x per axis (25% texel count per level).
 inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
                                         const uint16_t* rgba_fp16,
-                                        const std::atomic_bool* cancel = nullptr) {
+                                        const std::atomic_bool* cancel = nullptr,
+                                               bool premultiplied = false) {
   if (!width || !height || !rgba_fp16) {
     throw std::invalid_argument("Invalid mipmap source dimensions");
   }
@@ -191,24 +259,47 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
   const size_t src_stride = static_cast<size_t>(width) * 4u;
 
   if ((width % 2u) == 0u && (height % 2u) == 0u) {
-    for (uint32_t oy = 0; oy < dst_height; ++oy) {
-      if ((oy & 63u) == 0u && cancelled()) return {};
-      const uint32_t y0 = oy * 2u;
-      uint16_t* dst_row = level.rgba_fp16.data() + static_cast<size_t>(oy) * dst_width * 4u;
-      const uint16_t* r0 = rgba_fp16 + static_cast<size_t>(y0) * src_stride;
-      const uint16_t* r1 = r0 + src_stride;
-      for (uint32_t ox = 0; ox < dst_width; ++ox) {
-        const size_t base = static_cast<size_t>(ox) * 8u;
-        const uint16_t* p0 = r0 + base;
-        const uint16_t* p1 = r1 + base;
-        constexpr float inv4 = 0.25f;
-        uint16_t* out = dst_row + static_cast<size_t>(ox) * 4u;
-        out[0] = detail::float_to_half((lut[p0[0]] + lut[p0[4]] + lut[p1[0]] + lut[p1[4]]) * inv4);
-        out[1] = detail::float_to_half((lut[p0[1]] + lut[p0[5]] + lut[p1[1]] + lut[p1[5]]) * inv4);
-        out[2] = detail::float_to_half((lut[p0[2]] + lut[p0[6]] + lut[p1[2]] + lut[p1[6]]) * inv4);
-        out[3] = detail::float_to_half((lut[p0[3]] + lut[p0[7]] + lut[p1[3]] + lut[p1[7]]) * inv4);
+    detail::parallel_rows(dst_height, dst_width, [&](size_t begin_y, size_t end_y) {
+      for (size_t oy = begin_y; oy < end_y; ++oy) {
+        if ((oy & 63u) == 0u && cancelled()) return;
+        const size_t y0 = oy * 2u;
+        uint16_t* dst_row = level.rgba_fp16.data() + oy * dst_width * 4u;
+        const uint16_t* r0 = rgba_fp16 + y0 * src_stride;
+        const uint16_t* r1 = r0 + src_stride;
+        for (uint32_t ox = 0; ox < dst_width; ++ox) {
+          const size_t base = static_cast<size_t>(ox) * 8u;
+          const uint16_t* p0 = r0 + base;
+          const uint16_t* p1 = r1 + base;
+          constexpr float inv4 = 0.25f;
+          uint16_t* out = dst_row + static_cast<size_t>(ox) * 4u;
+          const uint16_t ha0 = p0[3], ha1 = p0[7], ha2 = p1[3], ha3 = p1[7];
+          if (premultiplied || (ha0 == ha1 && ha1 == ha2 && ha2 == ha3)) {
+            out[0] = detail::float_to_half((lut[p0[0]] + lut[p0[4]] + lut[p1[0]] + lut[p1[4]]) * inv4);
+            out[1] = detail::float_to_half((lut[p0[1]] + lut[p0[5]] + lut[p1[1]] + lut[p1[5]]) * inv4);
+            out[2] = detail::float_to_half((lut[p0[2]] + lut[p0[6]] + lut[p1[2]] + lut[p1[6]]) * inv4);
+            const float a = premultiplied ? (lut[ha0] + lut[ha1] + lut[ha2] + lut[ha3]) * inv4 : lut[ha0];
+            out[3] = detail::float_to_half(std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 0.0f);
+          } else {
+            const float r_a0 = lut[ha0], r_a1 = lut[ha1], r_a2 = lut[ha2], r_a3 = lut[ha3];
+            const float a0 = std::isfinite(r_a0) ? std::clamp(r_a0, 0.0f, 1.0f) : 0.0f;
+            const float a1 = std::isfinite(r_a1) ? std::clamp(r_a1, 0.0f, 1.0f) : 0.0f;
+            const float a2 = std::isfinite(r_a2) ? std::clamp(r_a2, 0.0f, 1.0f) : 0.0f;
+            const float a3 = std::isfinite(r_a3) ? std::clamp(r_a3, 0.0f, 1.0f) : 0.0f;
+            const float sum_a = a0 + a1 + a2 + a3;
+            if (sum_a > 1e-6f) {
+              const float inv_a = 1.0f / sum_a;
+              out[0] = detail::float_to_half((lut[p0[0]] * a0 + lut[p0[4]] * a1 + lut[p1[0]] * a2 + lut[p1[4]] * a3) * inv_a);
+              out[1] = detail::float_to_half((lut[p0[1]] * a0 + lut[p0[5]] * a1 + lut[p1[1]] * a2 + lut[p1[5]] * a3) * inv_a);
+              out[2] = detail::float_to_half((lut[p0[2]] * a0 + lut[p0[6]] * a1 + lut[p1[2]] * a2 + lut[p1[6]] * a3) * inv_a);
+              out[3] = detail::float_to_half(sum_a * inv4);
+            } else {
+              out[0] = out[1] = out[2] = out[3] = 0u;
+            }
+          }
+        }
       }
-    }
+    });
+    if (cancelled()) return {};
     return level;
   }
 
@@ -248,39 +339,50 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
   const auto x_spans = build_axis_spans(width, dst_width);
   const auto y_spans = build_axis_spans(height, dst_height);
 
-  for (uint32_t oy = 0; oy < dst_height; ++oy) {
-    if ((oy & 63u) == 0u && cancelled()) return {};
-    const auto& ys = y_spans[oy];
-    uint16_t* dst_row = level.rgba_fp16.data() + static_cast<size_t>(oy) * dst_width * 4u;
-    for (uint32_t ox = 0; ox < dst_width; ++ox) {
-      const auto& xs = x_spans[ox];
-      const float area = ys.weight_sum * xs.weight_sum;
-      const float inv = area > 0.0f ? (1.0f / area) : 0.0f;
-      float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
-      for (uint32_t ry = 0; ry < ys.count; ++ry) {
-        const float wy = ys.weights[ry];
-        const uint16_t* row = rgba_fp16 + static_cast<size_t>(ys.start + ry) * src_stride;
-        float row0 = 0.0f, row1 = 0.0f, row2 = 0.0f, row3 = 0.0f;
-        for (uint32_t rx = 0; rx < xs.count; ++rx) {
-          const float wx = xs.weights[rx];
-          const uint16_t* p = row + static_cast<size_t>(xs.start + rx) * 4u;
-          row0 += lut[p[0]] * wx;
-          row1 += lut[p[1]] * wx;
-          row2 += lut[p[2]] * wx;
-          row3 += lut[p[3]] * wx;
+  detail::parallel_rows(dst_height, dst_width, [&](size_t begin_y, size_t end_y) {
+    for (size_t oy = begin_y; oy < end_y; ++oy) {
+      if ((oy & 63u) == 0u && cancelled()) return;
+      const auto& ys = y_spans[oy];
+      uint16_t* dst_row = level.rgba_fp16.data() + oy * dst_width * 4u;
+      for (uint32_t ox = 0; ox < dst_width; ++ox) {
+        const auto& xs = x_spans[ox];
+        const float area = ys.weight_sum * xs.weight_sum;
+        const float inv = area > 0.0f ? (1.0f / area) : 0.0f;
+        float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+        for (uint32_t ry = 0; ry < ys.count; ++ry) {
+          const float wy = ys.weights[ry];
+          const uint16_t* row = rgba_fp16 + static_cast<size_t>(ys.start + ry) * src_stride;
+          float row0 = 0.0f, row1 = 0.0f, row2 = 0.0f, row3 = 0.0f;
+          for (uint32_t rx = 0; rx < xs.count; ++rx) {
+            const float wx = xs.weights[rx];
+            const uint16_t* p = row + static_cast<size_t>(xs.start + rx) * 4u;
+            const float raw_a = lut[p[3]];
+            const float a = std::isfinite(raw_a) ? std::clamp(raw_a, 0.0f, 1.0f) : 0.0f;
+            const float wa = premultiplied ? wx : wx * a;
+            row0 += lut[p[0]] * wa;
+            row1 += lut[p[1]] * wa;
+            row2 += lut[p[2]] * wa;
+            row3 += wx * a;
+          }
+          sum0 += row0 * wy;
+          sum1 += row1 * wy;
+          sum2 += row2 * wy;
+          sum3 += row3 * wy;
         }
-        sum0 += row0 * wy;
-        sum1 += row1 * wy;
-        sum2 += row2 * wy;
-        sum3 += row3 * wy;
+        uint16_t* out = dst_row + static_cast<size_t>(ox) * 4u;
+        if (sum3 > 1e-6f) {
+          const float inv_a = premultiplied ? inv : 1.0f / sum3;
+          out[0] = detail::float_to_half(sum0 * inv_a);
+          out[1] = detail::float_to_half(sum1 * inv_a);
+          out[2] = detail::float_to_half(sum2 * inv_a);
+          out[3] = detail::float_to_half(sum3 * inv);
+        } else {
+          out[0] = out[1] = out[2] = out[3] = 0u;
+        }
       }
-      uint16_t* out = dst_row + static_cast<size_t>(ox) * 4u;
-      out[0] = detail::float_to_half(sum0 * inv);
-      out[1] = detail::float_to_half(sum1 * inv);
-      out[2] = detail::float_to_half(sum2 * inv);
-      out[3] = detail::float_to_half(sum3 * inv);
     }
-  }
+  });
+  if (cancelled()) return {};
   return level;
 }
 
@@ -288,7 +390,8 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
 inline std::vector<MipLevel> build_2x_mip_levels(uint32_t width, uint32_t height,
                                                  const std::vector<uint16_t>& rgba_fp16,
                                                  uint32_t min_stop_dimension = 64u,
-                                                 const std::atomic_bool* cancel = nullptr) {
+                                                 const std::atomic_bool* cancel = nullptr,
+                                               bool premultiplied = false) {
   if (!width || !height ||
       rgba_fp16.size() < static_cast<size_t>(width) * height * 4u) {
     throw std::invalid_argument("Invalid preview mipmap input");
@@ -302,7 +405,7 @@ inline std::vector<MipLevel> build_2x_mip_levels(uint32_t width, uint32_t height
       levels.clear();
       return levels;
     }
-    auto next = downsample_2x_rgba_fp16(cur_w, cur_h, cur_ptr, cancel);
+    auto next = downsample_2x_rgba_fp16(cur_w, cur_h, cur_ptr, cancel, premultiplied);
     if (!next.width || !next.height ||
         (cancel && cancel->load(std::memory_order_relaxed))) {
       levels.clear();

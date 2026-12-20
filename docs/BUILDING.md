@@ -51,7 +51,7 @@ ctest --test-dir build-vs -C Release --output-on-failure
 Android option/workspace tests and lint:
 
 ```powershell
-.\android\gradlew.bat -p android :app:testDebugUnitTest :app:lintPreview
+.\android\gradlew.bat -p android :app:testPreviewUnitTest :app:lintPreview
 ```
 
 Web request-cancellation and version-stamping tests:

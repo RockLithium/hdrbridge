@@ -43,6 +43,7 @@ final class AppModel {
     Source source;
     Options options;
     Uri folder, output;
+    String customStem;
     String filename, status = "Ready", detail = "", hash = "";
     int progress;
     Task(Source s, Options o, Uri f) {
@@ -50,6 +51,16 @@ final class AppModel {
       options = o;
       folder = f;
       filename = o.filename(s.name, s.gainMapExtension());
+    }
+    void updateOptions(Options next) {
+      options = next.copy();
+      String generated = options.filename(source.name, source.gainMapExtension());
+      filename = customStem == null ? generated : customStem + generated.substring(generated.lastIndexOf('.'));
+      status = "Ready";
+      progress = 0;
+      detail = "";
+      output = null;
+      hash = "";
     }
   }
   AppModel(Context c) {
@@ -182,10 +193,9 @@ final class AppModel {
       inspectNow(t.source);
       if (cancelled)
         throw new InterruptedException("Cancelled");
-      String kind = t.source.info.optString("assetKind");
-      if (!kind.equals("direct-hdr") && !kind.equals("gain-map-hdr")) {
+      if (t.options.format == 6 && !t.source.info.optBoolean("gainMapPresent", false)) {
         t.status = "Skipped";
-        t.detail = "No HDR data";
+        t.detail = "No gain map";
         return;
       }
       int dot = t.filename.lastIndexOf('.');
@@ -198,7 +208,7 @@ final class AppModel {
       workspace = ConversionWorkspace.create(context.getCacheDir(), extension);
       output = workspace.output();
       JSONObject nativeOptions = t.options.json();
-      if (t.options.format == 7) {
+      if (t.options.photoFrame && t.options.format != 6) {
         File font = new File(context.getFilesDir(), "Roboto-Bold.ttf");
         try (InputStream in = context.getAssets().open("fonts/Roboto-Bold.ttf");
              OutputStream out = new FileOutputStream(font)) { copy(in, out); }

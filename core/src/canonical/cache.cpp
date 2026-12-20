@@ -64,7 +64,9 @@ std::shared_ptr<const DecodedImage> decode_input(
   if (cached) {
     timings = {};
     timings.canonical_cache_hit = true;
-    report(progress, 42, "Reusing cached canonical high-precision HDR master");
+    report(progress, 42, cached->info.asset_kind == "non-HDR"
+        ? "Reusing cached canonical SDR-to-HDR master"
+        : "Reusing cached canonical high-precision HDR master");
     return cached;
   }
   auto decoded = std::make_shared<DecodedImage>(
@@ -76,8 +78,10 @@ std::shared_ptr<const DecodedImage> decode_input(
       (revision.valid && source_revision(absolute) != revision)) {
     throw std::runtime_error("Source changed while decoding; reopen the image");
   }
-  if (revision.valid && (decoded->info.asset_kind == "direct-hdr" ||
-      decoded->info.asset_kind == "gain-map-hdr")) {
+  if (revision.valid && !decoded->rgb.empty() &&
+      (decoded->info.asset_kind == "direct-hdr" ||
+       decoded->info.asset_kind == "gain-map-hdr" ||
+       decoded->info.asset_kind == "non-HDR")) {
     std::lock_guard lock(cache_state.cache_mutex);
     if (cache_generation == cache_state.generation) {
       cache_state.cache = {absolute, size, write_time, revision, decoded};

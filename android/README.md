@@ -4,17 +4,17 @@ Native Android interface to the shared HDR Bridge C++ core. Requires ARM64 and A
 
 ## Files and tasks
 
-On **FILES**, choose output settings, add images and select **Add to queue**. Each task stores its own settings. File rows show the source format, dimensions and bit depth; **Preview** opens a supported native HDR preview, **Inspect** opens source metadata and **Delete** removes that file from the list.
+On **FILES**, choose output settings, add images and select **Add to queue**. Each task stores its own settings. File rows show the source format, dimensions and bit depth; **Edit & Preview** opens the native HDR editor/preview, **Inspect** opens source metadata and **Delete** removes that file from the list.
 
-On **TASKS**, **Start all** converts pending tasks sequentially and becomes **Stop** while running. Completed and failed tasks are not repeated automatically. Each task card includes a direct remove button (`×`), and its menu provides explicit restart, status reset, settings/name editing, reordering, file opening and removal. **Remove all** clears an idle queue.
+On **TASKS**, **Start all** converts pending tasks sequentially and becomes **Stop** while running. Completed and failed tasks are not repeated automatically. Each task card includes a direct remove button (`×`), and its menu provides explicit restart, status reset, settings/name editing, reordering, file opening and removal. Use **Edit settings** for output options or **Edit & Preview** for luminance and frame preview. **Remove all** clears an idle queue.
 
-Non-HDR files are skipped. A decode or conversion error affects only that task. Cancellation takes effect at codec checkpoints. Tasks survive activity recreation but are not restored after the app process exits.
+Files without a gain map are skipped when extracting gain maps; standard outputs also accept SDR inputs. A decode or conversion error affects only that task. Cancellation takes effect at codec checkpoints. Tasks survive activity recreation but are not restored after the app process exits.
 
 ## Output
 
 Output representations and controls are listed in [Output formats](../docs/OUTPUT_FORMATS.md); supported inputs are shared with the core library. Output controls include gamut, PQ/HLG or gain-map representation, gain-map size/channels, quality/compression, EXIF/XMP and filename suffix where applicable.
 
-Photo Frame adds a blurred border, camera logo and caption to an HDR image and exports Ultra HDR JPEG, lossless 16-bit HDR PNG or 10-bit 4:4:4 HDR AVIF. Captions use source EXIF and fill missing camera fields from XMP, without copying source EXIF or XMP to the output; EXIF and XMP are fixed off, while Lossless is fixed off for JPEG and AVIF and fixed on for PNG.
+**Frame** is available as a toggle on standard outputs (excluding Extract Gain Map). Enabling it clears and disables both source EXIF/XMP checkboxes. Disabling it restores their previous selections. Gain-map outputs frame the SDR/HDR pair and recompute the gain map.
 
 Tap the output path to select a folder. The folder grant, per-format parameters and suffixes are saved. Default suffixes update automatically when switching options, while manually edited suffixes are preserved until **Reset settings** or **Reset format** restores defaults. On **FILES**, **Reset settings** restores output parameters without clearing the selected folder or queued tasks. Tap **HDR Bridge** in the header to switch between English and Simplified Chinese.
 
@@ -22,7 +22,7 @@ Filenames use the source base name, optional suffix and format-controlled extens
 
 ## HDR preview
 
-Preview uses the shared HDR decoder and requires Android 14 or later, an HDR display and a compatible native graphics surface. It opens full-screen, decodes only when opened, preserves the decoded session and framing across rotation and configuration changes, and supports pinch zoom, clamped panning and double-tap zoom/reset. Images larger than a single GPU texture use tiled `RGBA16F` textures with 1/2-stepped mipmaps when memory permits, falling back to the full-resolution level under memory pressure. Unsupported devices do not receive an SDR simulation.
+Preview uses the shared HDR decoder and requires Android 14 or later, an HDR display and a compatible native graphics surface. It opens full-screen, decodes only when opened, preserves the decoded session and framing across rotation and configuration changes, and supports pinch zoom, elastic panning, animated double-tap zoom/reset, hold-to-compare, luminance/color boost controls, histogram and Frame preview. Images larger than a single GPU texture use tiled `RGBA16F` textures with 1/2-stepped mipmaps when memory permits, falling back to the full-resolution level under memory pressure. Unsupported devices do not receive an SDR simulation.
 
 ## Platform limitations
 

@@ -16,17 +16,159 @@
 #include "infrastructure/files.h"
 #include "infrastructure/timing.h"
 #include "infrastructure/progress.h"
+#include <tiffio.h>
 #include <algorithm>
+#include <fstream>
+#include <memory>
 #include <stdexcept>
 
 namespace hdrbridge::detail {
+namespace {
+
+struct FtypBrands {
+  bool valid = false;
+  bool has_heif = false;
+  bool has_avif = false;
+  bool has_generic = false;
+  bool major_is_heif = false;
+  bool major_is_avif = false;
+};
+
+FtypBrands parse_ftyp_brands(const uint8_t* sig, size_t n) {
+  FtypBrands out;
+  if (n < 12 || sig[4] != 'f' || sig[5] != 't' || sig[6] != 'y' || sig[7] != 'p') {
+    return out;
+  }
+  const uint32_t box_size = (static_cast<uint32_t>(sig[0]) << 24) |
+                            (static_cast<uint32_t>(sig[1]) << 16) |
+                            (static_cast<uint32_t>(sig[2]) << 8) |
+                            static_cast<uint32_t>(sig[3]);
+  size_t limit = n;
+  size_t major_off = 8;
+  size_t compat_start = 16;
+  if (box_size == 0) {
+    // Box extends to EOF (bounded by our probe buffer).
+    limit = n;
+  } else if (box_size == 1) {
+    // ISO BMFF 64-bit largesize header: size(4) + 'ftyp'(4) + largesize(8) + major(4) + minor(4) + compat[]
+    if (n < 20) return out;
+    uint64_t ext_size = 0;
+    for (int i = 8; i < 16; ++i) ext_size = (ext_size << 8) | sig[i];
+    if (ext_size < 20) return out;
+    limit = static_cast<size_t>(std::min<uint64_t>(ext_size, n));
+    major_off = 16;
+    compat_start = 24;
+  } else if (box_size >= 16) {
+    limit = std::min<size_t>(box_size, n);
+  } else {
+    return out;
+  }
+  if (major_off + 4 > limit) return out;
+  out.valid = true;
+  auto is_heif_brand = [](const std::string& b) {
+    return b == "heic" || b == "heix" || b == "hevc" || b == "hevx" ||
+           b == "heim" || b == "heis" || b == "hevm" || b == "hevs";
+  };
+  auto is_avif_brand = [](const std::string& b) {
+    return b == "avif" || b == "avis";
+  };
+  auto is_generic_heif_brand = [](const std::string& b) {
+    return b == "mif1" || b == "msf1" || b == "miaf";
+  };
+  const std::string major(reinterpret_cast<const char*>(sig + major_off), 4);
+  out.major_is_heif = is_heif_brand(major);
+  out.major_is_avif = is_avif_brand(major);
+  out.has_heif = out.major_is_heif;
+  out.has_avif = out.major_is_avif;
+  out.has_generic = is_generic_heif_brand(major);
+  for (size_t off = compat_start; off + 4 <= limit; off += 4) {
+    const std::string compat(reinterpret_cast<const char*>(sig + off), 4);
+    if (is_heif_brand(compat)) out.has_heif = true;
+    if (is_avif_brand(compat)) out.has_avif = true;
+    if (is_generic_heif_brand(compat)) out.has_generic = true;
+  }
+  return out;
+}
+
+bool ftyp_has_avif_brand(const std::filesystem::path& path) {
+  std::ifstream probe(path, std::ios::binary);
+  uint8_t sig[256]{};
+  const size_t n = probe ? static_cast<size_t>(probe.read(reinterpret_cast<char*>(sig), sizeof(sig)).gcount()) : 0;
+  const auto brands = parse_ftyp_brands(sig, n);
+  return brands.valid && brands.has_avif;
+}
+
+bool tiff_has_gain_map_subifd(const std::filesystem::path& path) {
+#ifdef _WIN32
+  TIFF* raw = TIFFOpenW(path.c_str(), "r");
+#else
+  TIFF* raw = TIFFOpen(path.string().c_str(), "r");
+#endif
+  if (!raw) return false;
+  std::unique_ptr<TIFF, void(*)(TIFF*)> tiff(raw, TIFFClose);
+  return gainmap::has_tiff_gain_map_subifd(tiff.get());
+}
+
+}  // namespace
+
+bool has_avif_tmap(const std::filesystem::path& path, const std::string& fmt) {
+  return (fmt == "avif" || (fmt == "heif" && ftyp_has_avif_brand(path))) &&
+         gainmap::is_adobe_tmap_avif(path);
+}
+
+std::string sniff_input_format(const std::filesystem::path& path) {
+  std::ifstream probe(path, std::ios::binary);
+  uint8_t sig[256]{};
+  const size_t n = probe ? static_cast<size_t>(probe.read(reinterpret_cast<char*>(sig), sizeof(sig)).gcount()) : 0;
+  if (n >= 3 && sig[0] == 0xFF && sig[1] == 0xD8 && sig[2] == 0xFF) return "jpeg";
+  if (n >= 8 && sig[0] == 0x89 && sig[1] == 0x50 && sig[2] == 0x4E && sig[3] == 0x47 &&
+      sig[4] == 0x0D && sig[5] == 0x0A && sig[6] == 0x1A && sig[7] == 0x0A) return "png";
+  if (n >= 4) {
+    const bool classic_tiff =
+        (sig[0] == 0x49 && sig[1] == 0x49 && sig[2] == 0x2A && sig[3] == 0x00) ||
+        (sig[0] == 0x4D && sig[1] == 0x4D && sig[2] == 0x00 && sig[3] == 0x2A);
+    const bool big_tiff =
+        (sig[0] == 0x49 && sig[1] == 0x49 && sig[2] == 0x2B && sig[3] == 0x00) ||
+        (sig[0] == 0x4D && sig[1] == 0x4D && sig[2] == 0x00 && sig[3] == 0x2B);
+    if (classic_tiff) {
+      // Panasonic HSP uses a classic TIFF header with Compression=51176; check before routing to TIFF.
+      if (is_panasonic_hsp_file(path)) return "hsp";
+      return "tiff";
+    }
+    if (big_tiff) return "tiff";
+  }
+  if (n >= 4 && sig[0] == 0x49 && sig[1] == 0x49 && sig[2] == 0xBC && sig[3] == 0x01) return "jxr";
+  if ((n >= 2 && sig[0] == 0xFF && sig[1] == 0x0A) ||
+      (n >= 12 && sig[0] == 0x00 && sig[1] == 0x00 && sig[2] == 0x00 && sig[3] == 0x0C &&
+       sig[4] == 0x4A && sig[5] == 0x58 && sig[6] == 0x4C && sig[7] == 0x20)) return "jxl";
+  if (const auto brands = parse_ftyp_brands(sig, n); brands.valid) {
+    if (brands.has_heif && !brands.has_avif) return "heif";
+    if (brands.has_avif && !brands.has_heif) return "avif";
+    if (brands.has_heif && brands.has_avif) {
+      if (brands.major_is_avif) return "avif";
+      return "heif";
+    }
+    if (brands.has_generic) return "heif";
+    // Unknown ftyp brand (e.g. MP4/MOV/CR3): fall back to extension instead of forcing HEIF.
+  }
+  const std::string ext = extension_lower(path);
+  if (ext == ".hsp") return "hsp";
+  if (ext == ".avif") return "avif";
+  if (ext == ".hif" || ext == ".heic" || ext == ".heif") return "heif";
+  if (ext == ".jxl") return "jxl";
+  if (ext == ".jxr" || ext == ".wdp" || ext == ".hdp") return "jxr";
+  if (ext == ".png") return "png";
+  if (ext == ".tif" || ext == ".tiff") return "tiff";
+  if (ext == ".jpg" || ext == ".jpeg" || ext == ".jpe") return "jpeg";
+  return ext;
+}
 
 DecodedImage decode_input_uncached(const std::filesystem::path& path,
                                    const ProgressCallback& progress,
                                    std::atomic_bool* cancel) {
   const auto decode_start = Clock::now();
-  const std::string extension = extension_lower(path);
-  if (extension == ".avif" && gainmap::is_adobe_tmap_avif(path)) {
+  const std::string fmt = sniff_input_format(path);
+  if (has_avif_tmap(path, fmt)) {
     report(progress, 6, "Parsing AVIF base/gain-map/tmap item graph and ISO metadata");
     auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel);
     DecodedImage decoded;
@@ -37,12 +179,12 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
     decoded.timings.decode_ms = reconstructed.decode_ms;
     decoded.timings.gain_map_ms = reconstructed.reconstruction_ms;
     decoded.timings.orientation_ms = reconstructed.orientation_ms;
+    decoded.gain_map_formula_checked = reconstructed.independent_formula_checked;
     decoded.gain_map_formula_max_error = reconstructed.independent_formula_max_error;
     report(progress, 42, "Adobe tmap gain-map reconstructed to canonical high-precision HDR master");
     return decoded;
   }
-  if ((extension == ".tif" || extension == ".tiff") &&
-      inspect_tiff_metadata(path).gain_map_present) {
+  if (fmt == "tiff" && tiff_has_gain_map_subifd(path)) {
     report(progress, 6, "Parsing TIFF base/gain-map SubIFD and ISO metadata");
     auto reconstructed = gainmap::reconstruct_adobe_gainmap_tiff(path, cancel);
     DecodedImage decoded;
@@ -56,7 +198,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
     report(progress, 42, "Adobe TIFF gain map reconstructed to canonical high-precision HDR master");
     return decoded;
   }
-  if (extension == ".hif" || extension == ".heic" || extension == ".heif" || extension == ".avif") {
+  if (fmt == "heif" || fmt == "avif") {
     const auto gainmap = gainmap::probe_heif_gainmap(path);
     if (gainmap.detected) {
       report(progress, 6, gainmap.is_apple
@@ -84,13 +226,13 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
     }
     return decode_direct_hdr(path, progress, cancel);
   }
-  if (extension == ".hsp") {
+  if (fmt == "hsp") {
     return decode_hsp_input(path, progress, cancel);
   }
   report(progress, 8, "Inspecting high-dynamic-range input");
   check_cancel(cancel);
   DecodedImage decoded;
-  if (extension == ".jxl" && gainmap::is_iso_gainmap_jxl(path)) {
+  if (fmt == "jxl" && gainmap::is_iso_gainmap_jxl(path)) {
     report(progress, 6, "Parsing JPEG XL jhgm base, gain-map codestream, and ISO metadata");
     auto reconstructed = gainmap::reconstruct_iso_gainmap_jxl(path, cancel);
     decoded.info = std::move(reconstructed.info);
@@ -102,14 +244,12 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
     report(progress, 42, "JPEG XL jhgm reconstructed to canonical high-precision HDR master");
     return decoded;
   }
-  if (extension == ".jxl") decoded = decode_jxl_input(path);
-  else if (extension == ".jxr" || extension == ".wdp" || extension == ".hdp") decoded = decode_jxr_input(path);
-  else if (extension == ".png") decoded = decode_png_input(path);
-  else if (extension == ".tif" || extension == ".tiff") decoded = decode_tiff_input(path);
-  else if (extension == ".jpg" || extension == ".jpeg" || extension == ".jpe") {
-    decoded = gainmap::decode_jpeg_asset(path, progress, cancel);
-  }
-  else throw std::runtime_error("unsupported input format: " + extension);
+  if (fmt == "jxl") decoded = decode_jxl_input(path);
+  else if (fmt == "jxr") decoded = decode_jxr_input(path);
+  else if (fmt == "png") decoded = decode_png_input(path);
+  else if (fmt == "tiff") decoded = decode_tiff_input(path);
+  else if (fmt == "jpeg") decoded = gainmap::decode_jpeg_asset(path, progress, cancel);
+  else throw std::runtime_error("unsupported input format: " + fmt);
   check_cancel(cancel);
   if (decoded.timings.decode_ms == 0.0) decoded.timings.decode_ms = elapsed_ms(decode_start);
   const auto orientation_start = Clock::now();
@@ -134,39 +274,41 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   report(progress, 42, decoded.info.asset_kind == "direct-hdr" ||
                        decoded.info.asset_kind == "gain-map-hdr"
       ? "Canonical high-precision HDR master ready"
+#if defined(_WIN32) || defined(__ANDROID__)
+      : !decoded.rgb.empty() ? "SDR decoded to canonical Rec.2020/PQ (203-nit reference white)"
+#endif
       : "Source decoded; no HDR representation found");
   return decoded;
 }
 
 SourceInfo inspect_any(const std::filesystem::path& path) {
-  const std::string extension = extension_lower(path);
-  if (extension == ".avif" && gainmap::is_adobe_tmap_avif(path)) {
+  const std::string fmt = sniff_input_format(path);
+  if (has_avif_tmap(path, fmt)) {
     return gainmap::inspect_adobe_tmap_avif(path);
   }
-  if (extension == ".hif" || extension == ".heic" || extension == ".heif" || extension == ".avif") {
+  if (fmt == "heif" || fmt == "avif") {
     return inspect_heif_input(path);
   }
-  if (extension == ".hsp") {
+  if (fmt == "hsp") {
     return inspect_hsp_input(path);
   }
-  if (extension == ".tif" || extension == ".tiff") {
+  if (fmt == "tiff") {
     auto info = inspect_tiff_metadata(path);
     if (info.gain_map_present) return gainmap::inspect_adobe_gainmap_tiff(path);
     if (info.original_orientation >= 5) std::swap(info.width, info.height);
     return info;
   }
-  if (extension == ".jxl" && gainmap::is_iso_gainmap_jxl(path)) {
+  if (fmt == "jxl" && gainmap::is_iso_gainmap_jxl(path)) {
     return gainmap::inspect_iso_gainmap_jxl(path);
   }
-  if (extension == ".jxl" || extension == ".jxr" || extension == ".wdp" ||
-      extension == ".hdp" || extension == ".png") {
+  if (fmt == "jxl" || fmt == "jxr" || fmt == "png") {
     TimingDiagnostics timings;
     return decode_input(path, {}, nullptr, timings)->info;
   }
-  if (extension == ".jpg" || extension == ".jpeg" || extension == ".jpe") {
+  if (fmt == "jpeg") {
     return gainmap::inspect_jpeg_asset(path);
   }
-  throw std::runtime_error("unsupported input format: " + extension);
+  throw std::runtime_error("unsupported input format: " + fmt);
 }
 
 }  // namespace hdrbridge::detail

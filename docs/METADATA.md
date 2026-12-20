@@ -11,15 +11,15 @@ Inspector data is read from the source container. The canonical HDR working rast
 | HEIF/HEIC gain map | SDR base, auxiliary/`tmap` or trailing `jxrs` gain-map relationships, actual map channels, Exif/XMP, base ICC/NCLX, `tmap` color profile, `HAGC`/`lumi` reference white and gain-map metadata |
 | AVIF gain map | Base, map and `tmap` item relationships, Exif/XMP, base and alternate color signaling and ISO gain-map metadata |
 | JPEG / Ultra HDR / Adobe XMP / Apple JPEG | base SOF and MPF/gain-map JPEG independently; APP1 Exif/XMP, APP2 ICC, Orientation, Adobe gain-map XMP and ISO gain-map metadata |
-| JPEG XL | integer representation, native structured color or actual embedded ICC, Exif and `xml ` boxes for direct and gain-map inputs, codestream Orientation; native color is labeled `CICP equivalent` |
-| PNG | RGB16, literal cICP and iCCP as separate signals, resolved color, eXIf and XMP iTXt |
+| JPEG XL | integer or floating-point representation, native structured color or actual embedded ICC, Exif and `xml ` boxes for direct and gain-map inputs, codestream Orientation; native color is labeled `CICP equivalent` |
+| PNG | RGB/RGBA/Gray/Indexed (incl. narrow range, `tRNS`), validated cICP and iCCP as separate signals, resolved color, eXIf and XMP iTXt |
 | TIFF | sample format/bit depth, ICC interpretation, Orientation, XMP and camera Exif from the primary IFD and Exif IFD |
 | Direct HDR AVIF | AV1 bit depth/chroma, native NCLX CICP/range and embedded ICC as separate signals, resolved color and Exif/XMP items |
-| JPEG XR | exact WIC pixel-format GUID, color-context and metadata-query status |
+| JPEG XR | exact pixel format (incl. RGB555/565, BGR101010, FP16, Float32), color-context and metadata-query status |
 
 Exif, XMP, ICC and Orientation report `Present`, `Absent`, `Unsupported` or `Read error`. JPEG range is `Unknown` when there is no authoritative signal.
 
-Direct HDR classification does not require native CICP/NCLX. The resolver may obtain PQ or HLG primaries and transfer from a valid embedded ICC, including its `cicp` tag. Inspector preserves `Native`, `ICC`, `Native + ICC`, `Conflict` or `Unknown` as the signaling source instead of replacing the source representation with the canonical master description.
+Direct HDR classification does not require native CICP/NCLX. The resolver may obtain PQ or HLG primaries and transfer from a valid embedded ICC, including its `cicp` tag. Inspector preserves `Native`, `ICC`, `Native + ICC`, `Conflict` or `Unknown` as the signaling source instead of replacing the source representation with the canonical master description. Inspector also reports `colorModel`, `isFloat`, `hasAlpha` and `signalWarning` when a signaling conflict or fallback occurs.
 
 ## Output preservation
 
@@ -31,9 +31,7 @@ Direct HDR classification does not require native CICP/NCLX. The resolver may ob
 | JPEG XL                     | normalized EXIF/XMP boxes and native PQ/HLG structured color (direct) or SDR base color (gain-map) | direct output uses structured color without ICC                                         |
 | AVIF                        | normalized Exif/XMP items plus target NCLX                                        | conflicting source ICC/color signaling is not copied                                    |
 | FP16 scRGB JPEG XR          | WIC pixel format and codec properties                                             | current WIC encoder does not clone Exif/XMP/ICC payloads                                |
-| Photo Frame UHDR JPEG | generated UHDR gain-map metadata; captions use source EXIF and fill missing camera fields from XMP | source EXIF/XMP are not copied; Lossless, EXIF and XMP are fixed off |
-| Photo Frame HDR PNG   | cICP and (for PQ) target ICC; captions use source EXIF and fill missing camera fields from XMP      | source EXIF/XMP are not copied; HLG omits ICC; EXIF/XMP are fixed off and Lossless is fixed on |
-| Photo Frame HDR AVIF  | target NCLX; captions use source EXIF and fill missing camera fields from XMP                      | source EXIF/XMP are not copied; EXIF/XMP and Lossless are fixed off                            |
+| Frame overlay (standard outputs) | target color signaling (and recomputed gain-map metadata for JPEG/AVIF/JXL); captions from source EXIF with XMP fallback | source EXIF/XMP are not copied; EXIF/XMP controls are fixed off |
 
 Apple, gain-map-container and Ultra HDR relationship metadata is input reconstruction data. It is removed after reconstruction when it would misdescribe a new direct-HDR output. Camera Exif is retained where the destination encoder supports it.
 

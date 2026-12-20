@@ -22,6 +22,19 @@ int main() {
   try {
     using namespace hdrbridge::preview;
 
+    {
+      constexpr uint16_t one = 0x3c00;
+      std::vector<uint16_t> edge{one, 0, 0, one, 0, 0, one, 0};
+      premultiply_for_upload(edge);
+      require(edge[6] == 0, "a hidden blue texel must not contaminate bilinear filtering");
+      const auto mip = downsample_2x_rgba_fp16(2, 1, edge.data(), nullptr, true);
+      require(mip.rgba_fp16 == std::vector<uint16_t>({0x3800, 0, 0, 0x3800}),
+              "premultiplied odd-sized mip after GPU reattach");
+      edge.insert(edge.end(), {one, 0, 0, one, 0, 0, 0, 0});
+      const auto even = downsample_2x_rgba_fp16(2, 2, edge.data(), nullptr, true);
+      require(even.rgba_fp16 == mip.rgba_fp16, "even mip matches odd mip");
+    }
+
     // 1. Trilinear axis subdivision across non-coincident level boundaries
     {
       const auto spans0 = split_texture_axis(20u, 8u);
@@ -115,6 +128,29 @@ int main() {
         16320u, 12240u, 0.10f, {{16320u, 12240u}, {8160u, 6120u}});
     require(fb.level0 == 1u && fb.level1 == 1u && fb.blend == 0.0f,
             "Trilinear selection must clamp cleanly to deepest uploaded level");
+
+    // 5. Straight-alpha weighted downsampling prevents transparent-edge color bleed
+    {
+      const uint16_t h10 = detail::float_to_half(10.0f);
+      const uint16_t h1 = detail::float_to_half(1.0f);
+      std::vector<uint16_t> even_alpha = {
+          h10, 0, 0, h1,  0, h10, 0, 0,
+          h10, 0, 0, h1,  0, h10, 0, 0,
+      };
+      const auto me = downsample_2x_rgba_fp16(2u, 2u, even_alpha.data());
+      require(approx(lut[me.rgba_fp16[0]], 10.0f, 1e-2f) &&
+                  approx(lut[me.rgba_fp16[1]], 0.0f, 1e-5f) &&
+                  approx(lut[me.rgba_fp16[3]], 0.5f, 1e-3f),
+              "Even 2x2 mipmap must not bleed transparent neighbor RGB");
+      std::vector<uint16_t> odd_alpha(3u * 3u * 4u, 0u);
+      for (size_t i = 0; i < 9u; ++i) odd_alpha[i * 4u + 1u] = h10;
+      odd_alpha[0] = h10; odd_alpha[1] = 0; odd_alpha[3] = h1;
+      const auto mo = downsample_2x_rgba_fp16(3u, 3u, odd_alpha.data());
+      require(approx(lut[mo.rgba_fp16[0]], 10.0f, 1e-2f) &&
+                  approx(lut[mo.rgba_fp16[1]], 0.0f, 1e-5f) &&
+                  mo.rgba_fp16[12] == 0u && mo.rgba_fp16[13] == 0u && mo.rgba_fp16[15] == 0u,
+              "Odd mipmap must not bleed transparent neighbor RGB");
+    }
 
     const auto non2 = select_trilinear_levels(
         12485u, 16648u, 0.70710678f, {{12485u, 16648u}, {6243u, 8324u}, {3122u, 4162u}});

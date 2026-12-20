@@ -2,11 +2,13 @@ package org.hdrbridge;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -15,25 +17,37 @@ import android.os.HandlerThread;
 import android.provider.OpenableColumns;
 import android.view.Display;
 import android.view.GestureDetector;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.Spinner;
+import android.widget.TextView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import org.json.JSONObject;
 
-/** Full-source native HDR preview. Decoding starts only when this activity opens. */
 public final class HdrPreviewActivity extends Activity {
   private final Object lock = new Object();
   private HandlerThread worker;
@@ -41,15 +55,57 @@ public final class HdrPreviewActivity extends Activity {
   private SurfaceView view;
   private long nativeSession;
   private int imageWidth, imageHeight, width, height;
-  private float fitScale = 1, scale = 1, x, y, peak = 1, displayHeadroom;
+  private float fitScale = 1, scale = 1, x, y, basePeak = 1, peak = 1, displayHeadroom;
+  private int attachMode = 0;
+  private float lastAppliedHeadroom = -1f;
+  private float referenceNits = 203f;
+  private boolean isSdr = false;
   private boolean isFit = true, closing, surfaceReady, attached, renderPending, warned;
   private Display hdrDisplay;
   private int retries;
+
+  private String lumaMode = "identity"; // "identity" | "nits" | "mult"
+  private double lumaTargetNits = 1000.0;
+  private double lumaMult = 1.0;
+  private double lumaBias = 0.50;
+  private double lumaColorBoost = 0.0;
+  private boolean photoFrame = false;
+  private int editingTaskIndex = -1;
+  private Options exportDraft = Options.defaults(0);
+  private final java.util.Map<Integer, Options> exportDrafts = new java.util.HashMap<>();
+  private static final int PICK_OUTPUT = 53;
+  private String sourceName = "";
+
+  private boolean chromeVisible = false;
+  private boolean showHistogram = false;
+  private boolean comparingOriginal = false;
+  private int activeTool = 0; // 0=Brightness, 1=Midtone Follow, 2=Color Boost
+  private boolean sliderIsMult = true;
+  private boolean syncing = false;
+
+  private FrameLayout windowRoot, rightSlot;
+  private LinearLayout topBar, bottomPanel, rightPanel;
+  private View rightDivider, rightSpacer;
+  private FrameLayout canvasHost, exportOverlay;
+  private HistogramOverlayView histogramView;
+  private RulerSliderView ruler;
+  private TextView valueReadout, titleView;
+  private Button modeToggleBtn, histToggleBtn, frameTopBtn, backBtn, exportBtnTop;
+  private LinearLayout resetAllBtn;
+  private LinearLayout topTitlesBox, topRow1, topRow2;
+  private final LinearLayout[] toolBtns = new LinearLayout[3];
+  private final TextView[] toolIcons = new TextView[3];
+  private final TextView[] toolLabels = new TextView[3];
+  private TextView resetAllIcon, resetAllLabel;
+  private String frameFontPath = "", frameLogoDir = "";
+  private boolean frameAssetsReady = false;
+  private boolean landscapeUi = false;
+  private int lastConfigWidthPx = 0;
+  private android.animation.ValueAnimator bounceAnim, fitAnim, zoomAnim;
+
   private final Consumer<Display> hdrRatioListener = display -> {
     Display current = Build.VERSION.SDK_INT >= 30 ? getDisplay() : null;
-    if (display != null && current != null && display.getDisplayId() != current.getDisplayId()) {
-      return;
-    }
+    if (display != null && current != null && display.getDisplayId() != current.getDisplayId()) return;
     float next = readDisplayHeadroom(display);
     boolean changed;
     synchronized (lock) {
@@ -60,15 +116,9 @@ public final class HdrPreviewActivity extends Activity {
   };
 
   private static float readDisplayHeadroom(Display display) {
-    if (Build.VERSION.SDK_INT < 34 || display == null) {
-      return 0;
-    }
-    if (!display.isHdr()) {
-      return 1f;
-    }
-    if (!display.isHdrSdrRatioAvailable()) {
-      return 0;
-    }
+    if (Build.VERSION.SDK_INT < 34 || display == null) return 0;
+    if (!display.isHdr()) return 1f;
+    if (!display.isHdrSdrRatioAvailable()) return 0;
     float ratio = display.getHdrSdrRatio();
     return Float.isFinite(ratio) && ratio > 0 ? Math.max(1f, ratio) : 1f;
   }
@@ -76,8 +126,7 @@ public final class HdrPreviewActivity extends Activity {
   private void syncDisplayHdrListener() {
     if (Build.VERSION.SDK_INT < 34) return;
     Display current = getDisplay();
-    if (hdrDisplay != null &&
-        (current == null || current.getDisplayId() != hdrDisplay.getDisplayId())) {
+    if (hdrDisplay != null && (current == null || current.getDisplayId() != hdrDisplay.getDisplayId())) {
       hdrDisplay.unregisterHdrSdrRatioChangedListener(hdrRatioListener);
       hdrDisplay = null;
     }
@@ -87,6 +136,15 @@ public final class HdrPreviewActivity extends Activity {
     }
   }
 
+  private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+  private GradientDrawable pill(int color, int radiusDp) {
+    GradientDrawable d = new GradientDrawable();
+    d.setColor(color);
+    d.setCornerRadius(dp(radiusDp));
+    return d;
+  }
+
   @Override public void onCreate(Bundle saved) {
     super.onCreate(saved);
     setTitle(UiStrings.get(this, "HDR preview"));
@@ -94,24 +152,108 @@ public final class HdrPreviewActivity extends Activity {
       unavailable("Native HDR preview requires Android 14 or later and an HDR display.");
       return;
     }
-    Display display = getDisplay();
     getWindow().setColorMode(ActivityInfo.COLOR_MODE_HDR);
     getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
     if (Build.VERSION.SDK_INT >= 30) {
       getWindow().setDecorFitsSystemWindows(false);
       WindowManager.LayoutParams lp = getWindow().getAttributes();
-      lp.layoutInDisplayCutoutMode =
-          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+      lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
       getWindow().setAttributes(lp);
     }
-    displayHeadroom = readDisplayHeadroom(display);
+    Intent intent = getIntent();
+    if (intent != null) {
+      String optJson = intent.getStringExtra("options_json");
+      if (optJson != null && !optJson.isEmpty()) {
+        try { exportDraft = Options.from(new JSONObject(optJson)); } catch (Exception ignored) {}
+      }
+      String lm = intent.getStringExtra("luma_mode");
+      if (lm != null && !lm.isEmpty()) lumaMode = lm;
+      lumaTargetNits = intent.getDoubleExtra("luma_target_nits", exportDraft.lumaTargetNits);
+      lumaMult = intent.getDoubleExtra("luma_mult", exportDraft.lumaMultiplier);
+      lumaBias = intent.getDoubleExtra("luma_bias", exportDraft.lumaMidtoneFollow);
+      lumaColorBoost = intent.getDoubleExtra("luma_color_boost", exportDraft.lumaColorBoost);
+      editingTaskIndex = intent.getIntExtra("editing_task_index", -1);
+      photoFrame = intent.getBooleanExtra("photo_frame", exportDraft.photoFrame);
+      exportDraft.photoFrame = photoFrame;
+      chromeVisible = intent.getBooleanExtra("start_chrome_visible", false);
+      sourceName = intent.getStringExtra("source_name") != null ? intent.getStringExtra("source_name") : "";
+      if (saved != null && saved.containsKey("editor_options")) {
+        try {
+          exportDraft = Options.from(new JSONObject(saved.getString("editor_options")));
+          photoFrame = exportDraft.photoFrame;
+          lumaMode = exportDraft.lumaMode;
+          lumaTargetNits = exportDraft.lumaTargetNits;
+          lumaMult = exportDraft.lumaMultiplier;
+          lumaBias = exportDraft.lumaMidtoneFollow;
+          lumaColorBoost = exportDraft.lumaColorBoost;
+          chromeVisible = true;
+        } catch (org.json.JSONException ignored) {}
+      }
+      if (exportDraft.format == 6) photoFrame = false;
+      sliderIsMult = !"nits".equals(lumaMode);
+    }
+    if (sourceName.isEmpty() && intent != null && intent.getData() != null) {
+      sourceName = queryName(intent.getData());
+    }
+
+    displayHeadroom = readDisplayHeadroom(getDisplay());
     syncDisplayHdrListener();
-    FrameLayout root = new FrameLayout(this);
-    root.setBackgroundColor(Color.BLACK);
+
+    windowRoot = new FrameLayout(this);
+    windowRoot.setBackgroundColor(Color.BLACK);
+    windowRoot.setWillNotDraw(false);
+
+    // Keep SurfaceView full-screen across chrome toggles to avoid resize flicker.
+    canvasHost = new FrameLayout(this);
+    canvasHost.setBackgroundColor(Color.BLACK);
     view = new SurfaceView(this);
-    root.addView(view, new FrameLayout.LayoutParams(-1, -1));
-    setContentView(root);
+    view.setZOrderOnTop(false);
+    view.setZOrderMediaOverlay(false);
+    canvasHost.addView(view, new FrameLayout.LayoutParams(-1, -1));
+
+    windowRoot.addView(canvasHost, new FrameLayout.LayoutParams(-1, -1));
+
+    topBar = buildTopBar();
+    topBar.setElevation(dp(8));
+
+    histogramView = new HistogramOverlayView(this);
+    histogramView.setElevation(dp(9));
+    histogramView.setVisibility(View.GONE);
+    windowRoot.addView(histogramView, new FrameLayout.LayoutParams(dp(176), dp(96), Gravity.TOP | Gravity.END));
+
+    bottomPanel = buildBottomPanel();
+    bottomPanel.setElevation(dp(8));
+
+    // Anchor the landscape right rail in a static slot with alpha=1/255 so HyperOS/Skia Vulkan
+    // SurfaceFlinger does not lock VRI's displayFrame crop to the off-screen start position.
+    rightSlot = new FrameLayout(this);
+    rightSlot.setBackgroundColor(Color.argb(1, 0, 0, 0));
+    rightSlot.setWillNotDraw(false);
+    rightSlot.setClipChildren(true);
+    rightPanel = new LinearLayout(this);
+    rightPanel.setOrientation(LinearLayout.VERTICAL);
+    rightPanel.setBackgroundColor(Color.argb(196, 14, 16, 20));
+    rightPanel.setElevation(0f);
+    rightPanel.forceHasOverlappingRendering(false);
+    rightPanel.setClickable(true);
+    rightPanel.setFocusable(false);
+    rightDivider = new View(this);
+    rightDivider.setBackgroundColor(Color.argb(42, 255, 255, 255));
+    rightSpacer = new View(this);
+
+    landscapeUi = isLandscapeConfig(getResources().getConfiguration());
+    applyChromeOrientation(landscapeUi);
+
+    exportOverlay = new FrameLayout(this);
+    exportOverlay.setElevation(dp(16));
+    exportOverlay.setBackgroundColor(Color.rgb(18, 20, 24));
+    exportOverlay.setVisibility(View.GONE);
+    windowRoot.addView(exportOverlay, new FrameLayout.LayoutParams(-1, -1));
+
+    setContentView(windowRoot);
+    applyChromeVisibilityImmediate();
     hideSystemBars();
+
     worker = new HandlerThread("hdr-preview-gl");
     worker.start();
     handler = new Handler(worker.getLooper());
@@ -122,25 +264,47 @@ public final class HdrPreviewActivity extends Activity {
         attach(holder.getSurface());
       }
       @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+        lastConfigWidthPx = w;
+        boolean nowLand = w > h;
+        if (nowLand != landscapeUi) {
+          landscapeUi = nowLand;
+          applyChromeOrientation(landscapeUi);
+          applyChromeVisibilityImmediate();
+        }
+        snapInterruptedFitToTarget();
         synchronized (lock) {
-          int oldWidth = width, oldHeight = height;
-          float oldFitScale = fitScale;
+          final int oldW = width;
+          final int oldH = height;
+          final float[] oldRect = activeRectFor(oldW, oldH, chromeVisible);
+          final boolean hasCenter = oldW > 0 && oldH > 0 && scale > 0f;
+          final float imgCenterX = hasCenter ? ((oldRect[0] + oldRect[2]) * 0.5f - x) / scale : 0f;
+          final float imgCenterY = hasCenter ? ((oldRect[1] + oldRect[3]) * 0.5f - y) / scale : 0f;
+
           width = w; height = h; surfaceReady = true;
-          if (oldWidth <= 0 || oldHeight <= 0 || imageWidth <= 0 || imageHeight <= 0 || oldFitScale <= 0 || isFit) {
+          if (imageWidth <= 0 || imageHeight <= 0 || fitScale <= 0f || isFit) {
             fitLocked();
           } else {
-            float oldScale = scale;
-            float relativeZoom = oldScale / oldFitScale;
-            float imgCenterX = oldScale > 0 ? (oldWidth * 0.5f - x) / oldScale : imageWidth * 0.5f;
-            float imgCenterY = oldScale > 0 ? (oldHeight * 0.5f - y) / oldScale : imageHeight * 0.5f;
-            fitScale = Math.min((float) width / imageWidth, (float) height / imageHeight);
+            fitScale = Math.min((float) w / imageWidth, (float) h / imageHeight);
+            float minZoom = fitScale * 0.25f;
             float maxZoom = Math.max(fitScale * 32f, 4f);
-            scale = Math.max(fitScale * .25f, Math.min(maxZoom, fitScale * relativeZoom));
-            x = width * 0.5f - imgCenterX * scale;
-            y = height * 0.5f - imgCenterY * scale;
+            scale = Math.max(minZoom, Math.min(maxZoom, scale));
+            if (hasCenter) {
+              float[] newRect = activeRectFor(w, h, chromeVisible);
+              x = (newRect[0] + newRect[2]) * 0.5f - imgCenterX * scale;
+              y = (newRect[1] + newRect[3]) * 0.5f - imgCenterY * scale;
+            }
             clampLocked();
           }
         }
+        if (landscapeUi && rightSlot != null) {
+          android.view.ViewGroup.LayoutParams rlp = rightSlot.getLayoutParams();
+          int rw = rightPanelWidth();
+          if (rlp != null && rlp.width != rw) {
+            rlp.width = rw;
+            rightSlot.setLayoutParams(rlp);
+          }
+        }
+        updateHistogramPlacement();
         attach(holder.getSurface());
         requestRender();
       }
@@ -152,17 +316,10 @@ public final class HdrPreviewActivity extends Activity {
           if (handler != null) {
             posted = handler.post(() -> {
               try {
-                long session;
-                boolean detach;
-                synchronized (lock) {
-                  session = nativeSession;
-                  detach = attached;
-                  attached = false;
-                }
+                long session; boolean detach;
+                synchronized (lock) { session = nativeSession; detach = attached; attached = false; attachMode = 0; lastAppliedHeadroom = -1f; }
                 if (session != 0 && detach) NativeBridge.previewDetachSurface(session);
-              } finally {
-                latch.countDown();
-              }
+              } finally { latch.countDown(); }
             });
           }
         }
@@ -175,6 +332,1232 @@ public final class HdrPreviewActivity extends Activity {
     decode();
   }
 
+  private boolean isLandscapeConfig(android.content.res.Configuration cfg) {
+    return cfg != null && cfg.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
+  }
+
+  private int rightPanelWidth() {
+    int screenW = lastConfigWidthPx > 0 ? lastConfigWidthPx
+        : (width > 0 ? width : getResources().getDisplayMetrics().widthPixels);
+    return rightPanelWidthFor(screenW);
+  }
+
+  private int rightPanelWidthFor(int screenW) {
+    int maxAllowed = screenW - dp(176) - dp(24);
+    int target = dp(330);
+    return Math.max(dp(260), Math.min(target, maxAllowed));
+  }
+
+  private void detachFromParent(View v) {
+    if (v != null && v.getParent() instanceof android.view.ViewGroup) {
+      ((android.view.ViewGroup) v.getParent()).removeView(v);
+    }
+  }
+
+  private void applyChromeOrientation(boolean land) {
+    detachFromParent(topBar);
+    detachFromParent(bottomPanel);
+    detachFromParent(rightDivider);
+    detachFromParent(rightSpacer);
+    detachFromParent(rightPanel);
+    detachFromParent(rightSlot);
+
+    topBar.removeAllViews();
+    detachFromParent(backBtn);
+    detachFromParent(topTitlesBox);
+    detachFromParent(frameTopBtn);
+    detachFromParent(histToggleBtn);
+    detachFromParent(exportBtnTop);
+    if (land) {
+      topBar.setOrientation(LinearLayout.VERTICAL);
+      topBar.setBackgroundColor(Color.TRANSPARENT);
+      topBar.setElevation(0f);
+      topBar.setPadding(dp(12), dp(14), dp(12), dp(8));
+
+      topRow1.removeAllViews();
+      topRow1.addView(backBtn, new LinearLayout.LayoutParams(dp(36), dp(36)));
+      topRow1.addView(topTitlesBox, new LinearLayout.LayoutParams(0, -2, 1));
+      topBar.addView(topRow1, new LinearLayout.LayoutParams(-1, -2));
+
+      topRow2.removeAllViews();
+      LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(dp(36), dp(36));
+      flp.setMarginEnd(dp(6));
+      topRow2.addView(frameTopBtn, flp);
+      LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(36), dp(36));
+      hlp.setMarginEnd(dp(8));
+      topRow2.addView(histToggleBtn, hlp);
+      View gap = new View(this);
+      topRow2.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+      topRow2.addView(exportBtnTop, new LinearLayout.LayoutParams(-2, dp(34)));
+      LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(-1, -2);
+      r2lp.topMargin = dp(8);
+      topBar.addView(topRow2, r2lp);
+
+      bottomPanel.setBackgroundColor(Color.TRANSPARENT);
+      bottomPanel.setElevation(0f);
+      bottomPanel.setPadding(dp(12), dp(8), dp(12), dp(12));
+
+      rightPanel.removeAllViews();
+      rightPanel.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
+      rightPanel.addView(rightDivider, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+      rightPanel.addView(rightSpacer, new LinearLayout.LayoutParams(-1, 0, 1));
+      rightPanel.addView(bottomPanel, new LinearLayout.LayoutParams(-1, -2));
+
+      topBar.setVisibility(View.VISIBLE);
+      topBar.setAlpha(1f);
+      topBar.setTranslationY(0f);
+      bottomPanel.setVisibility(View.VISIBLE);
+      bottomPanel.setAlpha(1f);
+      bottomPanel.setTranslationY(0f);
+      rightPanel.setTranslationX(chromeVisible ? 0f : rightPanelWidth());
+      rightPanel.setAlpha(1f);
+      rightPanel.setVisibility(View.VISIBLE);
+      rightSlot.removeAllViews();
+      rightSlot.addView(rightPanel, new FrameLayout.LayoutParams(-1, -1));
+      rightSlot.setVisibility(chromeVisible ? View.VISIBLE : View.INVISIBLE);
+
+      windowRoot.addView(rightSlot, new FrameLayout.LayoutParams(rightPanelWidth(), -1, Gravity.END));
+    } else {
+      topBar.setOrientation(LinearLayout.HORIZONTAL);
+      topBar.setGravity(Gravity.CENTER_VERTICAL);
+      topBar.setBackgroundColor(Color.argb(190, 14, 16, 20));
+      topBar.setElevation(dp(8));
+      topBar.setPadding(dp(12), dp(28), dp(12), dp(10));
+      topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+      topBar.addView(topTitlesBox, new LinearLayout.LayoutParams(0, -2, 1));
+      LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(dp(38), dp(38));
+      flp.setMarginEnd(dp(6));
+      topBar.addView(frameTopBtn, flp);
+      LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(38), dp(38));
+      hlp.setMarginEnd(dp(8));
+      topBar.addView(histToggleBtn, hlp);
+      topBar.addView(exportBtnTop, new LinearLayout.LayoutParams(-2, dp(36)));
+
+      bottomPanel.setBackgroundColor(Color.argb(196, 14, 16, 20));
+      bottomPanel.setElevation(dp(8));
+      bottomPanel.setPadding(dp(14), dp(8), dp(14), dp(14));
+      rightPanel.setTranslationX(0f);
+      rightPanel.setVisibility(View.GONE);
+      rightSlot.setVisibility(View.GONE);
+      topBar.setTranslationY(0f);
+      topBar.setAlpha(chromeVisible ? 1f : 0f);
+      topBar.setVisibility(chromeVisible ? View.VISIBLE : View.GONE);
+      bottomPanel.setTranslationY(0f);
+      bottomPanel.setAlpha(chromeVisible ? 1f : 0f);
+      bottomPanel.setVisibility(chromeVisible ? View.VISIBLE : View.GONE);
+
+      windowRoot.addView(topBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+      windowRoot.addView(bottomPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+    }
+    syncToolButtonsForOrientation(land);
+    if (exportOverlay != null) exportOverlay.bringToFront();
+    updateHistogramPlacement();
+  }
+
+  private void syncToolButtonsForOrientation(boolean land) {
+    TextView[] icons = new TextView[]{resetAllIcon, toolIcons[0], toolIcons[1], toolIcons[2]};
+    TextView[] labels = new TextView[]{resetAllLabel, toolLabels[0], toolLabels[1], toolLabels[2]};
+    LinearLayout[] boxes = new LinearLayout[]{resetAllBtn, toolBtns[0], toolBtns[1], toolBtns[2]};
+    for (int i = 0; i < 4; i++) {
+      if (boxes[i] == null) continue;
+      if (icons[i] != null) icons[i].setGravity(Gravity.CENTER);
+      if (labels[i] != null) {
+        labels[i].setGravity(Gravity.CENTER);
+        labels[i].setIncludeFontPadding(false);
+        labels[i].setMinLines(land ? 2 : 0);
+        labels[i].setMaxLines(2);
+      }
+      android.view.ViewGroup.LayoutParams lp = boxes[i].getLayoutParams();
+      if (lp != null) {
+        lp.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+        boxes[i].setLayoutParams(lp);
+      }
+    }
+  }
+
+  private void updateHistogramPlacement() {
+    if (histogramView == null) return;
+    int w = dp(176), h = dp(96);
+    int topMargin = landscapeUi ? dp(12) : dp(88);
+    int endMargin = (landscapeUi && chromeVisible) ? rightPanelWidth() + dp(10) : dp(12);
+    android.view.ViewGroup.LayoutParams cur = histogramView.getLayoutParams();
+    if (cur instanceof FrameLayout.LayoutParams) {
+      FrameLayout.LayoutParams flp = (FrameLayout.LayoutParams) cur;
+      if (flp.width == w && flp.height == h && flp.topMargin == topMargin
+          && flp.getMarginEnd() == endMargin && flp.gravity == (Gravity.TOP | Gravity.END)) {
+        return;
+      }
+    }
+    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.TOP | Gravity.END);
+    lp.setMargins(0, topMargin, endMargin, 0);
+    histogramView.setLayoutParams(lp);
+  }
+
+  private LinearLayout buildTopBar() {
+    LinearLayout bar = new LinearLayout(this);
+    bar.setOrientation(LinearLayout.HORIZONTAL);
+    bar.setGravity(Gravity.CENTER_VERTICAL);
+    bar.setBackgroundColor(Color.argb(190, 14, 16, 20));
+    bar.setPadding(dp(12), dp(28), dp(12), dp(10));
+
+    topRow1 = new LinearLayout(this);
+    topRow1.setOrientation(LinearLayout.HORIZONTAL);
+    topRow1.setGravity(Gravity.CENTER_VERTICAL);
+    topRow2 = new LinearLayout(this);
+    topRow2.setOrientation(LinearLayout.HORIZONTAL);
+    topRow2.setGravity(Gravity.CENTER_VERTICAL);
+
+    backBtn = circleBtn("←", v -> finish());
+
+    topTitlesBox = new LinearLayout(this);
+    topTitlesBox.setOrientation(LinearLayout.VERTICAL);
+    topTitlesBox.setPadding(dp(10), 0, dp(8), 0);
+    TextView app = new TextView(this);
+    app.setText("HDR Bridge");
+    app.setTextColor(Color.argb(165, 255, 255, 255));
+    app.setTextSize(11);
+    topTitlesBox.addView(app);
+    titleView = new TextView(this);
+    titleView.setText(sourceName.isEmpty() ? UiStrings.get(this, "Edit") : sourceName);
+    titleView.setTextColor(Color.WHITE);
+    titleView.setTextSize(14);
+    titleView.setSingleLine(true);
+    titleView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+    topTitlesBox.addView(titleView);
+
+    frameTopBtn = circleBtn("▢", v -> {
+      if (exportDraft.format == 6) return;
+      photoFrame = !photoFrame;
+      exportDraft.photoFrame = photoFrame;
+      v.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+      pushLuma();
+    });
+    frameTopBtn.setTag("frame_top_btn");
+    frameTopBtn.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+
+    histToggleBtn = circleBtn("ılı", v -> {
+      showHistogram = !showHistogram;
+      histogramView.animate().setListener(null).cancel();
+      if (showHistogram) {
+        updateHistogramPlacement();
+        histogramView.setAlpha(1f);
+        histogramView.setVisibility(View.VISIBLE);
+        histogramView.bringToFront();
+        pushLuma();
+      } else {
+        histogramView.setVisibility(View.GONE);
+      }
+      histToggleBtn.setBackground(pill(showHistogram ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    });
+
+    exportBtnTop = new Button(this);
+    exportBtnTop.setText(UiStrings.get(this, "Export"));
+    exportBtnTop.setAllCaps(false);
+    exportBtnTop.setTextSize(13);
+    exportBtnTop.setTextColor(Color.rgb(25, 20, 18));
+    exportBtnTop.setBackground(pill(Color.rgb(235, 200, 190), 20));
+    exportBtnTop.setPadding(dp(16), 0, dp(16), 0);
+    exportBtnTop.setOnClickListener(v -> openExportOverlay());
+    return bar;
+  }
+
+  private LinearLayout buildBottomPanel() {
+    LinearLayout panel = new LinearLayout(this);
+    panel.setOrientation(LinearLayout.VERTICAL);
+    panel.setBackgroundColor(Color.argb(196, 14, 16, 20));
+    panel.setPadding(dp(14), dp(8), dp(14), dp(14));
+
+    LinearLayout valRow = new LinearLayout(this);
+    valRow.setOrientation(LinearLayout.HORIZONTAL);
+    valRow.setGravity(Gravity.CENTER);
+    valueReadout = new TextView(this);
+    valueReadout.setTextColor(Color.WHITE);
+    valueReadout.setTextSize(14);
+    valRow.addView(valueReadout);
+
+    modeToggleBtn = new Button(this);
+    modeToggleBtn.setAllCaps(false);
+    modeToggleBtn.setTextSize(11);
+    modeToggleBtn.setTextColor(Color.rgb(235, 205, 195));
+    modeToggleBtn.setBackground(pill(Color.rgb(44, 42, 46), 12));
+    modeToggleBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
+    modeToggleBtn.setMinHeight(0);
+    modeToggleBtn.setMinimumHeight(0);
+    modeToggleBtn.setOnClickListener(v -> {
+      sliderIsMult = !sliderIsMult;
+      configureRulerForActiveTool();
+    });
+    LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-2, dp(24));
+    mlp.setMarginStart(dp(10));
+    valRow.addView(modeToggleBtn, mlp);
+    panel.addView(valRow, new LinearLayout.LayoutParams(-1, -2));
+
+    LinearLayout sliderRow = new LinearLayout(this);
+    sliderRow.setOrientation(LinearLayout.HORIZONTAL);
+    sliderRow.setGravity(Gravity.CENTER_VERTICAL);
+    LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(-1, dp(46));
+    srlp.setMargins(0, dp(6), 0, dp(10));
+
+    LinearLayout capsule = new LinearLayout(this);
+    capsule.setOrientation(LinearLayout.HORIZONTAL);
+    capsule.setGravity(Gravity.CENTER_VERTICAL);
+    capsule.setBackground(pill(Color.rgb(34, 34, 38), 23));
+    capsule.setPadding(dp(6), 0, dp(6), 0);
+
+    Button prevBtn = arrowBtn("‹", v -> ruler.stepPrev());
+    capsule.addView(prevBtn, new LinearLayout.LayoutParams(dp(34), dp(38)));
+    ruler = new RulerSliderView(this);
+    ruler.setListener(this::onRulerChanged);
+    capsule.addView(ruler, new LinearLayout.LayoutParams(0, dp(40), 1));
+    Button nextBtn = arrowBtn("›", v -> ruler.stepNext());
+    capsule.addView(nextBtn, new LinearLayout.LayoutParams(dp(34), dp(38)));
+    sliderRow.addView(capsule, new LinearLayout.LayoutParams(0, dp(46), 1));
+
+    Button resetItem = circleBtn("↺", v -> resetActiveTool());
+    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(38), dp(38));
+    rlp.setMarginStart(dp(8));
+    sliderRow.addView(resetItem, rlp);
+    panel.addView(sliderRow, srlp);
+
+    LinearLayout toolRow = new LinearLayout(this);
+    toolRow.setOrientation(LinearLayout.HORIZONTAL);
+    toolRow.setBaselineAligned(false);
+    toolRow.setGravity(Gravity.CENTER_VERTICAL);
+
+    resetAllBtn = toolIconBtn("↺", UiStrings.get(this, "Reset all"), -1);
+    resetAllBtn.setOnClickListener(v -> resetAllTools());
+    toolRow.addView(resetAllBtn, new LinearLayout.LayoutParams(0, -2, 1));
+
+    View div = new View(this);
+    div.setBackgroundColor(Color.argb(60, 255, 255, 255));
+    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(1), dp(26));
+    dlp.setMargins(dp(4), 0, dp(4), 0);
+    toolRow.addView(div, dlp);
+
+    String[] icons = {"☀", "◐", "◔"};
+    String[] labels = {
+        UiStrings.get(this, "Brightness"),
+        UiStrings.get(this, "Midtone Follow"),
+        UiStrings.get(this, "Color Boost"),
+    };
+    for (int i = 0; i < 3; i++) {
+      final int idx = i;
+      LinearLayout b = toolIconBtn(icons[i], labels[i], i);
+      b.setOnClickListener(v -> {
+        activeTool = idx;
+        configureRulerForActiveTool();
+      });
+      toolBtns[i] = b;
+      toolRow.addView(b, new LinearLayout.LayoutParams(0, -2, 1));
+    }
+    panel.addView(toolRow);
+
+    TextView hint = new TextView(this);
+    hint.setText(UiStrings.get(this, "Hold image to compare original"));
+    hint.setTextColor(Color.argb(130, 255, 255, 255));
+    hint.setTextSize(11);
+    hint.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams hntLp = new LinearLayout.LayoutParams(-1, -2);
+    hntLp.topMargin = dp(8);
+    panel.addView(hint, hntLp);
+
+    configureRulerForActiveTool();
+    return panel;
+  }
+
+  private Button circleBtn(String glyph, View.OnClickListener click) {
+    Button b = new Button(this);
+    b.setText(glyph);
+    b.setTextColor(Color.WHITE);
+    b.setTextSize(16);
+    b.setAllCaps(false);
+    b.setBackground(pill(Color.rgb(42, 44, 50), 20));
+    b.setPadding(0, 0, 0, 0);
+    b.setMinWidth(0); b.setMinimumWidth(0);
+    b.setMinHeight(0); b.setMinimumHeight(0);
+    b.setOnClickListener(click);
+    return b;
+  }
+
+  private Button arrowBtn(String glyph, View.OnClickListener click) {
+    Button b = new Button(this);
+    b.setText(glyph);
+    b.setTextColor(Color.rgb(235, 200, 190));
+    b.setTextSize(22);
+    b.setAllCaps(false);
+    b.setBackgroundColor(Color.TRANSPARENT);
+    b.setPadding(0, 0, 0, 0);
+    b.setMinWidth(0); b.setMinimumWidth(0);
+    b.setOnClickListener(click);
+    return b;
+  }
+
+  private LinearLayout toolIconBtn(String icon, String label, int idx) {
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+    box.setBackground(pill(Color.TRANSPARENT, 16));
+    box.setPadding(dp(4), dp(7), dp(4), dp(7));
+    box.setClickable(true);
+    box.setFocusable(true);
+
+    TextView iv = new TextView(this);
+    iv.setText(icon);
+    iv.setTextSize(14);
+    iv.setTextColor(Color.WHITE);
+    iv.setGravity(Gravity.CENTER);
+    iv.setIncludeFontPadding(false);
+    box.addView(iv, new LinearLayout.LayoutParams(-1, dp(20)));
+
+    TextView lv = new TextView(this);
+    lv.setText(label);
+    lv.setTextSize(11);
+    lv.setTextColor(Color.WHITE);
+    lv.setGravity(Gravity.CENTER);
+    lv.setIncludeFontPadding(false);
+    lv.setLineSpacing(dp(1), 1f);
+    lv.setMaxLines(2);
+    LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-1, -2);
+    llp.topMargin = dp(2);
+    box.addView(lv, llp);
+
+    if (idx < 0) {
+      resetAllIcon = iv;
+      resetAllLabel = lv;
+    } else {
+      toolIcons[idx] = iv;
+      toolLabels[idx] = lv;
+    }
+    return box;
+  }
+
+  private float[] activeRectFor(int vw, int vh, boolean withChrome) {
+    if (!withChrome) return new float[]{0f, 0f, vw, vh};
+    if (landscapeUi) {
+      float rightInset = rightPanelWidth();
+      return new float[]{0f, 0f, Math.max(1f, vw - rightInset), vh};
+    }
+    float topInset = measureBarHeight(topBar, 76);
+    float botInset = measureBarHeight(bottomPanel, 180);
+    return new float[]{0f, topInset, vw, Math.max(topInset + 1f, vh - botInset)};
+  }
+
+  private float[] computeFitTarget(boolean withChrome) {
+    if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) {
+      return new float[]{scale, x, y};
+    }
+    float[] r = activeRectFor(width, height, withChrome);
+    float availW = Math.max(1f, r[2] - r[0]);
+    float availH = Math.max(1f, r[3] - r[1]);
+    float s = Math.min(availW / imageWidth, availH / imageHeight);
+    float tx = r[0] + (availW - imageWidth * s) * 0.5f;
+    float ty = r[1] + (availH - imageHeight * s) * 0.5f;
+    return new float[]{s, tx, ty};
+  }
+
+  private boolean cancelImageAnimations() {
+    boolean hadRunningFit = fitAnim != null && fitAnim.isRunning();
+    if (fitAnim != null) { fitAnim.cancel(); fitAnim = null; }
+    if (bounceAnim != null) { bounceAnim.cancel(); bounceAnim = null; }
+    if (zoomAnim != null) { zoomAnim.cancel(); zoomAnim = null; }
+    return hadRunningFit;
+  }
+
+  private void snapInterruptedFitToTarget() {
+    if (!cancelImageAnimations()) return;
+    topBar.animate().setListener(null).cancel();
+    bottomPanel.animate().setListener(null).cancel();
+    rightPanel.animate().withEndAction(null).setListener(null).cancel();
+    histogramView.animate().setListener(null).cancel();
+    if (landscapeUi) {
+      rightSlot.setVisibility(chromeVisible ? View.VISIBLE : View.INVISIBLE);
+      rightPanel.setVisibility(View.VISIBLE);
+      rightPanel.setAlpha(1f);
+      rightPanel.setTranslationX(chromeVisible ? 0f : rightPanelWidth());
+    } else {
+      topBar.setVisibility(chromeVisible ? View.VISIBLE : View.GONE);
+      topBar.setAlpha(chromeVisible ? 1f : 0f);
+      topBar.setTranslationY(0f);
+      bottomPanel.setVisibility(chromeVisible ? View.VISIBLE : View.GONE);
+      bottomPanel.setAlpha(chromeVisible ? 1f : 0f);
+      bottomPanel.setTranslationY(0f);
+    }
+    histogramView.setVisibility(chromeVisible && showHistogram ? View.VISIBLE : View.GONE);
+    histogramView.setAlpha(chromeVisible && showHistogram ? 1f : 0f);
+    synchronized (lock) {
+      if (isFit && width > 0 && height > 0 && imageWidth > 0 && imageHeight > 0) {
+        float[] t = computeFitTarget(chromeVisible);
+        scale = t[0]; x = t[1]; y = t[2];
+      }
+    }
+    requestRender();
+  }
+
+  private void applyChromeVisibilityImmediate() {
+    topBar.animate().setListener(null).cancel();
+    bottomPanel.animate().setListener(null).cancel();
+    rightPanel.animate().withEndAction(null).setListener(null).cancel();
+    histogramView.animate().setListener(null).cancel();
+    cancelImageAnimations();
+    if (landscapeUi) {
+      rightSlot.setVisibility(chromeVisible ? View.VISIBLE : View.INVISIBLE);
+      rightPanel.setVisibility(View.VISIBLE);
+      rightPanel.setAlpha(1f);
+      rightPanel.setTranslationX(chromeVisible ? 0f : rightPanelWidth());
+    } else {
+      topBar.setVisibility(chromeVisible ? View.VISIBLE : View.GONE);
+      topBar.setAlpha(chromeVisible ? 1f : 0f);
+      topBar.setTranslationY(0f);
+      bottomPanel.setVisibility(chromeVisible ? View.VISIBLE : View.GONE);
+      bottomPanel.setAlpha(chromeVisible ? 1f : 0f);
+      bottomPanel.setTranslationY(0f);
+    }
+    updateHistogramPlacement();
+    histogramView.setVisibility(chromeVisible && showHistogram ? View.VISIBLE : View.GONE);
+    histogramView.setAlpha(chromeVisible && showHistogram ? 1f : 0f);
+    if (frameTopBtn != null) frameTopBtn.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    if (chromeVisible) {
+      if (landscapeUi) rightSlot.bringToFront();
+      else { topBar.bringToFront(); bottomPanel.bringToFront(); }
+      if (showHistogram) histogramView.bringToFront();
+    }
+    if (exportOverlay != null && exportOverlay.getVisibility() == View.VISIBLE) exportOverlay.bringToFront();
+    synchronized (lock) {
+      if (isFit && width > 0 && height > 0 && imageWidth > 0 && imageHeight > 0) {
+        float[] t = computeFitTarget(chromeVisible);
+        scale = t[0]; x = t[1]; y = t[2];
+      }
+    }
+    requestRender();
+  }
+
+  private int measureBarHeight(View v, int fallbackDp) {
+    if (v == null) return dp(fallbackDp);
+    if (v.getHeight() > 0) return v.getHeight();
+    int wSpec = View.MeasureSpec.makeMeasureSpec(Math.max(width, getResources().getDisplayMetrics().widthPixels), View.MeasureSpec.EXACTLY);
+    int hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+    v.measure(wSpec, hSpec);
+    return v.getMeasuredHeight() > 0 ? v.getMeasuredHeight() : dp(fallbackDp);
+  }
+
+  private void applyChromeVisibility() {
+    final boolean land = landscapeUi;
+    float topH = land ? 0f : measureBarHeight(topBar, 76);
+    float botH = land ? 0f : measureBarHeight(bottomPanel, 180);
+    float rightW = land ? rightPanelWidth() : 0f;
+    topBar.animate().setListener(null).cancel();
+    bottomPanel.animate().setListener(null).cancel();
+    rightPanel.animate().withEndAction(null).setListener(null).cancel();
+    histogramView.animate().setListener(null).cancel();
+    cancelImageAnimations();
+
+    final boolean showing = chromeVisible;
+    final float topStartY = showing ? (topBar.getVisibility() == View.VISIBLE ? topBar.getTranslationY() : -topH) : topBar.getTranslationY();
+    final float topEndY = showing ? 0f : -topH;
+    final float botStartY = showing ? (bottomPanel.getVisibility() == View.VISIBLE ? bottomPanel.getTranslationY() : botH) : bottomPanel.getTranslationY();
+    final float botEndY = showing ? 0f : botH;
+    final float rightStartX = showing ? (rightSlot.getVisibility() == View.VISIBLE ? rightPanel.getTranslationX() : rightW) : rightPanel.getTranslationX();
+    final float rightEndX = showing ? 0f : rightW;
+    final View alphaRef = land ? rightPanel : topBar;
+    final float barStartA = showing ? (alphaRef.getVisibility() == View.VISIBLE ? alphaRef.getAlpha() : 0f) : alphaRef.getAlpha();
+    final float barEndA = showing ? 1f : 0f;
+    final boolean histActive = showHistogram;
+    final float histStartA = histogramView.getVisibility() == View.VISIBLE ? histogramView.getAlpha() : 0f;
+    final float histEndA = (showing && histActive) ? 1f : 0f;
+
+    if (showing) {
+      updateHistogramPlacement();
+      if (land) {
+        rightSlot.setVisibility(View.VISIBLE);
+        rightSlot.bringToFront();
+        rightPanel.setAlpha(1f);
+        rightPanel.setTranslationX(rightStartX);
+        rightPanel.setVisibility(View.VISIBLE);
+      } else {
+        topBar.setAlpha(barStartA);
+        topBar.setTranslationY(topStartY);
+        bottomPanel.setAlpha(barStartA);
+        bottomPanel.setTranslationY(botStartY);
+        topBar.setVisibility(View.VISIBLE);
+        bottomPanel.setVisibility(View.VISIBLE);
+        topBar.bringToFront();
+        bottomPanel.bringToFront();
+      }
+      if (histActive) {
+        histogramView.setAlpha(histStartA);
+        histogramView.setVisibility(View.VISIBLE);
+        histogramView.bringToFront();
+      }
+      if (windowRoot != null) {
+        windowRoot.requestLayout();
+        windowRoot.invalidate();
+      }
+    }
+
+    final boolean hasImg;
+    final float s0, x0, y0;
+    float s1, x1, y1;
+    boolean moveImg = false;
+    synchronized (lock) {
+      hasImg = width > 0 && height > 0 && imageWidth > 0 && imageHeight > 0;
+      s0 = scale; x0 = x; y0 = y;
+      s1 = s0; x1 = x0; y1 = y0;
+      if (hasImg) {
+        float drawW = imageWidth * s0, drawH = imageHeight * s0;
+        if (isFit) {
+          float[] t = computeFitTarget(showing);
+          s1 = t[0]; x1 = t[1]; y1 = t[2];
+          moveImg = true;
+        } else {
+          boolean gapX = (x0 > 0.5f) || (x0 + drawW < width - 0.5f);
+          boolean gapY = (y0 > 0.5f) || (y0 + drawH < height - 0.5f);
+          if (showing) {
+            float[] eRect = activeRectFor(width, height, true);
+            float eW = Math.max(1f, eRect[2] - eRect[0]);
+            float eH = Math.max(1f, eRect[3] - eRect[1]);
+            float[] t = clampedXYForScale(x0, y0, s0, true);
+            if (gapX && drawW <= eW + 0.5f) { x1 = t[0]; moveImg = true; }
+            if (gapY && drawH <= eH + 0.5f) { y1 = t[1]; moveImg = true; }
+          } else {
+            float[] t = clampedXYForScale(x0, y0, s0, false);
+            if (gapX) { x1 = t[0]; moveImg = true; }
+            if (gapY) { y1 = t[1]; moveImg = true; }
+          }
+        }
+      }
+    }
+    final float fs1 = s1, fx1 = x1, fy1 = y1;
+    final boolean doMoveImg = moveImg && (Math.abs(fs1 - s0) > 1e-4f || Math.abs(fx1 - x0) > 0.5f || Math.abs(fy1 - y0) > 0.5f);
+
+    // NOTE: On HDR SurfaceView + Skia Vulkan (MIUI/HyperOS), animating translationX/alpha alone on
+    // rightPanel does NOT trigger a compositor frame until a View invalidates its canvas. Keep
+    // rightPanel INVISIBLE when hidden (zero layout stall) and force a full windowRoot invalidate
+    // on every ValueAnimator frame so the slide/fade runs smoothly at display refresh rate.
+    fitAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+    fitAnim.setDuration(220);
+    fitAnim.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
+    fitAnim.addUpdateListener(a -> {
+      float f = (float) a.getAnimatedValue();
+      if (land) {
+        float tx = rightStartX + (rightEndX - rightStartX) * f;
+        rightPanel.setTranslationX(tx);
+        rightPanel.setAlpha(1f);
+        rightPanel.invalidate();
+        rightSlot.invalidate();
+        if (windowRoot != null) windowRoot.invalidate();
+      } else {
+        topBar.setTranslationY(topStartY + (topEndY - topStartY) * f);
+        topBar.setAlpha(barStartA + (barEndA - barStartA) * f);
+        bottomPanel.setTranslationY(botStartY + (botEndY - botStartY) * f);
+        bottomPanel.setAlpha(barStartA + (barEndA - barStartA) * f);
+      }
+      if (histActive || histogramView.getVisibility() == View.VISIBLE) {
+        histogramView.setAlpha(histStartA + (histEndA - histStartA) * f);
+      }
+      if (doMoveImg) {
+        synchronized (lock) {
+          scale = s0 + (fs1 - s0) * f;
+          x = x0 + (fx1 - x0) * f;
+          y = y0 + (fy1 - y0) * f;
+        }
+        requestRender();
+      }
+    });
+    fitAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+      private boolean cancelled = false;
+      @Override public void onAnimationCancel(android.animation.Animator animation) {
+        cancelled = true;
+      }
+      @Override public void onAnimationEnd(android.animation.Animator animation) {
+        if (fitAnim == animation) fitAnim = null;
+        if (cancelled) return;
+        if (land) {
+          rightPanel.setTranslationX(showing ? 0f : rightW);
+          rightPanel.setAlpha(1f);
+          rightSlot.setVisibility(showing ? View.VISIBLE : View.INVISIBLE);
+          rightSlot.invalidate();
+          if (windowRoot != null) windowRoot.invalidate();
+        } else {
+          topBar.setTranslationY(showing ? 0f : -topH);
+          topBar.setAlpha(showing ? 1f : 0f);
+          topBar.setVisibility(showing ? View.VISIBLE : View.GONE);
+          bottomPanel.setTranslationY(showing ? 0f : botH);
+          bottomPanel.setAlpha(showing ? 1f : 0f);
+          bottomPanel.setVisibility(showing ? View.VISIBLE : View.GONE);
+        }
+        if (!showing && !chromeVisible) {
+          histogramView.setVisibility(View.GONE);
+        } else if (showing && chromeVisible && !showHistogram) {
+          histogramView.setVisibility(View.GONE);
+        } else if (showing && chromeVisible && showHistogram) {
+          histogramView.setAlpha(1f);
+          histogramView.setVisibility(View.VISIBLE);
+        }
+      }
+    });
+    fitAnim.start();
+
+    if (frameTopBtn != null) frameTopBtn.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    if (histToggleBtn != null) histToggleBtn.setBackground(pill(showHistogram ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    if (showing && showHistogram) {
+      histogramView.bringToFront();
+      pushLuma();
+    }
+  }
+
+  private double refPeakNits() { return isSdr ? 203.0 : referenceNits; }
+  private double effectiveTargetNits() {
+    if (exportDraft.format == 6 || refPeakNits() <= 0.0) return refPeakNits();
+    double ref = refPeakNits();
+    if ("nits".equals(lumaMode)) return Math.max(0.0, Math.min(10000.0, lumaTargetNits));
+    if ("mult".equals(lumaMode)) return Math.max(0.0, Math.min(10000.0, ref * lumaMult));
+    return ref;
+  }
+
+  private void configureRulerForActiveTool() {
+    syncing = true;
+    for (int i = 0; i < 3; i++) {
+      if (toolBtns[i] == null) continue;
+      boolean sel = (i == activeTool);
+      toolBtns[i].setBackground(pill(sel ? Color.rgb(230, 195, 185) : Color.TRANSPARENT, 16));
+      int fg = sel ? Color.rgb(26, 20, 18) : Color.WHITE;
+      if (toolIcons[i] != null) toolIcons[i].setTextColor(fg);
+      if (toolLabels[i] != null) toolLabels[i].setTextColor(fg);
+    }
+    modeToggleBtn.setVisibility(activeTool == 0 ? View.VISIBLE : View.GONE);
+    double ref = refPeakNits();
+    double tgt = effectiveTargetNits();
+    if (activeTool == 0) {
+      if (sliderIsMult) {
+        ruler.configure(0.25, 8.00, 0.25, 1.00, ref > 0.0 ? tgt / ref : 1.0);
+        modeToggleBtn.setText("× ⇄ nit");
+      } else {
+        ruler.configure(0.0, 4000.0, 100.0, 400.0, tgt);
+        modeToggleBtn.setText("nit ⇄ ×");
+      }
+    } else if (activeTool == 1) {
+      ruler.configure(0.05, 0.95, 0.05, 0.10, lumaBias);
+    } else {
+      ruler.configure(0.0, 100.0, 5.0, 10.0, lumaColorBoost * 100.0);
+    }
+    syncing = false;
+    updateReadout();
+  }
+
+  private void onRulerChanged(double v) {
+    if (syncing || exportDraft.format == 6) return;
+    double ref = refPeakNits();
+    if (activeTool == 0) {
+      if (sliderIsMult) {
+        lumaMode = "mult";
+        lumaMult = v;
+        lumaTargetNits = Math.max(0.0, Math.min(10000.0, ref * v));
+      } else {
+        lumaMode = "nits";
+        lumaTargetNits = v;
+        lumaMult = ref > 0.0 ? Math.max(0.05, Math.min(50.0, v / ref)) : 1.0;
+      }
+    } else if (activeTool == 1) {
+      lumaBias = Math.max(0.05, Math.min(0.95, v));
+    } else {
+      lumaColorBoost = Math.max(0.0, Math.min(1.0, v / 100.0));
+      if ("identity".equals(lumaMode) && lumaColorBoost > 0.0) {
+        lumaMode = "mult";
+        lumaMult = 1.0;
+      }
+    }
+    pushLuma();
+  }
+
+  private void resetActiveTool() {
+    if (activeTool == 0) {
+      lumaMode = "identity";
+      lumaMult = 1.0;
+      lumaTargetNits = refPeakNits();
+    } else if (activeTool == 1) {
+      lumaBias = 0.50;
+    } else {
+      lumaColorBoost = 0.0;
+    }
+    configureRulerForActiveTool();
+    pushLuma();
+  }
+
+  private void resetAllTools() {
+    lumaMode = "identity";
+    lumaMult = 1.0;
+    lumaTargetNits = refPeakNits();
+    lumaBias = 0.50;
+    lumaColorBoost = 0.0;
+    configureRulerForActiveTool();
+    pushLuma();
+  }
+
+  private void updateReadout() {
+    if (exportDraft.format == 6) {
+      valueReadout.setText(UiStrings.get(this, "Extract Gain Map"));
+      histogramView.setParams(refPeakNits(), refPeakNits(), lumaBias, true);
+      return;
+    }
+    double ref = refPeakNits();
+    double tgt = effectiveTargetNits();
+    double mult = ref > 0.0 ? tgt / ref : 1.0;
+    if (activeTool == 0) {
+      String nits = String.format(Locale.ROOT, tgt > 0.0 && tgt < 1.0 ? "%.3g" : "%.0f", tgt);
+      valueReadout.setText(sliderIsMult
+          ? String.format(Locale.ROOT, "%.2f×  (%s nit)", mult, nits)
+          : String.format(Locale.ROOT, "%s nit  (%.2f×)", nits, mult));
+    } else if (activeTool == 1) {
+      valueReadout.setText(String.format(Locale.ROOT, "%.2f", lumaBias));
+    } else {
+      String hint = lumaColorBoost > 0.0 && tgt <= ref
+          ? "  " + UiStrings.get(this, "Only applies when brightening") : "";
+      valueReadout.setText(Math.round(lumaColorBoost * 100.0) + "%" + hint);
+    }
+    histogramView.setParams(ref, tgt, lumaBias, comparingOriginal || "identity".equals(lumaMode));
+  }
+
+  private void ensureFrameAssetsExtracted() {
+    if (frameAssetsReady) return;
+    frameAssetsReady = true;
+    try {
+      File font = new File(getFilesDir(), "Roboto-Bold.ttf");
+      if (!font.exists()) {
+        try (InputStream in = getAssets().open("fonts/Roboto-Bold.ttf");
+             FileOutputStream out = new FileOutputStream(font)) {
+          byte[] buf = new byte[16384]; int n;
+          while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+        }
+      }
+      frameFontPath = font.getAbsolutePath();
+      File logoDir = new File(getFilesDir(), "frame-logos");
+      if (!logoDir.exists()) logoDir.mkdirs();
+      String[] logos = getAssets().list("frame-logos");
+      if (logos != null) {
+        for (String name : logos) {
+          if (!name.endsWith(".svg")) continue;
+          File dst = new File(logoDir, name);
+          if (!dst.exists()) {
+            try (InputStream in = getAssets().open("frame-logos/" + name);
+                 FileOutputStream out = new FileOutputStream(dst)) {
+              byte[] buf = new byte[8192]; int n;
+              while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            }
+          }
+        }
+      }
+      frameLogoDir = logoDir.getAbsolutePath();
+    } catch (Exception ignored) {}
+  }
+
+  private void pushLuma() {
+    boolean editable = exportDraft.format != 6;
+    if (frameTopBtn != null) frameTopBtn.setEnabled(editable);
+    if (modeToggleBtn != null) modeToggleBtn.setEnabled(editable);
+    if (resetAllBtn != null) resetAllBtn.setEnabled(editable);
+    for (View tool : toolBtns) if (tool != null) tool.setEnabled(editable);
+    if (ruler != null) ruler.setEnabled(editable);
+    int mode = !editable ? 0 : "nits".equals(lumaMode) ? 1 : "mult".equals(lumaMode) ? 2 : 0;
+    float tgt = (float) effectiveTargetNits();
+    long session;
+    synchronized (lock) { session = nativeSession; }
+    if (session != 0) {
+      if (photoFrame) {
+        ensureFrameAssetsExtracted();
+        NativeBridge.previewSetFrameAssets(session, frameFontPath, frameLogoDir);
+      }
+      NativeBridge.previewSetLuma(session, mode, tgt, (float) lumaMult,
+          (float) lumaBias, (float) lumaColorBoost, comparingOriginal ? 1 : 0);
+      NativeBridge.previewSetFrame(session, editable && photoFrame && !comparingOriginal ? 1 : 0);
+      int[] live = NativeBridge.previewHistogramLive(session, comparingOriginal ? 1 : 0);
+      if (live != null) histogramView.setLiveHistogram(live);
+      float effectiveTargetRatio = comparingOriginal || mode == 0 ? 1f : tgt / 203f;
+      peak = Math.max(1f, Math.min(16f, Math.max(basePeak, effectiveTargetRatio)));
+      int curMode;
+      boolean isAttached;
+      float prevHeadroom;
+      synchronized (lock) { isAttached = attached; curMode = attachMode; prevHeadroom = lastAppliedHeadroom; }
+      if (isAttached && Math.abs(peak - prevHeadroom) > 0.01f) {
+        applyHeadroom(curMode);
+      }
+      requestRender();
+    }
+    View ft = topBar != null ? topBar.findViewWithTag("frame_top_btn") : null;
+    if (ft != null) ft.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    updateReadout();
+  }
+
+  private String snapshotEditor() throws org.json.JSONException {
+    exportDraft.photoFrame = photoFrame && exportDraft.format != 6;
+    exportDraft.lumaMode = exportDraft.format == 6 ? "identity" : lumaMode;
+    exportDraft.lumaTargetNits = lumaTargetNits;
+    exportDraft.lumaMultiplier = lumaMult;
+    exportDraft.lumaMidtoneFollow = lumaBias;
+    exportDraft.lumaColorBoost = lumaColorBoost;
+    return exportDraft.save().toString();
+  }
+
+  @Override protected void onSaveInstanceState(Bundle state) {
+    try { state.putString("editor_options", snapshotEditor()); }
+    catch (org.json.JSONException ignored) {}
+    super.onSaveInstanceState(state);
+  }
+
+  private void queueEditor(Uri selectedTree) throws org.json.JSONException {
+    if (!exportDraft.validSuffix()) {
+      android.widget.Toast.makeText(this, UiStrings.get(this, "Suffix contains an invalid character"),
+          android.widget.Toast.LENGTH_SHORT).show();
+      return;
+    }
+    if (editingTaskIndex < 0 && selectedTree == null &&
+        getSharedPreferences(Options.PREFERENCES, 0).getString("folder", "").isEmpty()) {
+      startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+          .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION |
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION), PICK_OUTPUT);
+      return; // Cancellation leaves this editor and its draft open.
+    }
+    Intent res = new Intent().setData(getIntent().getData())
+        .putExtra("options_json", snapshotEditor())
+        .putExtra("editing_task_index", editingTaskIndex)
+        .putExtra("source_name", sourceName)
+        .putExtra("action_queue", true);
+    if (selectedTree != null) res.putExtra("output_tree", selectedTree.toString());
+    setResult(RESULT_OK, res);
+    finish();
+  }
+
+  @Override protected void onActivityResult(int request, int result, Intent data) {
+    super.onActivityResult(request, result, data);
+    if (request != PICK_OUTPUT || result != RESULT_OK || data == null || data.getData() == null) return;
+    try {
+      int access = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+      if ((data.getFlags() & access) != access) throw new SecurityException("Folder needs read and write access");
+      getContentResolver().takePersistableUriPermission(data.getData(), access);
+      queueEditor(data.getData());
+    } catch (Exception e) {
+      android.widget.Toast.makeText(this, AppModel.message(e), android.widget.Toast.LENGTH_LONG).show();
+    }
+  }
+
+  private void openExportOverlay() {
+    final boolean land = landscapeUi;
+    exportOverlay.removeAllViews();
+    LinearLayout root = new LinearLayout(this);
+    root.setOrientation(LinearLayout.VERTICAL);
+    root.setPadding(dp(20), dp(land ? 16 : 36), dp(20), dp(land ? 14 : 18));
+
+    TextView heading = new TextView(this);
+    heading.setText(UiStrings.get(this, "Export"));
+    heading.setTextColor(Color.WHITE);
+    heading.setTextSize(land ? 18 : 20);
+    root.addView(heading);
+
+    LinearLayout formTop = new LinearLayout(this);
+    formTop.setOrientation(LinearLayout.VERTICAL);
+    LinearLayout formBottom = new LinearLayout(this);
+    formBottom.setOrientation(LinearLayout.VERTICAL);
+
+    LinearLayout footer = new LinearLayout(this);
+    footer.setOrientation(LinearLayout.HORIZONTAL);
+    Button backBtn = new Button(this);
+    backBtn.setText(UiStrings.get(this, "Back"));
+    backBtn.setAllCaps(false);
+    backBtn.setTextColor(Color.WHITE);
+    backBtn.setBackground(pill(Color.rgb(44, 46, 54), 20));
+    backBtn.setOnClickListener(v -> exportOverlay.setVisibility(View.GONE));
+    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(land ? 38 : 42), 1);
+    blp.setMarginEnd(dp(8));
+    footer.addView(backBtn, blp);
+
+    Button queueBtn = new Button(this);
+    queueBtn.setText(UiStrings.get(this, editingTaskIndex >= 0 ? "Update" : "Queue"));
+    queueBtn.setAllCaps(false);
+    queueBtn.setTextColor(Color.rgb(25, 20, 18));
+    queueBtn.setBackground(pill(Color.rgb(235, 200, 190), 20));
+    queueBtn.setOnClickListener(v -> {
+      try {
+        queueEditor(null);
+      } catch (Exception e) {
+        android.widget.Toast.makeText(this, AppModel.message(e), android.widget.Toast.LENGTH_LONG).show();
+      }
+    });
+    footer.addView(queueBtn, new LinearLayout.LayoutParams(0, dp(land ? 38 : 42), 1));
+
+    if (land) {
+      LinearLayout cols = new LinearLayout(this);
+      cols.setOrientation(LinearLayout.HORIZONTAL);
+      LinearLayout.LayoutParams colsLp = new LinearLayout.LayoutParams(-1, 0, 1);
+      colsLp.topMargin = dp(6);
+      root.addView(cols, colsLp);
+
+      ScrollView leftScroll = new ScrollView(this);
+      leftScroll.addView(formTop);
+      LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(0, -1, 1);
+      lslp.setMarginEnd(dp(16));
+      cols.addView(leftScroll, lslp);
+
+      LinearLayout rightCol = new LinearLayout(this);
+      rightCol.setOrientation(LinearLayout.VERTICAL);
+      ScrollView rightScroll = new ScrollView(this);
+      rightScroll.addView(formBottom);
+      rightCol.addView(rightScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+      LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-1, -2);
+      flp.topMargin = dp(8);
+      rightCol.addView(footer, flp);
+      cols.addView(rightCol, new LinearLayout.LayoutParams(0, -1, 1));
+    } else {
+      ScrollView scroll = new ScrollView(this);
+      LinearLayout form = new LinearLayout(this);
+      form.setOrientation(LinearLayout.VERTICAL);
+      form.setPadding(0, dp(10), 0, dp(10));
+      form.addView(formTop);
+      form.addView(formBottom);
+      scroll.addView(form);
+      root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+      root.addView(footer);
+    }
+
+    exportDraft.photoFrame = photoFrame;
+    final Runnable[] renderForm = new Runnable[1];
+    final boolean[] rebuilding = {false};
+    renderForm[0] = () -> {
+      rebuilding[0] = true;
+      formTop.removeAllViews();
+      formBottom.removeAllViews();
+      int f = exportDraft.format;
+
+      TextView fmtLbl = darkLabel(UiStrings.get(this, "Format"));
+      formTop.addView(fmtLbl);
+      Spinner fmt = darkSpinner(Options.LABELS, f);
+      fmt.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+        @Override public void onNothingSelected(AdapterView<?> p) {}
+        @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+          if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.format) return;
+          Options previous = exportDraft;
+          exportDrafts.put(previous.format, previous);
+          exportDraft = exportDrafts.get(pos);
+          if (exportDraft == null)
+            exportDraft = Options.load(getSharedPreferences(Options.PREFERENCES, 0), pos);
+          exportDraft.useSuffix = previous.useSuffix;
+          exportDraft.carryCustomSuffixFrom(previous);
+          if (pos == 6) photoFrame = false;
+          else if (previous.format == 6) photoFrame = exportDraft.photoFrame;
+          exportDraft.photoFrame = photoFrame;
+          pushLuma();
+          renderForm[0].run();
+        }
+      });
+      formTop.addView(fmt);
+
+      boolean gm = exportDraft.gainmap();
+      if (f == 1 || f == 3 || f == 5) {
+        String[] choices = (f == 3 || f == 5) ? new String[]{"PQ / ST2084", "HLG", "Gain Map"}
+                                              : new String[]{"PQ / ST2084", "HLG"};
+        formTop.addView(darkLabel(UiStrings.get(this, "Transfer / representation")));
+        Spinner tr = darkSpinner(choices, Math.min(exportDraft.transfer, choices.length - 1));
+        tr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          @Override public void onNothingSelected(AdapterView<?> p) {}
+          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.transfer) return;
+            exportDraft.applyTransfer(pos);
+            renderForm[0].run();
+          }
+        });
+        formTop.addView(tr);
+      }
+
+      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5) {
+        String[] labels = f == 0 ? new String[]{"Display P3"}
+            : gm ? new String[]{"Display P3", "Rec.2020"} : new String[]{"Rec.2020", "Display P3"};
+        String[] codes = f == 0 ? new String[]{"p3"}
+            : gm ? new String[]{"p3", "rec2020"} : new String[]{"rec2020", "p3"};
+        formTop.addView(darkLabel(UiStrings.get(this, "Color gamut")));
+        int sel = 0;
+        for (int i = 0; i < codes.length; i++) if (codes[i].equals(exportDraft.gamut)) sel = i;
+        Spinner gam = darkSpinner(labels, sel);
+        gam.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          @Override public void onNothingSelected(AdapterView<?> p) {}
+          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            if (p.getParent() == formTop) exportDraft.setGamut(codes[pos]);
+          }
+        });
+        formTop.addView(gam);
+      }
+
+      if (gm) {
+        formTop.addView(darkLabel(UiStrings.get(this, "Gain map resolution")));
+        int scIdx = exportDraft.scale == 4 ? 0 : exportDraft.scale == 1 ? 2 : 1;
+        Spinner sc = darkSpinner(new String[]{UiStrings.get(this, "Quarter"), UiStrings.get(this, "Half"), UiStrings.get(this, "Full")}, scIdx);
+        sc.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          @Override public void onNothingSelected(AdapterView<?> p) {}
+          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            if (p.getParent() == formTop) exportDraft.scale = new int[]{4, 2, 1}[pos];
+          }
+        });
+        formTop.addView(sc);
+        if (f == 0) {
+          formTop.addView(darkLabel(UiStrings.get(this, "Gain map channels")));
+          Spinner ch = darkSpinner(new String[]{UiStrings.get(this, "Mono"), "RGB"}, exportDraft.channels);
+          ch.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+              if (p.getParent() == formTop) exportDraft.channels = pos;
+            }
+          });
+          formTop.addView(ch);
+        }
+      }
+
+      if (f == 2) {
+        formTop.addView(darkLabel(UiStrings.get(this, "TIFF compression")));
+        int cpCur = exportDraft.compressed ? 0 : 1;
+        Spinner cp = darkSpinner(new String[]{"Deflate", UiStrings.get(this, "None")}, cpCur);
+        cp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          @Override public void onNothingSelected(AdapterView<?> p) {}
+          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            boolean next = (pos == 0);
+            if (p.getParent() != formTop || rebuilding[0] || next == exportDraft.compressed) return;
+            exportDraft.compressed = next;
+            renderForm[0].run();
+          }
+        });
+        formTop.addView(cp);
+      }
+
+      if (f == 6) {
+        formTop.addView(darkLabel(UiStrings.get(this, "Gain map export")));
+        Spinner ex = darkSpinner(new String[]{UiStrings.get(this, "Original"), "PNG", "TIFF", "JPEG"}, exportDraft.extraction);
+        ex.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          @Override public void onNothingSelected(AdapterView<?> p) {}
+          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.extraction) return;
+            exportDraft.extraction = pos;
+            renderForm[0].run();
+          }
+        });
+        formTop.addView(ex);
+      }
+
+      LinearLayout checks = new LinearLayout(this);
+      checks.setOrientation(LinearLayout.HORIZONTAL);
+      checks.setPadding(0, dp(8), 0, dp(4));
+      boolean forcedLossless = f == 1 || f == 2;
+      CheckBox losslessChk = darkCheck(UiStrings.get(this, "Lossless"), forcedLossless || exportDraft.lossless);
+      losslessChk.setEnabled(f == 3 || f == 4);
+      losslessChk.setOnCheckedChangeListener((b, c) -> { exportDraft.lossless = c; renderForm[0].run(); });
+      CheckBox exifChk = darkCheck("EXIF", !photoFrame && f != 6 && exportDraft.exif);
+      exifChk.setEnabled(!photoFrame && f != 6);
+      exifChk.setOnCheckedChangeListener((b, c) -> exportDraft.exif = c);
+      CheckBox xmpChk = darkCheck("XMP", !photoFrame && f != 6 && exportDraft.xmp);
+      xmpChk.setEnabled(!photoFrame && f != 6);
+      xmpChk.setOnCheckedChangeListener((b, c) -> exportDraft.xmp = c);
+      CheckBox frameChk = darkCheck(UiStrings.get(this, "Frame"), f != 6 && photoFrame);
+      frameChk.setEnabled(f != 6);
+      frameChk.setOnCheckedChangeListener((b, c) -> {
+        exportDraft.setFrameFromControls(c, exifChk.isChecked(), xmpChk.isChecked());
+        photoFrame = exportDraft.photoFrame;
+        pushLuma();
+        renderForm[0].run();
+      });
+      checks.addView(losslessChk, new LinearLayout.LayoutParams(0, dp(32), 1));
+      checks.addView(exifChk, new LinearLayout.LayoutParams(0, dp(32), 1));
+      checks.addView(xmpChk, new LinearLayout.LayoutParams(0, dp(32), 1));
+      checks.addView(frameChk, new LinearLayout.LayoutParams(0, dp(32), 1));
+      formBottom.addView(checks);
+
+      if (f != 6 || exportDraft.extraction == 3) {
+        boolean comp = exportDraft.compressionFormat();
+        int maxQ = comp ? 9 : 100;
+        exportDraft.quality = Math.max(1, Math.min(maxQ, exportDraft.quality));
+        TextView qLbl = darkLabel(UiStrings.format(this, comp ? "Compression: %s" : "Quality: %s", exportDraft.quality));
+        formBottom.addView(qLbl);
+        SeekBar qBar = new SeekBar(this);
+        qBar.setMax(maxQ - 1);
+        qBar.setProgress(exportDraft.quality - 1);
+        qBar.setEnabled(!((f == 3 || f == 4) && exportDraft.lossless) && !(f == 2 && !exportDraft.compressed));
+        qBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+          @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+            exportDraft.quality = p + 1;
+            qLbl.setText(UiStrings.format(HdrPreviewActivity.this, comp ? "Compression: %s" : "Quality: %s", p + 1));
+          }
+          @Override public void onStartTrackingTouch(SeekBar s) {}
+          @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        formBottom.addView(qBar);
+      }
+
+      LinearLayout sufRow = new LinearLayout(this);
+      sufRow.setGravity(Gravity.CENTER_VERTICAL);
+      CheckBox sufChk = darkCheck(UiStrings.get(this, "Use suffix"), exportDraft.useSuffix);
+
+      sufRow.addView(sufChk);
+      android.widget.EditText sufEdit = new android.widget.EditText(this);
+      sufEdit.setSingleLine();
+      sufEdit.setTextColor(Color.WHITE);
+      sufEdit.setText(exportDraft.suffix);
+      sufEdit.setEnabled(exportDraft.useSuffix);
+      sufChk.setOnCheckedChangeListener((b, c) -> {
+        exportDraft.useSuffix = c;
+        sufEdit.setEnabled(c);
+      });
+      sufEdit.addTextChangedListener(new android.text.TextWatcher() {
+        @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
+        @Override public void onTextChanged(CharSequence s, int st, int b, int c) {}
+        @Override public void afterTextChanged(android.text.Editable e) { exportDraft.suffix = e.toString(); }
+      });
+      sufRow.addView(sufEdit, new LinearLayout.LayoutParams(0, -2, 1));
+      formBottom.addView(sufRow);
+      formBottom.post(() -> rebuilding[0] = false);
+    };
+    renderForm[0].run();
+
+    exportOverlay.addView(root, new FrameLayout.LayoutParams(-1, -1));
+    exportOverlay.setVisibility(View.VISIBLE);
+    exportOverlay.bringToFront();
+  }
+
+  private TextView darkLabel(String text) {
+    TextView t = new TextView(this);
+    t.setText(text);
+    t.setTextColor(Color.argb(195, 255, 255, 255));
+    t.setTextSize(12);
+    t.setPadding(0, dp(8), 0, dp(2));
+    return t;
+  }
+
+  private Spinner darkSpinner(String[] items, int selection) {
+    Spinner s = new Spinner(this);
+    ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+      @Override public View getView(int pos, View cv, android.view.ViewGroup parent) {
+        TextView tv = (TextView) super.getView(pos, cv, parent);
+        tv.setTextColor(Color.WHITE);
+        tv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        return tv;
+      }
+    };
+    ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+    s.setAdapter(ad);
+    s.setSelection(Math.max(0, Math.min(items.length - 1, selection)));
+    s.setBackgroundColor(Color.rgb(36, 38, 44));
+    return s;
+  }
+
+  private CheckBox darkCheck(String text, boolean checked) {
+    CheckBox c = new CheckBox(this);
+    c.setText(text);
+    c.setTextColor(Color.WHITE);
+    c.setChecked(checked);
+    return c;
+  }
+
+  @Override public void onBackPressed() {
+    if (exportOverlay != null && exportOverlay.getVisibility() == View.VISIBLE) {
+      exportOverlay.setVisibility(View.GONE);
+      return;
+    }
+    super.onBackPressed();
+  }
+
   @Override public void onWindowFocusChanged(boolean hasFocus) {
     super.onWindowFocusChanged(hasFocus);
     if (hasFocus && !closing) hideSystemBars();
@@ -183,6 +1566,26 @@ public final class HdrPreviewActivity extends Activity {
   @Override public void onConfigurationChanged(Configuration newConfig) {
     super.onConfigurationChanged(newConfig);
     if (closing) return;
+    lastConfigWidthPx = newConfig.screenWidthDp > 0 ? dp(newConfig.screenWidthDp) : 0;
+    boolean nowLand = isLandscapeConfig(newConfig);
+    if (nowLand != landscapeUi) {
+      landscapeUi = nowLand;
+      applyChromeOrientation(landscapeUi);
+      applyChromeVisibilityImmediate();
+      if (exportOverlay != null && exportOverlay.getVisibility() == View.VISIBLE) {
+        openExportOverlay();
+      }
+    } else {
+      if (landscapeUi && rightSlot != null) {
+        android.view.ViewGroup.LayoutParams rlp = rightSlot.getLayoutParams();
+        int rw = rightPanelWidth();
+        if (rlp != null && rlp.width != rw) {
+          rlp.width = rw;
+          rightSlot.setLayoutParams(rlp);
+        }
+      }
+      updateHistogramPlacement();
+    }
     hideSystemBars();
     if (Build.VERSION.SDK_INT >= 34) {
       syncDisplayHdrListener();
@@ -200,45 +1603,190 @@ public final class HdrPreviewActivity extends Activity {
     if (Build.VERSION.SDK_INT < 30) return;
     WindowInsetsController controller = getWindow().getInsetsController();
     if (controller == null) return;
-    controller.setSystemBarsBehavior(
-        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+    controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
     controller.hide(WindowInsets.Type.systemBars());
   }
 
   private void setupGestures() {
     ScaleGestureDetector pinch = new ScaleGestureDetector(this,
         new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+          @Override public boolean onScaleBegin(ScaleGestureDetector d) {
+            snapInterruptedFitToTarget();
+            return true;
+          }
           @Override public boolean onScale(ScaleGestureDetector d) {
             float factor = d.getScaleFactor();
             if (factor == 1f) return true;
             synchronized (lock) { zoomLocked(factor, d.getFocusX(), d.getFocusY()); }
-            requestRender(); return true;
+            requestRender();
+            return true;
           }
         });
     GestureDetector gestures = new GestureDetector(this,
         new GestureDetector.SimpleOnGestureListener() {
-          @Override public boolean onDown(MotionEvent e) { return true; }
+          @Override public boolean onDown(MotionEvent e) {
+            // Only cancel rubber-band spring-back on touch-down; let a mid-chrome single tap
+            // reverse smoothly from the current animated position in applyChromeVisibility().
+            if (bounceAnim != null) { bounceAnim.cancel(); bounceAnim = null; }
+            return true;
+          }
+          @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+            chromeVisible = !chromeVisible;
+            applyChromeVisibility();
+            return true;
+          }
           @Override public boolean onDoubleTap(MotionEvent e) {
-            synchronized (lock) {
-              if (!isFit) fitLocked();
-              else zoomLocked(2, e.getX(), e.getY());
-            }
-            requestRender(); return true;
+            snapInterruptedFitToTarget();
+            animateDoubleTapZoom(e.getX(), e.getY());
+            return true;
           }
           @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
-            synchronized (lock) { x -= dx; y -= dy; clampLocked(); }
-            requestRender(); return true;
+            snapInterruptedFitToTarget();
+            synchronized (lock) {
+              float[] bounds = clampedXY(x, y);
+              float rx = Math.abs(x - bounds[0]) > 0.5f ? 0.35f : 1.0f;
+              float ry = Math.abs(y - bounds[1]) > 0.5f ? 0.35f : 1.0f;
+              x -= dx * rx;
+              y -= dy * ry;
+              // Preserve isFit while rubber-banding from Fit so spring-back returns cleanly to Fit mode.
+            }
+            requestRender();
+            return true;
+          }
+          @Override public void onLongPress(MotionEvent e) {
+            snapInterruptedFitToTarget();
+            comparingOriginal = true;
+            pushLuma();
           }
         });
     view.setOnTouchListener((v, event) -> {
       pinch.onTouchEvent(event);
       if (!pinch.isInProgress()) gestures.onTouchEvent(event);
-      if (event.getAction() == MotionEvent.ACTION_UP) v.performClick();
+      int action = event.getActionMasked();
+      if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+        if (comparingOriginal) {
+          comparingOriginal = false;
+          pushLuma();
+        }
+        if (!pinch.isInProgress()) springBackIfOverscrolled();
+        if (action == MotionEvent.ACTION_UP) v.performClick();
+      }
       return true;
     });
   }
+
+  private float[] clampedXY(float cx, float cy) {
+    return clampedXY(cx, cy, chromeVisible);
+  }
+
+  private float[] clampedXY(float cx, float cy, boolean withChrome) {
+    return clampedXYForScale(cx, cy, scale, withChrome);
+  }
+
+  private float[] clampedXYForScale(float cx, float cy, float targetScale, boolean withChrome) {
+    if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) return new float[]{cx, cy};
+    float[] r = activeRectFor(width, height, withChrome);
+    float availW = Math.max(1f, r[2] - r[0]);
+    float availH = Math.max(1f, r[3] - r[1]);
+    float drawW = imageWidth * targetScale, drawH = imageHeight * targetScale;
+    float tx = drawW <= availW ? r[0] + (availW - drawW) * 0.5f
+                               : Math.max(r[2] - drawW, Math.min(r[0], cx));
+    float ty = drawH <= availH ? r[1] + (availH - drawH) * 0.5f
+                               : Math.max(r[3] - drawH, Math.min(r[1], cy));
+    return new float[]{tx, ty};
+  }
+
+  private void springBackIfOverscrolled() {
+    if (zoomAnim != null && zoomAnim.isRunning()) return;
+    float sx, sy, ex, ey;
+    synchronized (lock) {
+      sx = x; sy = y;
+      float[] t = clampedXY(x, y);
+      ex = t[0]; ey = t[1];
+    }
+    if (Math.abs(ex - sx) < 0.5f && Math.abs(ey - sy) < 0.5f) return;
+    if (bounceAnim != null) bounceAnim.cancel();
+    bounceAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+    bounceAnim.setDuration(260);
+    bounceAnim.setInterpolator(new android.view.animation.DecelerateInterpolator(2.2f));
+    bounceAnim.addUpdateListener(a -> {
+      float f = (float) a.getAnimatedValue();
+      synchronized (lock) {
+        x = sx + (ex - sx) * f;
+        y = sy + (ey - sy) * f;
+      }
+      requestRender();
+    });
+    bounceAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+      private boolean cancelled = false;
+      @Override public void onAnimationCancel(android.animation.Animator animation) {
+        cancelled = true;
+      }
+      @Override public void onAnimationEnd(android.animation.Animator animation) {
+        if (bounceAnim == animation) bounceAnim = null;
+        if (cancelled) return;
+        synchronized (lock) {
+          if (width > 0 && height > 0 && imageWidth > 0 && imageHeight > 0) {
+            float[] ft = computeFitTarget(chromeVisible);
+            if (Math.abs(scale - ft[0]) < 1e-3f) {
+              isFit = true;
+            }
+          }
+        }
+      }
+    });
+    bounceAnim.start();
+  }
+
+  private void animateDoubleTapZoom(float fx, float fy) {
+    float ss, sx, sy, es, ex, ey;
+    synchronized (lock) {
+      if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0 || fitScale <= 0f) return;
+      ss = scale; sx = x; sy = y;
+      if (!isFit) {
+        fitScale = Math.min((float) width / imageWidth, (float) height / imageHeight);
+        float[] t = computeFitTarget(chromeVisible);
+        es = t[0]; ex = t[1]; ey = t[2];
+        isFit = true;
+      } else {
+        float maxZoom = Math.max(fitScale * 32f, 4f);
+        es = Math.max(fitScale * .25f, Math.min(maxZoom, ss * 2f));
+        float ratio = es / ss;
+        float[] clamped = clampedXYForScale(fx - (fx - sx) * ratio, fy - (fy - sy) * ratio, es, chromeVisible);
+        ex = clamped[0]; ey = clamped[1];
+        isFit = false;
+      }
+      if (Math.abs(es - ss) < 1e-4f && Math.abs(ex - sx) < 0.5f && Math.abs(ey - sy) < 0.5f) {
+        scale = es; x = ex; y = ey;
+        requestRender();
+        return;
+      }
+    }
+    zoomAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
+    zoomAnim.setDuration(240);
+    zoomAnim.setInterpolator(new android.view.animation.DecelerateInterpolator(2.0f));
+    zoomAnim.addUpdateListener(a -> {
+      float f = (float) a.getAnimatedValue();
+      synchronized (lock) {
+        // Affine interpolation in scale/x/y keeps the tapped focal point drift-free.
+        scale = ss + (es - ss) * f;
+        x = sx + (ex - sx) * f;
+        y = sy + (ey - sy) * f;
+      }
+      requestRender();
+    });
+    zoomAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+      @Override public void onAnimationEnd(android.animation.Animator animation) {
+        if (zoomAnim == animation) zoomAnim = null;
+      }
+    });
+    zoomAnim.start();
+  }
+
   private void zoomLocked(float factor, float fx, float fy) {
     if (imageWidth <= 0 || fitScale <= 0) return;
+    if (fitAnim != null) fitAnim.cancel();
+    if (zoomAnim != null) { zoomAnim.cancel(); zoomAnim = null; }
     isFit = false;
     float maxZoom = Math.max(fitScale * 32f, 4f);
     float next = Math.max(fitScale * .25f, Math.min(maxZoom, scale * factor));
@@ -247,18 +1795,22 @@ public final class HdrPreviewActivity extends Activity {
     clampLocked();
   }
   private void clampLocked() {
-    if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) return;
-    float drawW = imageWidth * scale;
-    float drawH = imageHeight * scale;
-    if (drawW <= width) x = (width - drawW) * 0.5f;
-    else x = Math.max(width - drawW, Math.min(0f, x));
-    if (drawH <= height) y = (height - drawH) * 0.5f;
-    else y = Math.max(height - drawH, Math.min(0f, y));
+    float[] t = clampedXY(x, y, chromeVisible);
+    x = t[0]; y = t[1];
   }
   private void fitLocked() {
     if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) return;
     fitScale = Math.min((float) width / imageWidth, (float) height / imageHeight);
-    scale = fitScale; isFit = true; x = (width - imageWidth * scale) / 2; y = (height - imageHeight * scale) / 2;
+    float[] t = computeFitTarget(chromeVisible);
+    scale = t[0]; x = t[1]; y = t[2];
+    isFit = true;
+  }
+
+  private String queryName(Uri uri) {
+    try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+      if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+    } catch (RuntimeException ignored) {}
+    return uri.getLastPathSegment() != null ? uri.getLastPathSegment() : "";
   }
 
   private void decode() {
@@ -276,27 +1828,41 @@ public final class HdrPreviewActivity extends Activity {
         handle = NativeBridge.previewDecode(path, limit);
         if (handle == 0) throw new IOException("Unable to decode this image.");
         float[] stats = NativeBridge.previewStats(handle);
+        int[] hist = NativeBridge.previewHistogram(handle);
         if (stats == null || stats.length < 3 || stats[0] <= 0 || stats[1] <= 0)
           throw new IOException("Invalid image dimensions.");
         synchronized (lock) {
           if (!closing) {
             nativeSession = handle; handle = 0;
             imageWidth = Math.round(stats[0]); imageHeight = Math.round(stats[1]);
-            peak = Math.max(1, stats[2]); fitLocked();
-            runOnUiThread(() -> { if (!closing && view != null) attach(view.getHolder().getSurface()); });
+            basePeak = Math.max(1f, Math.min(16f, stats[2]));
+            peak = basePeak;
+            if (stats.length >= 5) {
+              referenceNits = stats[3] >= 0 ? stats[3] : 203f;
+              isSdr = stats[4] > 0.5f;
+            }
+            fitLocked();
+            runOnUiThread(() -> {
+              if (!closing && view != null) {
+                histogramView.setSourceHistogram(hist);
+                configureRulerForActiveTool();
+                pushLuma();
+                attach(view.getHolder().getSurface());
+              }
+            });
           }
         }
       } catch (Exception | OutOfMemoryError error) {
         String detail = error.getMessage();
-        String msg = (detail != null && !detail.isEmpty())
-            ? detail : "Unable to open this image for HDR preview.";
-        runOnUiThread(() -> unavailable(msg));
+        runOnUiThread(() -> unavailable((detail != null && !detail.isEmpty())
+            ? detail : "Unable to open this image for HDR preview."));
       } finally {
         if (handle != 0) NativeBridge.previewDestroy(handle);
         if (staged != null) staged.delete();
       }
     }, "hdr-preview-decode").start();
   }
+
   private File stage(Uri uri) throws IOException {
     String suffix = ".img";
     try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -305,15 +1871,17 @@ public final class HdrPreviewActivity extends Activity {
         int dot = name == null ? -1 : name.lastIndexOf('.');
         if (dot >= 0) suffix = name.substring(dot).replaceAll("[^A-Za-z0-9.]", "");
       }
-    } catch (RuntimeException ignored) { }
+    } catch (RuntimeException ignored) {}
     File file = File.createTempFile("hdr_preview_", suffix, getCacheDir());
-    try (InputStream in = getContentResolver().openInputStream(uri); FileOutputStream out = new FileOutputStream(file)) {
+    try (InputStream in = getContentResolver().openInputStream(uri);
+         FileOutputStream out = new FileOutputStream(file)) {
       if (in == null) throw new IOException("Cannot open image");
       byte[] buffer = new byte[65536]; int n;
       while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
       return file;
     } catch (IOException | RuntimeException e) { file.delete(); throw e; }
   }
+
   private void attach(Surface surface) {
     synchronized (lock) {
       if (closing || !surfaceReady || nativeSession == 0 || handler == null) return;
@@ -331,15 +1899,18 @@ public final class HdrPreviewActivity extends Activity {
           }
           if (mode <= 0) { runOnUiThread(() -> unavailable("This display cannot present native HDR preview.")); return; }
           attached = true;
+          attachMode = mode;
         }
         runOnUiThread(() -> applyHeadroom(mode));
         requestRender();
       });
     }
   }
+
   private void applyHeadroom(int mode) {
     if (closing || view == null) return;
     float target = Math.max(1f, Math.min(16f, peak));
+    synchronized (lock) { lastAppliedHeadroom = target; }
     if (Build.VERSION.SDK_INT >= 35) {
       getWindow().setDesiredHdrHeadroom(target);
       if (mode != 1) view.setDesiredHdrHeadroom(target);
@@ -350,9 +1921,8 @@ public final class HdrPreviewActivity extends Activity {
       }
     }
   }
-  private void requestRender() {
-    synchronized (lock) { retries = 0; scheduleLocked(0); }
-  }
+
+  private void requestRender() { synchronized (lock) { retries = 0; scheduleLocked(0); } }
   private void scheduleLocked(long delay) {
     if (closing || handler == null || renderPending) return;
     renderPending = true;
@@ -372,6 +1942,7 @@ public final class HdrPreviewActivity extends Activity {
       else if (result < 0) runOnUiThread(() -> unavailable("This display cannot present native HDR preview."));
     }
   }
+
   private void unavailable(String message) {
     synchronized (lock) { if (closing || warned || isFinishing()) return; warned = true; }
     new AlertDialog.Builder(this).setTitle(UiStrings.get(this, "Preview unavailable"))
@@ -379,6 +1950,7 @@ public final class HdrPreviewActivity extends Activity {
         .setPositiveButton(UiStrings.get(this, "OK"), (d, w) -> finish())
         .setOnCancelListener(d -> finish()).show();
   }
+
   @Override public void onDestroy() {
     if (hdrDisplay != null && Build.VERSION.SDK_INT >= 34) {
       hdrDisplay.unregisterHdrSdrRatioChangedListener(hdrRatioListener);
@@ -393,9 +1965,7 @@ public final class HdrPreviewActivity extends Activity {
         if (session != 0 && !handler.post(() -> NativeBridge.previewDestroy(session))) fallback = session;
         worker.quitSafely();
         handler = null;
-      } else {
-        fallback = session;
-      }
+      } else fallback = session;
     }
     if (fallback != 0) NativeBridge.previewDestroy(fallback);
     super.onDestroy();

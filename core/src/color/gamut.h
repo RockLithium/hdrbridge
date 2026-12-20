@@ -40,6 +40,24 @@ inline constexpr std::array<double, 3> apply_gamut_matrix(
   };
 }
 
+// Standard CICP chromaticities {wx, wy, rx, ry, gx, gy, bx, by}, or all zero if unknown.
+std::array<double, 8> chromaticities_for_primaries(uint16_t primaries);
+
+// Luminance weights (Y row of normalized linear RGB -> XYZ matrix) for given chromaticities.
+std::array<double, 3> luminance_weights_for_xy(const std::array<double, 8>& xy);
+
+// Luminance weights for a standard CICP primaries code (defaults to BT.2020 if unknown).
+std::array<double, 3> luminance_weights_for_primaries(uint16_t primaries);
+
+// Bradford chromatic adaptation 3x3 matrix from source xy white to destination xy white.
+std::array<double, 9> bradford_adaptation_matrix(double sx, double sy, double dx, double dy);
+
+// Linear RGB -> Rec.2020 3x3 matrix with Bradford adaptation to D65 when white != D65.
+std::array<double, 9> rgb_to_rec2020_matrix(const std::array<double, 8>& xy);
+
+// Inverse of a 3x3 color matrix (throws if singular).
+std::array<double, 9> invert_gamut_matrix(const std::array<double, 9>& m);
+
 void convert_rec709_pq_to_rec2020_pq(std::vector<uint16_t>& pixels);
 
 std::vector<uint16_t> convert_rec2020_pq_to_p3_pq(const DecodedImage& decoded);
@@ -48,6 +66,14 @@ std::vector<uint16_t> convert_rec2020_pq_to_rec709_pq(const DecodedImage& decode
 
 std::vector<uint16_t> convert_rec2020_pq_to_hlg(const DecodedImage& decoded,
                                                  const std::string& gamut);
+
+void convert_hlg_to_rec2020_pq(std::vector<uint16_t>& pixels,
+                               uint16_t primaries,
+                               const std::array<double, 8>& custom_xy = {});
+
+void convert_pq_to_rec2020_pq(std::vector<uint16_t>& pixels,
+                              uint16_t primaries,
+                              const std::array<double, 8>& custom_xy = {});
 
 void convert_p3_pq_to_rec2020_pq(std::vector<uint16_t>& pixels);
 

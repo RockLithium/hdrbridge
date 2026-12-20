@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -243,7 +244,7 @@ struct SpsMetadata {
   bool has_vui_range = false;
 };
 
-SpsMetadata parse_hevc_sps(const std::vector<uint8_t>& nal) {
+SpsMetadata parse_hevc_sps(const std::vector<uint8_t>& nal, bool allow_monochrome = false) {
   if (nal.size() < 4) throw std::runtime_error("invalid HEVC SPS NAL");
   const auto rbsp = ebsp_to_rbsp(nal.data() + 2, nal.size() - 2);
   BitReader r(rbsp);
@@ -322,8 +323,11 @@ SpsMetadata parse_hevc_sps(const std::vector<uint8_t>& nal) {
   }
   sps.bit_depth_luma = static_cast<uint8_t>(luma_minus8 + 8u);
   sps.bit_depth_chroma = static_cast<uint8_t>(chroma_minus8 + 8u);
-  if (sps.chroma_format_idc < 1 || sps.chroma_format_idc > 3) {
-    throw std::runtime_error("unsupported HSP HEVC chroma format (expected 4:2:0, 4:2:2, or 4:4:4)");
+  const uint32_t min_chroma = allow_monochrome ? 0u : 1u;
+  if (sps.chroma_format_idc < min_chroma || sps.chroma_format_idc > 3) {
+    throw std::runtime_error(allow_monochrome
+        ? "unsupported HEVC chroma format"
+        : "unsupported HSP HEVC chroma format (expected 4:2:0, 4:2:2, or 4:4:4)");
   }
 
   const uint32_t log2_max_poc_lsb = r.read_ue() + 4u;
@@ -984,6 +988,56 @@ HspHeifPackage build_hsp_heif_package(const std::vector<uint8_t>& bytes) {
 }
 
 }  // namespace
+
+bool is_panasonic_hsp_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  uint8_t hdr[8]{};
+  if (in.read(reinterpret_cast<char*>(hdr), 8).gcount() != 8) return false;
+  const bool le = hdr[0] == 'I' && hdr[1] == 'I' && hdr[2] == 0x2A && hdr[3] == 0x00;
+  const bool be = hdr[0] == 'M' && hdr[1] == 'M' && hdr[2] == 0x00 && hdr[3] == 0x2A;
+  if (!le && !be) return false;
+  const uint32_t ifd_off = read_u32(hdr + 4, le);
+  if (ifd_off < 8) return false;
+  in.seekg(ifd_off, std::ios::beg);
+  uint8_t cnt_buf[2]{};
+  if (in.read(reinterpret_cast<char*>(cnt_buf), 2).gcount() != 2) return false;
+  const uint16_t count = read_u16(cnt_buf, le);
+  if (count == 0 || count > kMaxIfdEntries) return false;
+  uint8_t entry[12]{};
+  for (uint16_t i = 0; i < count; ++i) {
+    if (in.read(reinterpret_cast<char*>(entry), 12).gcount() != 12) return false;
+    const uint16_t tag = read_u16(entry, le);
+    if (tag == 259u) {  // TIFF Compression tag
+      const uint16_t type = read_u16(entry + 2, le);
+      const uint32_t n = read_u32(entry + 4, le);
+      if (n == 1 && type == 3) return read_u16(entry + 8, le) == kHspCompressionCode;
+      if (n == 1 && type == 4) return read_u32(entry + 8, le) == kHspCompressionCode;
+      return false;
+    }
+  }
+  return false;
+}
+
+bool try_parse_hevc_sps_vui(const uint8_t* nal, size_t size, HevcVuiInfo& out) {
+  out = {};
+  if (!nal || size < 4) return false;
+  try {
+    std::vector<uint8_t> buf(nal, nal + size);
+    const auto sps = parse_hevc_sps(buf, true);
+    out.has_primaries = sps.has_vui_primaries;
+    out.has_transfer = sps.has_vui_transfer;
+    out.has_matrix = sps.has_vui_matrix;
+    out.has_range = sps.has_vui_range;
+    out.primaries = sps.color_primaries;
+    out.transfer = sps.transfer_characteristics;
+    out.matrix = sps.matrix_coeffs;
+    out.full_range = sps.full_range;
+    return out.has_primaries || out.has_transfer || out.has_matrix || out.has_range;
+  } catch (...) {
+    return false;
+  }
+}
 
 std::vector<uint8_t> build_heif_from_hsp_bytes(const std::vector<uint8_t>& bytes) {
   return build_hsp_heif_package(bytes).heif;

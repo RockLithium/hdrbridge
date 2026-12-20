@@ -2,6 +2,9 @@
 #include "color/icc_profile.h"
 #include "color/signaling.h"
 #include "color/gamut.h"
+#include "color/luminance_mapping.h"
+#include "color/sdr_input.h"
+#include "color/half_float.h"
 #include "color/pq.h"
 #include "codecs/gainmap/tiff.h"
 #include "image/orientation.h"
@@ -233,20 +236,413 @@ Verification decode_tiff(const std::filesystem::path& path,
   return v;
 }
 
-SourceInfo inspect_tiff_metadata(const std::filesystem::path& path,
-                                 std::vector<uint8_t>* exif) {
-  auto tiff = open_tiff(path, "r");
+#if defined(_WIN32) || defined(__ANDROID__)
+static SdrColorEncoding tiff_sdr_color(TIFF* tiff, SourceInfo& info, bool floating,
+                                       const IccSignal* pre_parsed_icc = nullptr,
+                                       bool allow_icc_reparse = true) {
+  uint32_t icc_size = 0;
+  void* icc = nullptr;
+  TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &icc_size, &icc);
+  SdrColorEncoding color;
+  if (pre_parsed_icc) {
+    if (pre_parsed_icc->valid && icc && icc_size > 0) {
+      color.icc = std::span(static_cast<const uint8_t*>(icc), icc_size);
+      info.primaries = pre_parsed_icc->primaries;
+      info.transfer = pre_parsed_icc->transfer ? pre_parsed_icc->transfer : pre_parsed_icc->sdr_transfer;
+      info.resolved_signaling_source = info.color_signal_kind = "ICC";
+      info.full_range = info.range_known = true;
+      return color;
+    }
+    info.primaries = 1;
+    info.transfer = 13;
+    info.resolved_signaling_source = info.color_signal_kind = "Assumed sRGB";
+  } else if (allow_icc_reparse) {
+    color = sdr_input_color(info, icc ? std::span(static_cast<const uint8_t*>(icc), icc_size)
+                                      : std::span<const uint8_t>{});
+  } else {
+    info.primaries = 1;
+    info.transfer = 13;
+    info.resolved_signaling_source = info.color_signal_kind = "Assumed sRGB";
+  }
+  info.full_range = info.range_known = true;
+  if (!color.icc.empty()) return color;
+
+  const float* white = nullptr;
+  const float* primaries = nullptr;
+  TIFFGetField(tiff, TIFFTAG_WHITEPOINT, &white);
+  TIFFGetField(tiff, TIFFTAG_PRIMARYCHROMATICITIES, &primaries);
+  const bool has_chromaticities = white || primaries;
+  if (has_chromaticities) {
+    color.xy = {.3127, .3290, .6400, .3300, .3000, .6000, .1500, .0600};
+    if (white) std::copy_n(white, 2, color.xy.begin());
+    if (primaries) std::copy_n(primaries, 6, color.xy.begin() + 2);
+    info.primaries = 0;
+    info.resolved_signaling_source = "TIFF chromaticities + SDR defaults";
+  }
+  const uint16_t *r = nullptr, *g = nullptr, *b = nullptr;
+  if (!floating && info.bit_depth >= 1 && info.bit_depth <= 16 &&
+      TIFFGetField(tiff, TIFFTAG_TRANSFERFUNCTION, &r, &g, &b) == 1 && r) {
+    const size_t entries = size_t{1} << info.bit_depth;
+    color.curves = {std::span(r, entries), std::span(g ? g : r, entries), std::span(b ? b : r, entries)};
+    info.transfer = 0;
+    info.resolved_signaling_source = has_chromaticities
+        ? "TIFF chromaticities + TransferFunction"
+        : "TIFF TransferFunction";
+  } else if (floating) {
+    color.transfer = info.transfer = 8;
+    info.resolved_signaling_source = has_chromaticities
+        ? "TIFF chromaticities + linear floating point" : "Assumed linear BT.709 RGB";
+  }
+  info.color_signal_kind = info.resolved_signaling_source;
+  return color;
+}
+
+static void read_cmyk_tiff(TIFF* tiff, DecodedImage& decoded, uint16_t samples, uint16_t bits,
+                           uint16_t sample_format, uint16_t planar) {
+  if (decoded.info.color_signaling_conflict) {
+    throw std::runtime_error("CMYK color model conflicts with PQ/HLG HDR transfer tag");
+  }
+  uint16_t ink_set = INKSET_CMYK;
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_INKSET, &ink_set);
+  uint16_t num_inks = 4;
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_NUMBEROFINKS, &num_inks);
+  if (ink_set != INKSET_CMYK || num_inks != 4) {
+    throw std::runtime_error("CMYK TIFF with non-CMYK InkSet or extra spot inks is not supported");
+  }
+  uint16_t extra_count = 0;
+  const uint16_t* extra_types = nullptr;
+  TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extra_count, &extra_types);
+  if (samples < 4) throw std::runtime_error("CMYK TIFF requires at least 4 samples per pixel");
+  uint16_t alpha_channel = samples;
+  bool associated = false;
+  for (uint16_t extra = 0; extra < extra_count && 4u + extra < samples; ++extra) {
+    const auto type = extra_types[extra];
+    if (type == EXTRASAMPLE_ASSOCALPHA || type == EXTRASAMPLE_UNASSALPHA) {
+      alpha_channel = static_cast<uint16_t>(4u + extra);
+      associated = type == EXTRASAMPLE_ASSOCALPHA;
+      break;
+    }
+  }
+  const bool has_alpha = alpha_channel < samples;
+  const uint16_t non_alpha_inks = static_cast<uint16_t>(samples - (has_alpha ? 1 : 0));
+  if (non_alpha_inks > 4) {
+    throw std::runtime_error("CMYK TIFF with extra spot channels is not supported");
+  }
+  uint32_t icc_size = 0;
+  void* icc_ptr = nullptr;
+  TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &icc_size, &icc_ptr);
+  const std::span<const uint8_t> icc = icc_ptr && icc_size
+      ? std::span(static_cast<const uint8_t*>(icc_ptr), icc_size) : std::span<const uint8_t>{};
+  if (icc.empty()) throw std::runtime_error("CMYK profile required");
+  const bool floating = sample_format == SAMPLEFORMAT_IEEEFP;
+  if ((floating ? (bits != 16 && bits != 32) : (sample_format != SAMPLEFORMAT_UINT || (bits != 8 && bits != 16))) ||
+      (planar != PLANARCONFIG_CONTIG && planar != PLANARCONFIG_SEPARATE)) {
+    throw std::runtime_error("unsupported CMYK TIFF pixel layout");
+  }
+  const uint32_t width = decoded.info.width, height = decoded.info.height;
+  if (!width || !height ||
+      static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height) {
+    throw std::runtime_error("invalid CMYK TIFF dimensions");
+  }
+  const size_t count = static_cast<size_t>(width) * height;
+  if (count > std::numeric_limits<size_t>::max() / 4u) {
+    throw std::runtime_error("CMYK TIFF dimensions are too large");
+  }
+  const bool separate = planar == PLANARCONFIG_SEPARATE;
+  std::vector<float> cmyk_ink(count * 4u);
+  if (has_alpha) decoded.alpha.resize(count);
+  const bool tiled = TIFFIsTiled(tiff) != 0;
+  uint32_t block_width = width, block_height = 1;
+  if (tiled) {
+    TIFFGetField(tiff, TIFFTAG_TILEWIDTH, &block_width);
+    TIFFGetField(tiff, TIFFTAG_TILELENGTH, &block_height);
+  } else {
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_ROWSPERSTRIP, &block_height);
+    block_height = std::min(block_height, height);
+  }
+  const uint64_t row_bytes64 = tiled ? TIFFTileRowSize64(tiff) : TIFFScanlineSize64(tiff);
+  const uint64_t storage_bytes64 = tiled ? TIFFTileSize64(tiff) : TIFFStripSize64(tiff);
+  const size_t bpc = bits / 8u;
+  const size_t stride = separate ? 1u : samples;
+  constexpr uint64_t kMaxSize = std::numeric_limits<size_t>::max();
+  if (!block_width || !block_height ||
+      row_bytes64 == 0 || storage_bytes64 == 0 ||
+      row_bytes64 > kMaxSize || storage_bytes64 > kMaxSize) {
+    throw std::runtime_error("invalid CMYK TIFF scanline or tile layout");
+  }
+  const size_t row_bytes = static_cast<size_t>(row_bytes64);
+  const size_t storage_bytes = static_cast<size_t>(storage_bytes64);
+  if (static_cast<uint64_t>(block_width) > row_bytes / (static_cast<uint64_t>(stride) * bpc) ||
+      storage_bytes / block_height < row_bytes) {
+    throw std::runtime_error("invalid CMYK TIFF scanline or tile layout");
+  }
+  const size_t planes = separate ? static_cast<size_t>(4u + (has_alpha ? 1u : 0u)) : 1u;
+  std::vector<std::vector<uint8_t>> blocks(planes, std::vector<uint8_t>(storage_bytes));
+  const auto read_val = [&](size_t plane_idx, uint32_t x, uint32_t y, size_t ch) -> double {
+    const auto* ptr = blocks[plane_idx].data() +
+        static_cast<size_t>(y) * row_bytes +
+        (static_cast<size_t>(x) * stride + (separate ? 0u : ch)) * bpc;
+    if (bits == 8) return ptr[0] / 255.0;
+    if (bits == 16) {
+      uint16_t v = 0; std::memcpy(&v, ptr, sizeof(v));
+      return floating ? static_cast<double>(half_to_float_finite(v)) : (v / 65535.0);
+    }
+    float f = 0.0f; std::memcpy(&f, ptr, sizeof(f));
+    return std::isfinite(f) ? f : 0.0;
+  };
+  for (uint32_t by = 0; by < height; by += block_height) {
+    const uint32_t valid_h = std::min(block_height, height - by);
+    for (uint32_t bx = 0; bx < width; bx += block_width) {
+      const uint32_t valid_w = std::min(block_width, width - bx);
+      for (size_t pl = 0; pl < planes; ++pl) {
+        const uint16_t ch = static_cast<uint16_t>(separate && pl == 4u ? alpha_channel : pl);
+        const auto read = tiled ? TIFFReadTile(tiff, blocks[pl].data(), bx, by, 0, ch)
+            : TIFFReadEncodedStrip(tiff, TIFFComputeStrip(tiff, by, ch), blocks[pl].data(), -1);
+        if (read < 0 || static_cast<uint64_t>(read) < static_cast<uint64_t>(row_bytes) * valid_h) {
+          throw std::runtime_error("CMYK TIFF pixel decode failed");
+        }
+      }
+      parallel_row_blocks(valid_h, valid_w, [&](size_t y_begin, size_t y_end) {
+        for (size_t y_sz = y_begin; y_sz < y_end; ++y_sz) {
+          const uint32_t y = static_cast<uint32_t>(y_sz);
+          for (uint32_t x = 0; x < valid_w; ++x) {
+            const size_t p = static_cast<size_t>(by + y) * width + bx + x;
+            const double a = has_alpha ? std::clamp(read_val(separate ? 4u : 0u, x, y, alpha_channel), 0.0, 1.0) : 1.0;
+            if (has_alpha) decoded.alpha[p] = static_cast<uint16_t>(std::lround(a * 65535.0));
+            for (size_t c = 0; c < 4u; ++c) {
+              double v = read_val(separate ? c : 0u, x, y, c);
+              if (associated) v = a > 0.0 ? v / a : 0.0;
+              cmyk_ink[p * 4u + c] = static_cast<float>(std::clamp(v, 0.0, 1.0));
+            }
+          }
+        }
+      });
+    }
+  }
+  convert_cmyk_input(decoded, cmyk_ink, icc);
+}
+
+static void read_tiff_raster(TIFF* tiff, DecodedImage& decoded, uint16_t samples, uint16_t bits,
+                             uint16_t sample_format, uint16_t photometric, uint16_t planar,
+                             bool apply_sdr_color, const IccSignal* pre_parsed_icc = nullptr,
+                             std::vector<float>* out_float_rgb = nullptr) {
+  if (photometric == PHOTOMETRIC_SEPARATED) {
+    read_cmyk_tiff(tiff, decoded, samples, bits, sample_format, planar);
+    return;
+  }
+  const bool floating = sample_format == SAMPLEFORMAT_IEEEFP;
+  const bool gray = photometric == PHOTOMETRIC_MINISBLACK || photometric == PHOTOMETRIC_MINISWHITE;
+  const uint16_t colors = gray ? 1 : 3;
+  if ((!gray && photometric != PHOTOMETRIC_RGB) || samples < colors ||
+      (floating ? (bits != 16 && bits != 32)
+                : (sample_format != SAMPLEFORMAT_UINT || (bits != 8 && bits != 16))) ||
+      (planar != PLANARCONFIG_CONTIG && planar != PLANARCONFIG_SEPARATE)) {
+    throw std::runtime_error(apply_sdr_color ? "unsupported SDR TIFF pixel layout" : "unsupported HDR TIFF pixel layout");
+  }
+  uint16_t extra_count = 0;
+  const uint16_t* extra_types = nullptr;
+  TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extra_count, &extra_types);
+  uint16_t alpha_channel = samples;
+  bool associated = false;
+  for (uint16_t extra = 0; extra < extra_count && colors + extra < samples; ++extra) {
+    const auto type = extra_types[extra];
+    if (type == EXTRASAMPLE_ASSOCALPHA || type == EXTRASAMPLE_UNASSALPHA) {
+      alpha_channel = static_cast<uint16_t>(colors + extra);
+      associated = type == EXTRASAMPLE_ASSOCALPHA;
+      break;
+    }
+  }
+  const bool has_alpha = alpha_channel < samples;
+  const uint32_t width = decoded.info.width, height = decoded.info.height;
+  if (!width || !height ||
+      static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height) {
+    throw std::runtime_error("invalid TIFF dimensions");
+  }
+  const size_t count = static_cast<size_t>(width) * height;
+  if (count > std::numeric_limits<size_t>::max() / 3u) {
+    throw std::runtime_error("TIFF dimensions are too large");
+  }
+  const bool separate = planar == PLANARCONFIG_SEPARATE;
+  SdrColorEncoding color;
+  if (apply_sdr_color) color = tiff_sdr_color(tiff, decoded.info, floating, pre_parsed_icc);
+  std::vector<float> floating_rgb;
+  if (floating) floating_rgb.resize(count * 3u);
+  else decoded.rgb.resize(count * 3u);
+  if (has_alpha) decoded.alpha.resize(count);
+
+  const bool tiled = TIFFIsTiled(tiff) != 0;
+  const size_t bytes_per_sample = bits / 8u;
+  constexpr uint64_t kMaxSize = std::numeric_limits<size_t>::max();
+  // Fast scanline path for contiguous unsigned RGB/Gray without MinIsWhite or associated alpha:
+  // avoids allocating a full-image strip buffer and per-sample double/lround conversions.
+  const bool fast_scanline = !tiled && !floating && !separate && !associated &&
+      (photometric == PHOTOMETRIC_RGB || photometric == PHOTOMETRIC_MINISBLACK) &&
+      samples == colors;
+  if (fast_scanline) {
+    const uint64_t scanline64 = TIFFScanlineSize64(tiff);
+    if (scanline64 == 0 || scanline64 > kMaxSize) {
+      throw std::runtime_error("invalid TIFF scanline or tile layout");
+    }
+    const size_t scanline_bytes = static_cast<size_t>(scanline64);
+    if (static_cast<uint64_t>(width) > scanline_bytes / (static_cast<uint64_t>(samples) * bytes_per_sample)) {
+      throw std::runtime_error("invalid TIFF scanline or tile layout");
+    }
+    if (!gray && bits == 16 && samples == 3) {
+      for (uint32_t y = 0; y < height; ++y) {
+        if (TIFFReadScanline(tiff, decoded.rgb.data() + static_cast<size_t>(y) * width * 3u, y, 0) < 0) {
+          throw std::runtime_error("TIFF pixel decode failed");
+        }
+      }
+    } else if (!gray && bits == 8 && samples == 3) {
+      std::vector<uint8_t> row(scanline_bytes);
+      const size_t row_samples = static_cast<size_t>(width) * 3u;
+      for (uint32_t y = 0; y < height; ++y) {
+        if (TIFFReadScanline(tiff, row.data(), y, 0) < 0) {
+          throw std::runtime_error("TIFF pixel decode failed");
+        }
+        uint16_t* dst = decoded.rgb.data() + static_cast<size_t>(y) * row_samples;
+        for (size_t i = 0; i < row_samples; ++i) {
+          dst[i] = static_cast<uint16_t>(row[i]) * 257u;
+        }
+      }
+    } else if (gray && bits == 16 && samples == 1) {
+      std::vector<uint8_t> row(scanline_bytes);
+      for (uint32_t y = 0; y < height; ++y) {
+        if (TIFFReadScanline(tiff, row.data(), y, 0) < 0) {
+          throw std::runtime_error("TIFF pixel decode failed");
+        }
+        uint16_t* dst = decoded.rgb.data() + static_cast<size_t>(y) * width * 3u;
+        for (uint32_t x = 0; x < width; ++x) {
+          uint16_t v = 0;
+          std::memcpy(&v, row.data() + static_cast<size_t>(x) * 2u, sizeof(v));
+          dst[static_cast<size_t>(x) * 3u + 0u] = v;
+          dst[static_cast<size_t>(x) * 3u + 1u] = v;
+          dst[static_cast<size_t>(x) * 3u + 2u] = v;
+        }
+      }
+    } else {
+      std::vector<uint8_t> row(scanline_bytes);
+      for (uint32_t y = 0; y < height; ++y) {
+        if (TIFFReadScanline(tiff, row.data(), y, 0) < 0) {
+          throw std::runtime_error("TIFF pixel decode failed");
+        }
+        uint16_t* dst = decoded.rgb.data() + static_cast<size_t>(y) * width * 3u;
+        for (uint32_t x = 0; x < width; ++x) {
+          const uint16_t v = static_cast<uint16_t>(row[x]) * 257u;
+          dst[static_cast<size_t>(x) * 3u + 0u] = v;
+          dst[static_cast<size_t>(x) * 3u + 1u] = v;
+          dst[static_cast<size_t>(x) * 3u + 2u] = v;
+        }
+      }
+    }
+    if (apply_sdr_color) convert_sdr_input(decoded, color, floating_rgb);
+    return;
+  }
+
+  // The same reader handles strips and tiles without reducing 16-bit or float input to 8-bit.
+  uint32_t block_width = width, block_height = 1;
+  if (tiled) {
+    TIFFGetField(tiff, TIFFTAG_TILEWIDTH, &block_width);
+    TIFFGetField(tiff, TIFFTAG_TILELENGTH, &block_height);
+  } else {
+    TIFFGetFieldDefaulted(tiff, TIFFTAG_ROWSPERSTRIP, &block_height);
+    block_height = std::min(block_height, height);
+  }
+  const uint64_t row_bytes64 = tiled ? TIFFTileRowSize64(tiff) : TIFFScanlineSize64(tiff);
+  const uint64_t storage_bytes64 = tiled ? TIFFTileSize64(tiff) : TIFFStripSize64(tiff);
+  const size_t stride = separate ? 1u : samples;
+  if (!block_width || !block_height ||
+      row_bytes64 == 0 || storage_bytes64 == 0 ||
+      row_bytes64 > kMaxSize || storage_bytes64 > kMaxSize) {
+    throw std::runtime_error("invalid TIFF scanline or tile layout");
+  }
+  const size_t row_bytes = static_cast<size_t>(row_bytes64);
+  const size_t storage_bytes = static_cast<size_t>(storage_bytes64);
+  if (static_cast<uint64_t>(block_width) > row_bytes / (static_cast<uint64_t>(stride) * bytes_per_sample) ||
+      storage_bytes / block_height < row_bytes) {
+    throw std::runtime_error("invalid TIFF scanline or tile layout");
+  }
+  std::array<std::vector<uint8_t>, 4> blocks;
+  const uint16_t planes = separate ? static_cast<uint16_t>(colors + (has_alpha ? 1 : 0)) : 1;
+  for (uint16_t i = 0; i < planes; ++i) blocks[i].resize(storage_bytes);
+  const auto sample = [&](uint16_t channel, uint32_t x, uint32_t y) -> double {
+    const size_t plane_index = separate ? (channel == alpha_channel ? colors : channel) : 0;
+    const size_t i = static_cast<size_t>(x) * stride + (separate ? 0 : channel);
+    const auto* bytes = blocks[plane_index].data() + static_cast<size_t>(y) * row_bytes + i * bytes_per_sample;
+    if (bits == 8) return bytes[0] / 255.0;
+    if (bits == 32) {
+      float value;
+      std::memcpy(&value, bytes, sizeof(value));
+      return std::isfinite(value) ? value : 0.0;
+    }
+    uint16_t value;
+    std::memcpy(&value, bytes, sizeof(value));
+    if (!floating) return value / 65535.0;
+    return static_cast<double>(half_to_float_finite(value));
+  };
+  for (uint32_t by = 0; by < height; by += block_height) {
+    const uint32_t valid_h = std::min(block_height, height - by);
+    for (uint32_t bx = 0; bx < width; bx += block_width) {
+      const uint32_t valid_w = std::min(block_width, width - bx);
+      for (uint16_t plane = 0; plane < planes; ++plane) {
+        const uint16_t channel = separate && plane == colors ? alpha_channel : plane;
+        const auto read = tiled ? TIFFReadTile(tiff, blocks[plane].data(), bx, by, 0, channel)
+            : TIFFReadEncodedStrip(tiff, TIFFComputeStrip(tiff, by, channel), blocks[plane].data(), -1);
+        if (read < 0 || static_cast<uint64_t>(read) < static_cast<uint64_t>(row_bytes) * valid_h) {
+          throw std::runtime_error("TIFF pixel decode failed");
+        }
+      }
+      parallel_row_blocks(valid_h, valid_w, [&](size_t y_begin, size_t y_end) {
+        for (size_t y_sz = y_begin; y_sz < y_end; ++y_sz) {
+          const uint32_t y = static_cast<uint32_t>(y_sz);
+          for (uint32_t x = 0; x < valid_w; ++x) {
+            const size_t p = static_cast<size_t>(by + y) * width + bx + x;
+            const double alpha = has_alpha ? std::clamp(sample(alpha_channel, x, y), 0.0, 1.0) : 1.0;
+            if (has_alpha) decoded.alpha[p] = static_cast<uint16_t>(std::lround(alpha * 65535.0));
+            for (size_t c = 0; c < 3; ++c) {
+              double value = sample(gray ? 0 : static_cast<uint16_t>(c), x, y);
+              if (associated) {
+                if (alpha > 0.0) {
+                  value /= alpha;
+                  if (photometric == PHOTOMETRIC_MINISWHITE) {
+                    value = floating ? (1.0 - std::clamp(value, 0.0, 1.0)) : (1.0 - value);
+                  }
+                } else {
+                  value = 0.0;
+                }
+              } else if (photometric == PHOTOMETRIC_MINISWHITE) {
+                value = floating ? (1.0 - std::clamp(value, 0.0, 1.0)) : (1.0 - value);
+              }
+              if (floating) floating_rgb[p * 3u + c] = static_cast<float>(value);
+              else decoded.rgb[p * 3u + c] = static_cast<uint16_t>(std::lround(std::clamp(value, 0.0, 1.0) * 65535.0));
+            }
+          }
+        }
+      });
+    }
+  }
+  if (apply_sdr_color) {
+    convert_sdr_input(decoded, color, floating_rgb);
+  } else if (out_float_rgb && !floating_rgb.empty()) {
+    *out_float_rgb = std::move(floating_rgb);
+  }
+}
+#endif
+
+static SourceInfo inspect_opened_tiff(TIFF* tiff, const std::filesystem::path& path,
+                                      std::vector<uint8_t>* exif,
+                                      IccSignal* out_parsed_icc) {
   SourceInfo info;
   info.path = path; info.format = "TIFF"; info.container_brand = "TIFF"; info.codec = "TIFF";
-  TIFFGetField(tiff.get(), TIFFTAG_IMAGEWIDTH, &info.width);
-  TIFFGetField(tiff.get(), TIFFTAG_IMAGELENGTH, &info.height);
+  TIFFGetField(tiff, TIFFTAG_IMAGEWIDTH, &info.width);
+  TIFFGetField(tiff, TIFFTAG_IMAGELENGTH, &info.height);
   uint16_t bits = 0, samples = 0, sample_format = SAMPLEFORMAT_UINT;
   uint16_t tiff_orientation = ORIENTATION_TOPLEFT;
-  TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bits);
-  TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samples);
-  TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLEFORMAT, &sample_format);
-  const bool has_orientation = TIFFGetField(tiff.get(), TIFFTAG_ORIENTATION,
-                                             &tiff_orientation) == 1;
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_BITSPERSAMPLE, &bits);
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLESPERPIXEL, &samples);
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_SAMPLEFORMAT, &sample_format);
+  const bool has_orientation = TIFFGetField(tiff, TIFFTAG_ORIENTATION,
+                                            &tiff_orientation) == 1;
   info.original_orientation = static_cast<uint8_t>(std::clamp<uint16_t>(tiff_orientation, 1, 8));
   info.orientation_normalized = true;
   info.orientation_status = has_orientation ? "present" : "absent";
@@ -255,47 +651,120 @@ SourceInfo inspect_tiff_metadata(const std::filesystem::path& path,
       ? "RGB" + std::to_string(bits) + (sample_format == SAMPLEFORMAT_IEEEFP ? " float" : " integer")
       : "unknown";
   uint32_t icc_size = 0; void* icc_data = nullptr;
-  const bool has_icc = TIFFGetField(tiff.get(), TIFFTAG_ICCPROFILE, &icc_size, &icc_data) == 1 &&
+  const bool has_icc = TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &icc_size, &icc_data) == 1 &&
                        icc_data && icc_size > 0;
-  store_icc_signal(info, parse_icc_signal(has_icc ? icc_data : nullptr,
-                                           has_icc ? icc_size : 0));
+  const auto parsed_icc = parse_icc_signal(has_icc ? icc_data : nullptr,
+                                           has_icc ? icc_size : 0);
+  store_icc_signal(info, parsed_icc);
   info.profile = info.icc_description.empty() ? "unprofiled" : info.icc_description;
+  uint16_t photometric = 0;
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_PHOTOMETRIC, &photometric);
+  uint16_t extra_count = 0;
+  const uint16_t* extra_types = nullptr;
+  TIFFGetField(tiff, TIFFTAG_EXTRASAMPLES, &extra_count, &extra_types);
+  const bool gray = photometric == PHOTOMETRIC_MINISBLACK || photometric == PHOTOMETRIC_MINISWHITE;
+  const bool separated = photometric == PHOTOMETRIC_SEPARATED;
+  info.is_float = sample_format == SAMPLEFORMAT_IEEEFP;
+  info.color_model = separated ? "CMYK" : gray ? "Gray" :
+      photometric == PHOTOMETRIC_PALETTE ? "Indexed" :
+      photometric == PHOTOMETRIC_YCBCR ? "YCbCr" :
+      photometric == PHOTOMETRIC_RGB ? "RGB" : "Unknown";
+  info.has_alpha = false;
+  for (uint16_t e = 0; e < extra_count; ++e) {
+    if (extra_types[e] == EXTRASAMPLE_ASSOCALPHA || extra_types[e] == EXTRASAMPLE_UNASSALPHA) {
+      info.has_alpha = true;
+      break;
+    }
+  }
   resolve_color_signaling(info, false);
   info.color_signal_kind = info.resolved_signaling_source;
-  uint16_t subifd_count = 0; toff_t* subifd_offsets = nullptr;
-  if (TIFFGetField(tiff.get(), TIFFTAG_SUBIFD, &subifd_count, &subifd_offsets) == 1 && subifd_count > 0) {
+#if defined(_WIN32) || defined(__ANDROID__)
+  if (separated) {
+    info.chroma = info.has_alpha ? "CMYK + alpha" : (samples > 4 ? "CMYK + spot/extra" : "CMYK");
+    info.pixel_format = std::to_string(bits) + "-bit " + info.chroma +
+                        (info.is_float ? " float" : " integer");
+  } else {
+    if (!gray && photometric != PHOTOMETRIC_RGB) {
+      info.chroma = info.color_model;
+      info.pixel_format = std::to_string(bits) + "-bit " + info.chroma;
+    } else if (gray || samples != 3) {
+      info.chroma = gray
+          ? (info.has_alpha ? "grayscale + alpha"
+                            : (samples > 1 ? "grayscale + extra sample" : "grayscale"))
+          : samples == 4 ? (info.has_alpha ? "RGBA" : "RGB + extra sample") : info.chroma;
+      info.pixel_format = std::to_string(bits) + "-bit " + info.chroma +
+                          (info.is_float ? " float" : " integer");
+    }
+    if (info.asset_kind == "non-HDR") {
+      // Extended HDR primaries from valid RGB/Gray ICC with PQ/HLG transfer.
+      std::array<double, 9> test_m{};
+      std::array<double, 3> test_w{};
+      if (has_icc && parsed_icc.valid && !parsed_icc.is_cmyk && hdr_transfer(parsed_icc.transfer) &&
+          (parsed_icc.is_gray || icc_rgb_to_rec2020_and_luma({static_cast<const uint8_t*>(icc_data), icc_size}, test_m, test_w))) {
+        info.asset_kind = "direct-hdr";
+        info.transfer = parsed_icc.transfer;
+        info.transfer_kind = public_transfer_kind(parsed_icc.transfer);
+        info.primaries = parsed_icc.primaries;
+        info.resolved_signaling_source = info.color_signal_kind = "ICC";
+        info.full_range = parsed_icc.cicp_present ? parsed_icc.full_range : true;
+        info.range_known = true;
+      } else {
+        tiff_sdr_color(tiff, info, info.is_float, &parsed_icc, /*allow_icc_reparse=*/false);
+      }
+    }
+  }
+#endif
+  if (gainmap::has_tiff_gain_map_subifd(tiff)) {
     info.gain_map_present = true; info.asset_kind = "gain-map-hdr";
   }
 #ifdef TIFFTAG_XMLPACKET
   uint32_t xmp_size = 0; void* xmp = nullptr;
-  info.xmp_present = TIFFGetField(tiff.get(), TIFFTAG_XMLPACKET, &xmp_size, &xmp) == 1 && xmp_size > 0;
+  info.xmp_present = TIFFGetField(tiff, TIFFTAG_XMLPACKET, &xmp_size, &xmp) == 1 && xmp_size > 0;
   info.xmp_status = metadata_status(info.xmp_present);
 #else
   info.xmp_status = "unsupported";
 #endif
-  auto metadata = read_tiff_input_exif(tiff.get(), info);
+  auto metadata = read_tiff_input_exif(tiff, info);
   if (exif) *exif = std::move(metadata);
+  if (out_parsed_icc) *out_parsed_icc = parsed_icc;
   return info;
 }
 
+SourceInfo inspect_tiff_metadata(const std::filesystem::path& path,
+                                 std::vector<uint8_t>* exif) {
+  auto tiff = open_tiff(path, "r");
+  return inspect_opened_tiff(tiff.get(), path, exif, nullptr);
+}
+
 DecodedImage decode_tiff_input(const std::filesystem::path& path) {
+  auto tiff = open_tiff(path, "r");
   DecodedImage decoded;
-  decoded.info = inspect_tiff_metadata(path, &decoded.exif);
+  IccSignal parsed_icc;
+  decoded.info = inspect_opened_tiff(tiff.get(), path, &decoded.exif, &parsed_icc);
   if (decoded.info.gain_map_present) {
     throw std::runtime_error("gain-map TIFF detected; Adobe SubIFD reconstruction is not yet a validated direct-HDR input path");
   }
-  if ((decoded.info.transfer != 16 && decoded.info.transfer != 18) ||
-      (decoded.info.primaries != 1 && decoded.info.primaries != 9 &&
-       decoded.info.primaries != 12)) {
+  const bool is_sdr = decoded.info.asset_kind != "direct-hdr";
+#if !defined(_WIN32) && !defined(__ANDROID__)
+  if (is_sdr) {
     return decoded;
   }
-  auto tiff = open_tiff(path, "r");
+#endif
   uint16_t samples = 0, bits = 0, sample_format = SAMPLEFORMAT_UINT, photometric = 0, planar = 0;
   TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLESPERPIXEL, &samples);
   TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_BITSPERSAMPLE, &bits);
   TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_SAMPLEFORMAT, &sample_format);
   TIFFGetField(tiff.get(), TIFFTAG_PHOTOMETRIC, &photometric);
+#if defined(_WIN32) || defined(__ANDROID__)
+  TIFFGetFieldDefaulted(tiff.get(), TIFFTAG_PLANARCONFIG, &planar);
+#else
   TIFFGetField(tiff.get(), TIFFTAG_PLANARCONFIG, &planar);
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
+  std::vector<float> hdr_float_rgb;
+  read_tiff_raster(tiff.get(), decoded, samples, bits, sample_format, photometric, planar,
+                   is_sdr, &parsed_icc, is_sdr ? nullptr : &hdr_float_rgb);
+#else
   if (samples != 3 || bits != 16 || sample_format != SAMPLEFORMAT_UINT ||
       photometric != PHOTOMETRIC_RGB || planar != PLANARCONFIG_CONTIG) {
     throw std::runtime_error("direct HDR TIFF input must be contiguous unsigned RGB16");
@@ -306,6 +775,7 @@ DecodedImage decode_tiff_input(const std::filesystem::path& path) {
       throw std::runtime_error("direct HDR TIFF input scanline decode failed");
     }
   }
+#endif
 #ifdef TIFFTAG_XMLPACKET
   uint32_t xmp_size = 0; void* xmp = nullptr;
   if (TIFFGetField(tiff.get(), TIFFTAG_XMLPACKET, &xmp_size, &xmp) == 1 && xmp && xmp_size > 0) {
@@ -314,29 +784,77 @@ DecodedImage decode_tiff_input(const std::filesystem::path& path) {
   }
 #endif
   if (decoded.info.original_orientation != 1) {
+#if defined(_WIN32) || defined(__ANDROID__)
+    const auto transformed = !hdr_float_rgb.empty()
+        ? orientation::normalize_rgb_float(
+              hdr_float_rgb, decoded.info.width, decoded.info.height,
+              decoded.info.original_orientation)
+        : orientation::normalize_rgb16(
+              decoded.rgb, decoded.info.width, decoded.info.height,
+              decoded.info.original_orientation);
+#else
     const auto transformed = orientation::normalize_rgb16(
         decoded.rgb, decoded.info.width, decoded.info.height,
         decoded.info.original_orientation);
+#endif
+    if (!decoded.alpha.empty()) {
+      orientation::normalize_plane16(decoded.alpha, decoded.info.width, decoded.info.height,
+                                     decoded.info.original_orientation);
+    }
     decoded.info.width = transformed.width;
     decoded.info.height = transformed.height;
   }
   orientation::set_xmp_orientation_to_one(decoded.xmp);
-  if (decoded.info.transfer == 18) {
-    const size_t count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
-    parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
-      for (size_t p = begin; p < end; ++p) {
-        const auto nits = transfer::hlg_to_linear_nits({
-            decoded.rgb[p * 3u] / 65535.0,
-            decoded.rgb[p * 3u + 1u] / 65535.0,
-            decoded.rgb[p * 3u + 2u] / 65535.0});
-        for (size_t c = 0; c < 3; ++c) decoded.rgb[p * 3u + c] =
-            static_cast<uint16_t>(std::llround(
-                transfer::nits_to_pq(nits[c]) * 65535.0));
-      }
-    });
+  if (is_sdr) {
+    return decoded;
   }
-  if (decoded.info.primaries == 12) convert_p3_pq_to_rec2020_pq(decoded.rgb);
-  else if (decoded.info.primaries == 1) convert_rec709_pq_to_rec2020_pq(decoded.rgb);
+  if (decoded.info.transfer == 18 || decoded.info.transfer == 16) {
+    // Floating samples have no integer bit-depth code range to expand.
+    if (decoded.info.range_known && !decoded.info.full_range && sample_format == SAMPLEFORMAT_IEEEFP)
+      throw std::runtime_error("narrow-range floating-point HDR TIFF is unsupported");
+    if (decoded.info.range_known && !decoded.info.full_range &&
+        sample_format == SAMPLEFORMAT_UINT && (bits == 8 || bits == 16)) {
+      parallel_pixel_blocks(decoded.rgb.size(), [&](size_t begin, size_t end) {
+        if (bits == 8) {
+          for (size_t i = begin; i < end; ++i) {
+            const double v = static_cast<double>(decoded.rgb[i] / 257u);
+            const double expanded = std::clamp((v - 16.0) / 219.0, 0.0, 1.0);
+            decoded.rgb[i] = static_cast<uint16_t>(std::llround(expanded * 65535.0));
+          }
+        } else {
+          for (size_t i = begin; i < end; ++i) {
+            const double expanded = std::clamp(
+                (static_cast<double>(decoded.rgb[i]) - 4096.0) / 56064.0, 0.0, 1.0);
+            decoded.rgb[i] = static_cast<uint16_t>(std::llround(expanded * 65535.0));
+          }
+        }
+      });
+    }
+#if defined(_WIN32) || defined(__ANDROID__)
+    uint32_t icc_size = 0;
+    void* icc_ptr = nullptr;
+    TIFFGetField(tiff.get(), TIFFTAG_ICCPROFILE, &icc_size, &icc_ptr);
+    if (icc_ptr && icc_size && decoded.info.resolved_signaling_source == "ICC" &&
+        !hdr_color(decoded.info.primaries, decoded.info.transfer) &&
+        convert_hdr_with_icc_to_rec2020_pq(decoded, {static_cast<const uint8_t*>(icc_ptr), icc_size},
+                                           decoded.info.transfer, hdr_float_rgb)) {
+      return decoded;
+    }
+    if (!hdr_float_rgb.empty()) {
+      decoded.rgb.resize(hdr_float_rgb.size());
+      parallel_pixel_blocks(hdr_float_rgb.size(), [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+          decoded.rgb[i] = static_cast<uint16_t>(std::lround(std::clamp(hdr_float_rgb[i], 0.0f, 1.0f) * 65535.0f));
+        }
+      });
+    }
+#endif
+    if (decoded.info.transfer == 18) {
+      convert_hlg_to_rec2020_pq(decoded.rgb, decoded.info.primaries);
+    } else {
+      convert_pq_to_rec2020_pq(decoded.rgb, decoded.info.primaries);
+    }
+  }
   return decoded;
 }
 

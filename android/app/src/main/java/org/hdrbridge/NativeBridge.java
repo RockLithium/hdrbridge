@@ -20,6 +20,12 @@ public final class NativeBridge {
   public static native int previewMaxTextureSize();
   public static native long previewDecode(String path, int maxDimension);
   public static native float[] previewStats(long handle);
+  public static native void previewSetLuma(long handle, int mode, float targetNits, float mult, float bias, float colorBoost, int bypass);
+  public static native int[] previewHistogram(long handle);
+  public static native int[] previewHistogramLive(long handle, int bypass);
+  public static native String[] previewCaptions(long handle);
+  public static native void previewSetFrame(long handle, int enabled);
+  public static native void previewSetFrameAssets(long handle, String fontPath, String logoDir);
   public static native int previewAttachSurface(long handle, android.view.Surface surface);
   public static native int previewRender(long handle, int width, int height, float scale, float x, float y, float displayHeadroom);
   public static native void previewDetachSurface(long handle);

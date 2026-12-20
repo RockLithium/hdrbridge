@@ -16,6 +16,10 @@ enum class HdrTransfer : uint8_t {
   hlg_bt2100,
 };
 
+// Straight Rec.2020 linear RGB (cd/m²). Composite alpha after mapping.
+std::array<double, 3> map_preview_rgb(const std::array<double, 3>& rgb,
+                                      double reference, double target, double bias, double boost);
+
 struct SourceInfo {
   std::filesystem::path path;
   std::string format;
@@ -88,6 +92,10 @@ struct SourceInfo {
   std::string icc_transfer_interpretation = "Unknown";
   std::string resolved_signaling_source = "Unknown";
   bool color_signaling_conflict = false;
+  std::string color_model;
+  bool is_float = false;
+  bool has_alpha = false;
+  std::string signal_warning;
   std::string pixel_format;
   uint32_t bit_depth = 0;
   std::string chroma;
@@ -152,6 +160,13 @@ struct ConversionOptions {
   bool overwrite = false;
   // Gain-map inspection/export only: original, png, tiff, or jpeg.
   std::string gainmap_export_format = "original";
+  bool photo_frame = false;
+  // mode: "identity" | "nits" | "mult"
+  std::string luma_adjust_mode = "identity";
+  double luma_target_nits = 1000.0;
+  double luma_multiplier = 1.0;
+  double luma_midtone_follow = 0.50;
+  double luma_color_boost = 0.0;
 };
 
 struct TimingDiagnostics {
@@ -200,6 +215,7 @@ struct Verification {
   uint32_t gain_map_channels = 0;
   double gain_map_channel_difference_max = 0.0;
   std::string peak_choice_reason;
+  bool input_gain_map_formula_checked = false;
   double input_gain_map_formula_max_error = 0.0;
   std::vector<std::string> checks;
 };
@@ -221,7 +237,26 @@ struct PreviewImage {
   uint32_t width = 0;
   uint32_t height = 0;
   std::vector<uint16_t> rgba_fp16;
+  double peak_p9995_nits = 0.0;
+  double reference_nits = 0.0;  // SDR white, HDR percentile, or sparse-highlight maximum
+  bool is_sdr = false;
+  std::string frame_caption1;
+  std::string frame_caption2;
+  std::vector<uint8_t> exif;
+  std::vector<uint8_t> xmp;
   TimingDiagnostics timings;
+};
+
+struct PreviewFrameOverlay {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  float ox_norm = 0.0f;
+  float oy_norm = 0.0f;
+  float w_norm = 1.0f;
+  float h_norm = 1.0f;
+  float radius_norm = 0.0f;
+  float shadow_sigma_norm = 0.0f;
+  std::vector<uint8_t> text_alpha;  // width * height white logo + caption alpha mask
 };
 
 using ProgressCallback = std::function<void(int, const std::string&)>;
@@ -240,6 +275,13 @@ PreviewImage decode_preview(const std::filesystem::path& input,
                             uint32_t max_dimension = 1920,
                             ProgressCallback progress = {},
                             std::atomic_bool* cancel = nullptr);
+PreviewFrameOverlay render_preview_frame_overlay(
+    uint32_t src_w, uint32_t src_h,
+    const std::vector<uint8_t>& exif,
+    const std::vector<uint8_t>& xmp,
+    const std::string& font_path,
+    const std::string& logo_dir,
+    uint32_t max_edge = 1024);
 Verification verify(const std::filesystem::path& output,
                     const std::string& mode);
 std::string to_json(const SourceInfo& info);

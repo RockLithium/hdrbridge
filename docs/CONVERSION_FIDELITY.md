@@ -23,7 +23,7 @@ Accepted HDR inputs become an oriented Rec.2020/PQ RGB16 working image. Linear-l
 | Direct HLG HEIF/HSP/PNG/AVIF/JXL | inverse HLG OETF and BT.2100 OOTF, then Rec.2020/PQ RGB16 using the reference display model       | High-fidelity for the same display model, not code-value lossless                         |
 | FP16 scRGB JXR                   | linear scRGB at 80 nit reference white, converted to Rec.2020/PQ RGB16                            | Negative or out-of-range Rec.2020 values are clipped; source FP16 is not retained         |
 
-An ordinary SDR file without gain-map, PQ or HLG data is rejected as an HDR source rather than silently promoted.
+On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Windows and Android, SDR inputs decode to Rec.2020/PQ at a 203-nit reference white; CMYK requires a matching ICC profile and rejects conflicting PQ/HLG tags.
 
 ## Output characterization
 
@@ -38,8 +38,6 @@ An ordinary SDR file without gain-map, PQ or HLG data is rejected as an HDR sour
 | 10-bit PQ/HLG AVIF          | Compact HDR with 10-bit quantization and AV1 compression                                                       | Not lossless                                                                                                                                                        |
 | RGB ISO gain-map AVIF       | Display-adaptive HDR with an SDR base and full-resolution RGB map by default                                   | Not lossless                                                                                                                                                        |
 | Gain-map extraction         | Exposes the encoded map rather than reconstructing an HDR image                                                | Original JXL is byte-exact; original JPEG and OPPO `jxrs` HEIC preserve embedded JPEG scan data; PNG/TIFF preserve decoded samples; JPEG re-encode is lossy |
-| Photo Frame UHDR JPEG | Opaque photograph samples are retained before encoding; the border and rounded edges are newly composed | Not lossless; JPEG quality and gain-map encoding are lossy                                                                                                          |
-| Photo Frame HDR PNG   | Opaque photograph samples remain in the framed RGB16 raster within the selected gamut and transfer     | Deflate is exact for the framed RGB16 buffer                                                                                                                       |
-| Photo Frame HDR AVIF  | Opaque photograph samples remain in the framed RGB16 raster before 10-bit 4:4:4 AV1 encoding           | Not lossless; AV1 compression and 10-bit quantization are lossy                                                                                                    |
+| Frame overlay (standard outputs) | Direct outputs preserve opaque interior samples before encoding; gain-map JPEG/AVIF/JXL preserve both unframed SDR/HDR interiors and recompute the gain map | Same codec scope as the underlying output format |
 
 Each encoder is followed by a format-appropriate readback check, except for portable jxrlib JPEG XR builds on Web and Android. Verification covers structure, color signaling, dimensions, numerical range and, where applicable, exact equality with the encoder input buffer.

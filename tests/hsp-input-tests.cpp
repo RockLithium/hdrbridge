@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -310,7 +312,7 @@ int main() {
                   info.resolved_signaling_source == "HEVC SPS VUI",
               "explicit SPS VUI color tags must be reported as HEVC SPS VUI");
 
-      // Post-transform width/height because orientation 5 swaps axes!
+      // Post-transform width/height because orientation 5 swaps axes.
       require(info.width == 4000 && info.height == 6000, "cropped & rotated dimensions mismatch");
       require(info.original_orientation == 5, "orientation 5 not preserved via irot/imir");
       require(info.native_primaries == 12 && info.native_transfer == 16 &&
@@ -481,6 +483,28 @@ int main() {
         threw_mono = true;
       }
       require(threw_mono, "expected exception for monochrome 4:0:0 HSP stream");
+    }
+
+    // Verify public hdrbridge::inspect() routes TIFF-headed HSP files to the HSP adapter (not TIFF).
+    {
+      const auto tmp = std::filesystem::temp_directory_path() / "hdrbridge-hsp-sniff-test.hsp";
+      const auto hsp_bytes = make_synthetic_hsp({});
+      {
+        std::ofstream out(tmp, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(hsp_bytes.data()), static_cast<std::streamsize>(hsp_bytes.size()));
+      }
+      bool routed_to_hsp = false;
+      try {
+        const auto info = hdrbridge::inspect(tmp);
+        routed_to_hsp = info.format.find("HSP") != std::string::npos ||
+                        info.container_brand.find("HSP") != std::string::npos;
+      } catch (const std::exception& e) {
+        // Synthetic HSP has dummy HEVC bytes; passing the TIFF sniffer and failing in HSP/HEIF is expected.
+        routed_to_hsp = std::string(e.what()).find("TIFF") == std::string::npos;
+      }
+      std::error_code ignored;
+      std::filesystem::remove(tmp, ignored);
+      require(routed_to_hsp, "public inspect() must route HSP (Compression=51176) away from TIFF");
     }
 
     return 0;

@@ -3,6 +3,7 @@
 #include "output_naming.h"
 #include "hdrbridge_version.h"
 #include "app_update.h"
+#include "edit_panel.h"
 #include "ui_language.h"
 
 #include <Windows.h>
@@ -81,6 +82,19 @@ constexpr UINT ID_TASK_REMOVE_ALL = 4018;
 constexpr UINT ID_TASK_START = 4019;
 constexpr UINT IDC_PREVIEW_ZOOM = 5001;
 constexpr UINT IDC_PREVIEW_FULLSCREEN = 5002;
+constexpr UINT IDC_PREVIEW_COLLAPSE = 5003;
+constexpr UINT IDC_PREVIEW_RESET = 5004;
+constexpr UINT IDC_PREVIEW_SLIDER_NITS = 5005;
+constexpr UINT IDC_PREVIEW_SLIDER_MULT = 5006;
+constexpr UINT IDC_PREVIEW_SLIDER_BIAS = 5007;
+constexpr UINT IDC_PREVIEW_SLIDER_COLOR = 5008;
+constexpr UINT IDC_PREVIEW_PRESET_005 = 5009;
+constexpr UINT IDC_PREVIEW_PRESET_020 = 5010;
+constexpr UINT IDC_PREVIEW_PRESET_050 = 5011;
+constexpr UINT IDC_PREVIEW_PRESET_080 = 5012;
+constexpr UINT IDC_PREVIEW_PRESET_095 = 5013;
+constexpr UINT IDC_PREVIEW_EYE_LIFT = 5014;
+constexpr UINT IDC_PREVIEW_EYE_COLOR = 5015;
 
 enum ControlId {
   IDC_OPEN = 100,
@@ -129,16 +143,22 @@ enum ControlId {
   ,IDC_REMOVE_ALL_TASKS
   ,IDC_TIFF_COMPRESSION
   ,IDC_GAINMAP_EXPORT_FORMAT
-  ,IDC_FRAME_EXPORT_FORMAT
   ,IDC_PREVIEW_TOGGLE
+  ,IDC_LOOK_LABEL
+  ,IDC_LUMA_SUMMARY
+  ,IDC_LUMA_ADJUST
+  ,IDC_LUMA_RESET
+  ,IDC_PHOTO_FRAME
+  ,IDC_RIGHT_SPLITTER
 };
 
 enum class QueueStatus { pending, running, success, skipped, failed };
 
-class PreviewRenderer;
-
 struct TaskOptions {
   hdrbridge::ConversionOptions conversion;
+  // Editor preferences survive suppression in the effective encoder options.
+  bool raw_exif = true;
+  bool raw_xmp = true;
   std::wstring mode;
   bool use_source_folder = true;
   std::filesystem::path selected_folder;
@@ -277,6 +297,9 @@ struct PreviewWorker {
             } catch (const std::exception&) {
               mip_levels.clear();
             }
+            hdrbridge::preview::premultiply_for_upload(image.rgba_fp16, job.cancel.get());
+            for (auto& level : mip_levels)
+              hdrbridge::preview::premultiply_for_upload(level.rgba_fp16, job.cancel.get());
             if (!job.cancel->load()) {
               auto payload = std::make_unique<PreviewPayload>(
                   PreviewPayload{job.generation, std::move(image), std::move(mip_levels)});
@@ -345,7 +368,6 @@ struct AppState {
   HWND gainmap_channels = nullptr;
   HWND tiff_compression = nullptr;
   HWND gainmap_export_format = nullptr;
-  HWND frame_export_format = nullptr;
   HWND source_folder = nullptr;
   HWND choose_folder = nullptr;
   HWND folder_path = nullptr;
@@ -370,6 +392,31 @@ struct AppState {
   HWND reset_layout = nullptr;
   HWND reset_settings = nullptr;
   HWND preview_toggle = nullptr;
+  std::unique_ptr<hdrbridge::desktop::EditWorkbench> edit_workbench;
+  bool left_collapsed = false;
+  bool right_collapsed = false;
+  bool preview_fullscreen = false;
+  WINDOWPLACEMENT fs_saved_placement{sizeof(WINDOWPLACEMENT)};
+  LONG_PTR fs_saved_style = 0;
+  HWND right_splitter = nullptr;
+  HWND look_label = nullptr;
+  HWND luma_summary = nullptr;
+  HWND luma_adjust = nullptr;
+  HWND luma_reset = nullptr;
+  HWND photo_frame_check = nullptr;
+  std::string luma_mode = "identity";  // "identity" | "nits" | "mult"
+  double luma_target_nits = 1000.0;
+  double luma_multiplier = 1.0;
+  double luma_midtone_follow = 0.50;
+  double luma_color_boost = 0.0;
+  bool photo_frame_enabled = false;
+  // Backup while editing a single queued task
+  std::string backup_luma_mode = "identity";
+  double backup_luma_target_nits = 1000.0;
+  double backup_luma_multiplier = 1.0;
+  double backup_luma_midtone_follow = 0.50;
+  double backup_luma_color_boost = 0.0;
+  bool backup_photo_frame_enabled = false;
   HWND vertical_splitter = nullptr;
   HWND horizontal_splitter = nullptr;
   HWND tasks = nullptr;
@@ -405,11 +452,12 @@ struct AppState {
   bool running = false;
   bool dark = false;
   int right_panel_width = 620;
-  int activity_panel_height = 230;
+  int tri_left_width = 500;
+  int tri_right_width = 500;
+  int activity_panel_height = 210;
   int files_panel_height = 270;
   int active_format = 0;
   int last_encoding_format = -1;
-  int last_encoding_frame_export = -1;
   bool use_suffix_enabled = true;
   bool updating_suffix_ui = false;
   struct DesktopFormatOptions {
@@ -437,7 +485,6 @@ struct AppState {
   std::filesystem::path backup_selected_folder;
   int backup_collision = 0;
   std::array<DesktopFormatOptions, 8> backup_format_options{};
-  std::unique_ptr<PreviewRenderer> preview_renderer;
   PreviewWorker preview_worker;
   std::shared_ptr<std::atomic_bool> preview_cancel;
   uint64_t preview_generation = 0;
@@ -750,1008 +797,6 @@ std::pair<LRESULT, LRESULT> measure_native_combo_heights(HFONT font, UINT dpi) {
   }
   return {sel_h, list_h};
 }
-
-class PreviewRenderer {
- public:
-  explicit PreviewRenderer(HWND owner) : owner_(owner) {}
-  ~PreviewRenderer() {
-    if (zoom_edit_) RemoveWindowSubclass(zoom_edit_, zoom_edit_subclass, 1);
-    if (zoom_combo_) RemoveWindowSubclass(zoom_combo_, zoom_combo_subclass, 1);
-    if (window_) DestroyWindow(window_);
-    if (surface_brush_) DeleteObject(surface_brush_);
-    if (toolbar_font_) DeleteObject(toolbar_font_);
-    if (cjk_toolbar_font_) DeleteObject(cjk_toolbar_font_);
-    if (icon_font_) DeleteObject(icon_font_);
-  }
-
-  HWND create() {
-    static std::once_flag registered;
-    std::call_once(registered, [] {
-      WNDCLASSEXW cls{sizeof(cls)};
-      cls.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
-      cls.hInstance = GetModuleHandleW(nullptr);
-      cls.lpfnWndProc = &PreviewRenderer::window_proc;
-      cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-      cls.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101));
-      cls.hIconSm = cls.hIcon;
-      cls.lpszClassName = L"HDRBridgePreviewWindow";
-      RegisterClassExW(&cls);
-    });
-    window_ = CreateWindowExW(
-        0, L"HDRBridgePreviewWindow", L"HDR Bridge",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-        720, 960, nullptr, nullptr, GetModuleHandleW(nullptr), this);
-    if (!window_) {
-      error_ = HB_UI("Could not create the HDR preview window.");
-      return nullptr;
-    }
-    ui::set_text(window_, HB_UI("HDR Bridge — Preview"));
-    create_toolbar();
-    try {
-      create_device();
-    } catch (const std::exception& error) {
-      error_ = widen(error.what());
-    }
-    apply_window_theme();
-    reset_layout();
-    return window_;
-  }
-
-  HWND window() const { return window_; }
-  bool ready() const { return device_ && swapchain_ && rtv_; }
-  const std::wstring& error() const { return error_; }
-
-  void show(bool visible) {
-    if (!window_) return;
-    if (visible) {
-      if (!IsWindowVisible(window_)) {
-        reset_layout();
-      }
-      ShowWindow(window_, SW_SHOW);
-      render();
-    } else {
-      ShowWindow(window_, SW_HIDE);
-    }
-  }
-
-  void reset_layout() {
-    if (!window_) return;
-    if (fullscreen_) toggle_fullscreen();
-    if (IsZoomed(window_)) ShowWindow(window_, SW_RESTORE);
-    RECT owner_rect{};
-    GetWindowRect(owner_, &owner_rect);
-    HMONITOR monitor = MonitorFromWindow(owner_, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{sizeof(info)};
-    GetMonitorInfoW(monitor, &info);
-    const RECT work = info.rcWork;
-    const int work_height = work.bottom - work.top;
-    const int desired_height = std::clamp(static_cast<int>(owner_rect.bottom - owner_rect.top),
-                                          480, std::max(480, work_height));
-    const int height = std::min(desired_height, work_height);
-    const int width = std::max(360, height * 3 / 4);
-    const int x = owner_rect.right + 8;
-    const int y = std::clamp(static_cast<int>(owner_rect.top),
-                             static_cast<int>(work.top),
-                             static_cast<int>(work.bottom - height));
-    SetWindowPos(window_, nullptr, x, y, width, height,
-                 SWP_NOACTIVATE | SWP_NOZORDER);
-  }
-
-
-  static LRESULT CALLBACK zoom_edit_subclass(HWND edit, UINT message, WPARAM wparam,
-                                             LPARAM lparam, UINT_PTR, DWORD_PTR data) {
-    auto* self = reinterpret_cast<PreviewRenderer*>(data);
-    if (message == WM_CHAR && (wparam == L'\r' || wparam == L'\n' || wparam == VK_ESCAPE)) {
-      return 0;
-    }
-    if (message == WM_KEYDOWN && self) {
-      if (wparam == VK_RETURN) {
-        self->commit_zoom_edit();
-        if (self->window_) SetFocus(self->window_);
-        return 0;
-      }
-      if (wparam == VK_ESCAPE) {
-        self->zoom_edit_dirty_ = false;
-        self->sync_zoom_combo();
-        if (self->window_) SetFocus(self->window_);
-        return 0;
-      }
-    }
-    if (message == WM_KILLFOCUS && self && self->window_) {
-      HWND next = reinterpret_cast<HWND>(wparam);
-      if (next != nullptr && (next == self->window_ || IsChild(self->window_, next))) {
-        COMBOBOXINFO info{sizeof(info)};
-        const bool has_info = self->zoom_combo_ && GetComboBoxInfo(self->zoom_combo_, &info);
-        if (next != self->zoom_combo_ && next != edit &&
-            (!has_info || next != info.hwndList)) {
-          self->commit_zoom_edit();
-        }
-      }
-    }
-    if (message == WM_PAINT && self && self->toolbar_font_ && GetFocus() != edit) {
-      const int length = GetWindowTextLengthW(edit);
-      std::wstring text(static_cast<size_t>(std::max(length, 0)) + 1u, L'\0');
-      if (length > 0) GetWindowTextW(edit, text.data(), length + 1);
-      text.resize(static_cast<size_t>(std::max(length, 0)));
-      const bool has_non_ascii = std::any_of(text.begin(), text.end(),
-                                             [](wchar_t ch) { return ch >= 0x80; });
-      if (has_non_ascii) {
-        PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(edit, &ps);
-        RECT rc{};
-        GetClientRect(edit, &rc);
-        const COLORREF bg = self->dark_ ? RGB(35, 39, 45) : RGB(255, 255, 255);
-        const COLORREF fg = self->dark_ ? RGB(235, 239, 243) : RGB(28, 35, 43);
-        HBRUSH brush = CreateSolidBrush(bg);
-        FillRect(dc, &rc, brush);
-        DeleteObject(brush);
-        rc.left += MulDiv(2, GetDpiForWindow(edit), 96);
-        SetTextColor(dc, fg);
-        draw_mixed_text(dc, self->toolbar_font_, self->cjk_toolbar_font_, text, rc,
-                        DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
-        EndPaint(edit, &ps);
-        return 0;
-      }
-    }
-    return DefSubclassProc(edit, message, wparam, lparam);
-  }
-
-  static LRESULT CALLBACK zoom_combo_subclass(HWND control, UINT message, WPARAM wparam,
-                                              LPARAM lparam, UINT_PTR, DWORD_PTR data) {
-    auto* self = reinterpret_cast<PreviewRenderer*>(data);
-    if (message == WM_MOUSEMOVE) {
-      if (!GetPropW(control, L"HBHot")) {
-        SetPropW(control, L"HBHot", reinterpret_cast<HANDLE>(1));
-        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, control, 0};
-        TrackMouseEvent(&tme);
-        InvalidateRect(control, nullptr, FALSE);
-      }
-    } else if (message == WM_MOUSELEAVE) {
-      RemovePropW(control, L"HBHot");
-      InvalidateRect(control, nullptr, FALSE);
-    } else if (message == WM_ERASEBKGND) {
-      return 1;
-    } else if (message == WM_PAINT && self) {
-      PAINTSTRUCT ps{};
-      HDC dc = BeginPaint(control, &ps);
-      RECT rc{};
-      GetClientRect(control, &rc);
-      const UINT dpi = GetDpiForWindow(control);
-      const int btn_w = MulDiv(22, dpi, 96);
-      const COLORREF surf = self->dark_ ? RGB(35, 39, 45) : RGB(255, 255, 255);
-      const COLORREF bg = self->dark_ ? RGB(24, 27, 31) : RGB(244, 246, 248);
-      const COLORREF fg = self->dark_ ? RGB(235, 239, 243) : RGB(28, 35, 43);
-      draw_combo_chrome(dc, control, rc, self->dark_, surf, bg, fg,
-                        RGB(140, 148, 158), btn_w);
-      EndPaint(control, &ps);
-      if (self->zoom_edit_) InvalidateRect(self->zoom_edit_, nullptr, FALSE);
-      return 0;
-    } else if (message == WM_NCDESTROY) {
-      RemovePropW(control, L"HBHot");
-    }
-    return DefSubclassProc(control, message, wparam, lparam);
-  }
-
-  void create_toolbar() {
-    zoom_combo_ = CreateWindowExW(
-        0, WC_COMBOBOXW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | CBS_DROPDOWN | CBS_AUTOHSCROLL |
-            CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
-        0, 0, 110, 240, window_,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_ZOOM)),
-        GetModuleHandleW(nullptr), nullptr);
-    for (const wchar_t* item : {HB_UI("Fit"), L"25%", L"50%", L"100%", L"200%", L"400%"}) {
-      ui::send(zoom_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
-    }
-    SendMessageW(zoom_combo_, CB_SETCURSEL, 0, 0);
-    SetWindowSubclass(zoom_combo_, zoom_combo_subclass, 1,
-                      reinterpret_cast<DWORD_PTR>(this));
-    COMBOBOXINFO info{sizeof(info)};
-    if (GetComboBoxInfo(zoom_combo_, &info) && info.hwndItem) {
-      zoom_edit_ = info.hwndItem;
-      SetWindowSubclass(zoom_edit_, zoom_edit_subclass, 1,
-                        reinterpret_cast<DWORD_PTR>(this));
-    }
-    fullscreen_button_ = CreateWindowExW(
-        0, L"BUTTON", L"\xE740", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        0, 0, 38, 30, window_,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PREVIEW_FULLSCREEN)),
-        GetModuleHandleW(nullptr), nullptr);
-    const UINT dpi = GetDpiForWindow(window_);
-    toolbar_font_ = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL,
-        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        ui_english_font_family());
-    cjk_toolbar_font_ = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL,
-        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        ui_cjk_font_family());
-    icon_font_ = CreateFontW(-MulDiv(14, dpi, 72), 0, 0, 0, FW_NORMAL,
-        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        L"Segoe MDL2 Assets");
-    SendMessageW(zoom_combo_, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(toolbar_font_), TRUE);
-    const auto [sel_h, list_h] = measure_native_combo_heights(
-        toolbar_font_, dpi);
-    SendMessageW(zoom_combo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), sel_h);
-    SendMessageW(zoom_combo_, CB_SETITEMHEIGHT, 0, list_h);
-    SendMessageW(fullscreen_button_, WM_SETFONT,
-                 reinterpret_cast<WPARAM>(icon_font_), TRUE);
-    layout_toolbar();
-  }
-
-  void layout_toolbar() {
-    if (!window_) return;
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    const int y = std::max(0, static_cast<int>(rect.bottom) - toolbar_height_ + 6);
-    MoveWindow(fullscreen_button_, std::max(8, static_cast<int>(rect.right) - 46),
-               y, 38, 30, TRUE);
-    MoveWindow(zoom_combo_, std::max(8, static_cast<int>(rect.right) - 164),
-               y, 110, 240, TRUE);
-  }
-
- private:
-  struct PreviewTexture {
-    hdrbridge::preview::Tile tile;
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
-  };
-  struct PreviewLevel {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    std::vector<hdrbridge::preview::TileSpan> cols;
-    std::vector<hdrbridge::preview::TileSpan> rows;
-    std::vector<PreviewTexture> textures;
-  };
-
-  PreviewLevel upload_level(uint32_t width, uint32_t height, const uint16_t* rgba_fp16) {
-    PreviewLevel level{
-        width,
-        height,
-        hdrbridge::preview::split_texture_axis(width, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION),
-        hdrbridge::preview::split_texture_axis(height, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION),
-        {}};
-    level.textures.reserve(level.cols.size() * level.rows.size());
-    for (const auto& y : level.rows) {
-      for (const auto& x : level.cols) {
-        const hdrbridge::preview::Tile tile{x, y};
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = tile.x.sample_length;
-        desc.Height = tile.y.sample_length;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        D3D11_SUBRESOURCE_DATA data{};
-        data.pSysMem = rgba_fp16 +
-            (static_cast<size_t>(tile.y.sample_offset) * width + tile.x.sample_offset) * 4u;
-        data.SysMemPitch = width * 8u;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
-        require_hr(device_->CreateTexture2D(&desc, &data, &texture), "create preview texture");
-        PreviewTexture item{tile, {}};
-        require_hr(device_->CreateShaderResourceView(texture.Get(), nullptr, &item.view),
-                   "create preview shader view");
-        level.textures.push_back(std::move(item));
-      }
-    }
-    return level;
-  }
-
- public:
-  void set_image(hdrbridge::PreviewImage image,
-                 std::vector<hdrbridge::preview::MipLevel> mip_levels = {}) {
-    try {
-      if (!ready()) create_device();
-      std::vector<PreviewLevel> levels;
-      std::vector<hdrbridge::preview::LevelExtent> extents;
-      levels.reserve(1u + mip_levels.size());
-      extents.reserve(1u + mip_levels.size());
-      levels.push_back(upload_level(image.width, image.height, image.rgba_fp16.data()));
-      extents.push_back({image.width, image.height});
-      for (const auto& mip : mip_levels) {
-        try {
-          levels.push_back(upload_level(mip.width, mip.height, mip.rgba_fp16.data()));
-          extents.push_back({mip.width, mip.height});
-        } catch (const std::exception&) {
-          break;
-        }
-      }
-      ID3D11ShaderResourceView* empty[2] = {nullptr, nullptr};
-      context_->PSSetShaderResources(0, 2, empty);
-      levels_ = std::move(levels);
-      level_extents_ = std::move(extents);
-      image_width_ = image.width;
-      image_height_ = image.height;
-      error_.clear();
-      fit_ = fitted_scale() < 1.0f;
-      zoom_ = 1.0f;
-      pan_x_ = pan_y_ = 0.0f;
-      if (fit_) sync_fit_combo();
-      else update_zoom_combo();
-      const std::wstring title = HB_UI("HDR Bridge — Preview — ") +
-          std::to_wstring(image_width_) + L" × " + std::to_wstring(image_height_);
-      ui::set_text(window_, title.c_str());
-      render();
-    } catch (const std::exception& error) {
-      error_ = widen(error.what());
-      clear();
-      ui::set_text(window_, HB_UI("HDR Bridge — Preview (unavailable)"));
-      if (window_) InvalidateRect(window_, nullptr, TRUE);
-    }
-  }
-
-  void clear() {
-    image_width_ = image_height_ = 0;
-    Microsoft::WRL::ComPtr<IDXGIDevice3> dxgi_device;
-    if (!levels_.empty()) {
-      levels_.clear();
-      level_extents_.clear();
-      context_->ClearState();
-      context_->Flush();
-      device_.As(&dxgi_device);
-    }
-    render();
-    if (dxgi_device) dxgi_device->Trim();
-  }
-
-  void refresh_fonts() {
-    if (!window_ || !zoom_combo_) return;
-    const UINT dpi = GetDpiForWindow(window_);
-    const auto next = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0,
-        FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        ui_english_font_family());
-    const auto next_cjk = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0,
-        FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
-        ui_cjk_font_family());
-    if (!next || !next_cjk) {
-      if (next) DeleteObject(next);
-      if (next_cjk) DeleteObject(next_cjk);
-      return;
-    }
-    SendMessageW(zoom_combo_, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
-    const auto [sel_h, list_h] = measure_native_combo_heights(next, dpi);
-    SendMessageW(zoom_combo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), sel_h);
-    SendMessageW(zoom_combo_, CB_SETITEMHEIGHT, 0, list_h);
-    if (toolbar_font_) DeleteObject(toolbar_font_);
-    if (cjk_toolbar_font_) DeleteObject(cjk_toolbar_font_);
-    toolbar_font_ = next;
-    cjk_toolbar_font_ = next_cjk;
-    InvalidateRect(window_, nullptr, TRUE);
-    if (zoom_edit_) InvalidateRect(zoom_edit_, nullptr, TRUE);
-  }
-
- private:
-  using ComPtr = Microsoft::WRL::ComPtr<IUnknown>;
-
-  static void require_hr(HRESULT result, const char* operation) {
-    if (FAILED(result)) {
-      std::ostringstream out;
-      out << operation << " failed (HRESULT 0x" << std::hex
-          << static_cast<uint32_t>(result) << ')';
-      throw std::runtime_error(out.str());
-    }
-  }
-
-  void apply_window_theme() {
-    DWORD light = 1;
-    DWORD size = sizeof(light);
-    const bool dark = RegGetValueW(
-        HKEY_CURRENT_USER,
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size) == ERROR_SUCCESS &&
-        light == 0;
-    dark_ = dark;
-    if (surface_brush_) DeleteObject(surface_brush_);
-    surface_brush_ = CreateSolidBrush(dark ? RGB(35, 39, 45) : RGB(255, 255, 255));
-    const BOOL dark_title = dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(window_, 20, &dark_title, sizeof(dark_title));
-    if (zoom_combo_) SetWindowTheme(zoom_combo_, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-    if (fullscreen_button_) SetWindowTheme(
-        fullscreen_button_, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-  }
-
-  static Microsoft::WRL::ComPtr<ID3DBlob> compile_shader(const char* source,
-                                                          const char* entry,
-                                                          const char* target) {
-    Microsoft::WRL::ComPtr<ID3DBlob> blob;
-    Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    const HRESULT result = D3DCompile(
-        source, std::strlen(source), nullptr, nullptr, nullptr, entry, target,
-        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
-    if (FAILED(result)) {
-      std::string message = errors
-          ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize())
-          : "shader compilation failed";
-      throw std::runtime_error(message);
-    }
-    return blob;
-  }
-
-  void create_device() {
-    if (ready()) return;
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    D3D_FEATURE_LEVEL selected{};
-    HRESULT result = D3D11CreateDevice(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, 2,
-        D3D11_SDK_VERSION, &device_, &selected, &context_);
-    if (FAILED(result)) {
-      result = D3D11CreateDevice(
-          nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 2,
-          D3D11_SDK_VERSION, &device_, &selected, &context_);
-    }
-    require_hr(result, "create D3D11 device");
-
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
-    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
-    require_hr(device_.As(&dxgi_device), "query DXGI device");
-    require_hr(dxgi_device->GetAdapter(&adapter), "query DXGI adapter");
-    require_hr(adapter->GetParent(IID_PPV_ARGS(&factory)), "query DXGI factory");
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
-    desc.SampleDesc.Count = 1;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    require_hr(factory->CreateSwapChainForHwnd(
-                    device_.Get(), window_, &desc, nullptr, nullptr, &swapchain_),
-                "create HDR preview swap chain");
-    factory->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
-    Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain3;
-    if (SUCCEEDED(swapchain_.As(&swapchain3))) {
-      UINT support = 0;
-      if (SUCCEEDED(swapchain3->CheckColorSpaceSupport(
-              DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &support)) &&
-          (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
-        swapchain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-      }
-    }
-
-    static constexpr char vertex_source[] = R"(
-      struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
-      VSOut main(uint id : SV_VertexID) {
-        float2 p[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
-        VSOut output;
-        output.position = float4(p[id], 0, 1);
-        output.uv = float2((p[id].x + 1) * 0.5, 1 - (p[id].y + 1) * 0.5);
-        return output;
-      }
-    )";
-    static constexpr char pixel_source[] = R"(
-      Texture2D image_texture0 : register(t0);
-      Texture2D image_texture1 : register(t1);
-      SamplerState image_sampler : register(s0);
-      cbuffer View : register(b0) {
-        float4 uv_transform0;
-        float4 uv_transform1;
-        float4 blend_params;
-      };
-      struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
-      float4 main(VSOut input) : SV_TARGET {
-        float4 c0 = image_texture0.Sample(
-            image_sampler, input.uv * uv_transform0.xy + uv_transform0.zw);
-        if (blend_params.x <= 0.0) return c0;
-        float4 c1 = image_texture1.Sample(
-            image_sampler, input.uv * uv_transform1.xy + uv_transform1.zw);
-        return lerp(c0, c1, blend_params.x);
-      }
-    )";
-    auto vertex = compile_shader(vertex_source, "main", "vs_5_0");
-    auto pixel = compile_shader(pixel_source, "main", "ps_5_0");
-    require_hr(device_->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(),
-                                           nullptr, &vertex_shader_), "create preview vertex shader");
-    require_hr(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(),
-                                          nullptr, &pixel_shader_), "create preview pixel shader");
-    D3D11_SAMPLER_DESC sampler_desc{};
-    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-    sampler_desc.AddressU = sampler_desc.AddressV = sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampler_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
-    require_hr(device_->CreateSamplerState(&sampler_desc, &sampler_), "create preview sampler");
-    D3D11_BUFFER_DESC view_desc{};
-    view_desc.ByteWidth = sizeof(float) * 12;
-    view_desc.Usage = D3D11_USAGE_DEFAULT;
-    view_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    require_hr(device_->CreateBuffer(&view_desc, nullptr, &view_buffer_),
-               "create preview view buffer");
-    create_render_target();
-  }
-
-  void create_render_target() {
-    if (!swapchain_) return;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
-    require_hr(swapchain_->GetBuffer(0, IID_PPV_ARGS(&back_buffer)), "get preview back buffer");
-    require_hr(device_->CreateRenderTargetView(back_buffer.Get(), nullptr, &rtv_),
-                "create preview render target");
-  }
-
-  void resize() {
-    if (!swapchain_) return;
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    const int content_height = std::max(0, static_cast<int>(rect.bottom) - toolbar_height_);
-    if (rect.right <= 0 || content_height <= 0) return;
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    if (rtv_ && SUCCEEDED(swapchain_->GetDesc1(&desc)) &&
-        desc.Width == static_cast<UINT>(rect.right) && desc.Height == static_cast<UINT>(rect.bottom)) {
-      return;
-    }
-    context_->OMSetRenderTargets(0, nullptr, nullptr);
-    rtv_.Reset();
-    if (SUCCEEDED(swapchain_->ResizeBuffers(0, static_cast<UINT>(rect.right),
-                                             static_cast<UINT>(rect.bottom),
-                                             DXGI_FORMAT_UNKNOWN, 0))) {
-      create_render_target();
-    }
-  }
-
-  void render() {
-    if (!ready()) {
-      if (window_) InvalidateRect(window_, nullptr, TRUE);
-      return;
-    }
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    const int content_height = std::max(0, static_cast<int>(rect.bottom) - toolbar_height_);
-    if (rect.right <= 0 || content_height <= 0) return;
-    const FLOAT clear[] = {0.015f, 0.017f, 0.02f, 1.0f};
-    context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
-    context_->ClearRenderTargetView(rtv_.Get(), clear);
-    if (!levels_.empty()) {
-      const float fit_scale = std::min(
-          static_cast<float>(rect.right) / image_width_,
-          static_cast<float>(content_height) / image_height_);
-      const float scale = fit_ ? fit_scale : zoom_;
-      const float draw_width = image_width_ * scale;
-      const float draw_height = image_height_ * scale;
-      const float draw_x = (rect.right - draw_width) * 0.5f + pan_x_;
-      const float draw_y = (content_height - draw_height) * 0.5f + pan_y_;
-      const auto selection = hdrbridge::preview::select_trilinear_levels(
-          image_width_, image_height_, scale, level_extents_);
-      const auto& level0 = levels_[selection.level0];
-      const auto& level1 = levels_[selection.level1];
-      const auto x_spans = hdrbridge::preview::trilinear_axis_spans(
-          image_width_, level0.width, level0.cols, level1.width, level1.cols, selection.blend);
-      const auto y_spans = hdrbridge::preview::trilinear_axis_spans(
-          image_height_, level0.height, level0.rows, level1.height, level1.rows, selection.blend);
-      const float sx0 = scale * (static_cast<float>(image_width_) / level0.width);
-      const float sy0 = scale * (static_cast<float>(image_height_) / level0.height);
-      const float sx1 = scale * (static_cast<float>(image_width_) / level1.width);
-      const float sy1 = scale * (static_cast<float>(image_height_) / level1.height);
-      context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
-      context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
-      context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
-      context_->PSSetConstantBuffers(0, 1, view_buffer_.GetAddressOf());
-      // Assign pixel centers to exactly one sub-rect. Keep the sampling transform
-      // in the original continuous coordinates even when the viewport snaps.
-      const auto pixel_edge = [](float edge) { return std::ceil(edge - 0.5f); };
-      for (const auto& ry : y_spans) {
-        const float top = std::max(0.0f, pixel_edge(draw_y + static_cast<float>(ry.base_start * scale)));
-        const float bottom = std::min(
-            static_cast<float>(content_height),
-            pixel_edge(draw_y + static_cast<float>(ry.base_end * scale)));
-        if (bottom <= top) continue;
-        for (const auto& rx : x_spans) {
-          const float left = std::max(0.0f, pixel_edge(draw_x + static_cast<float>(rx.base_start * scale)));
-          const float right = std::min(
-              static_cast<float>(rect.right),
-              pixel_edge(draw_x + static_cast<float>(rx.base_end * scale)));
-          if (right <= left) continue;
-          const auto& tex0 = level0.textures[ry.tile0 * level0.cols.size() + rx.tile0];
-          const auto& tex1 = level1.textures[ry.tile1 * level1.cols.size() + rx.tile1];
-          const D3D11_VIEWPORT viewport{left, top, right - left, bottom - top, 0.0f, 1.0f};
-          const float sw0 = tex0.tile.x.sample_length * sx0;
-          const float sh0 = tex0.tile.y.sample_length * sy0;
-          const float sw1 = tex1.tile.x.sample_length * sx1;
-          const float sh1 = tex1.tile.y.sample_length * sy1;
-          const float view[12] = {
-              viewport.Width / sw0, viewport.Height / sh0,
-              (left - (draw_x + tex0.tile.x.sample_offset * sx0)) / sw0,
-              (top - (draw_y + tex0.tile.y.sample_offset * sy0)) / sh0,
-              viewport.Width / sw1, viewport.Height / sh1,
-              (left - (draw_x + tex1.tile.x.sample_offset * sx1)) / sw1,
-              (top - (draw_y + tex1.tile.y.sample_offset * sy1)) / sh1,
-              selection.blend, 0.0f, 0.0f, 0.0f};
-          ID3D11ShaderResourceView* srvs[2] = {tex0.view.Get(), tex1.view.Get()};
-          context_->UpdateSubresource(view_buffer_.Get(), 0, nullptr, view, 0, 0);
-          context_->RSSetViewports(1, &viewport);
-          context_->PSSetShaderResources(0, 2, srvs);
-          context_->Draw(3, 0);
-        }
-      }
-    }
-    // Frame overlays can use the last viewport as their coordinate space.
-    const D3D11_VIEWPORT window_viewport{0.0f, 0.0f, static_cast<float>(rect.right),
-                                        static_cast<float>(rect.bottom), 0.0f, 1.0f};
-    context_->RSSetViewports(1, &window_viewport);
-    swapchain_->Present(1, 0);
-  }
-
-  float fitted_scale() const {
-    if (!window_ || image_width_ == 0 || image_height_ == 0) return 1.0f;
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    return std::min(static_cast<float>(std::max<LONG>(1, rect.right)) / image_width_,
-                    static_cast<float>(std::max<LONG>(1, rect.bottom - toolbar_height_)) /
-                        image_height_);
-  }
-
-  void clamp_pan() {
-    if (!window_ || image_width_ == 0 || image_height_ == 0) return;
-    if (fit_) {
-      pan_x_ = pan_y_ = 0.0f;
-      return;
-    }
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    const float viewport_width = static_cast<float>(std::max<LONG>(1, rect.right));
-    const float viewport_height = static_cast<float>(
-        std::max<LONG>(1, rect.bottom - toolbar_height_));
-    const float max_pan_x = std::max(0.0f, (image_width_ * zoom_ - viewport_width) * 0.5f);
-    const float max_pan_y = std::max(0.0f, (image_height_ * zoom_ - viewport_height) * 0.5f);
-    pan_x_ = std::clamp(pan_x_, -max_pan_x, max_pan_x);
-    pan_y_ = std::clamp(pan_y_, -max_pan_y, max_pan_y);
-  }
-
-  void sync_fit_combo() {
-    zoom_edit_dirty_ = false;
-    if (!zoom_combo_) return;
-    updating_zoom_text_ = true;
-    ui::set_text(zoom_combo_, HB_UI("Fit"));
-    SendMessageW(zoom_combo_, CB_SETCURSEL, 0, 0);
-    updating_zoom_text_ = false;
-  }
-
-  void set_zoom(float next, POINT anchor) {
-    if (image_width_ == 0 || image_height_ == 0) return;
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    const float fit = fitted_scale();
-    const float old_scale = fit_ ? fit : zoom_;
-    next = std::clamp(next, std::min(0.01f, fit), std::max(16.0f, fit));
-    if (fit_ && next == old_scale && (fit <= 0.01f || fit >= 16.0f)) return;
-    const float center_x = rect.right * 0.5f;
-    const float center_y = (rect.bottom - toolbar_height_) * 0.5f;
-    const float image_x = (anchor.x - center_x - pan_x_) / old_scale;
-    const float image_y = (anchor.y - center_y - pan_y_) / old_scale;
-    fit_ = false;
-    zoom_ = next;
-    pan_x_ = anchor.x - center_x - image_x * next;
-    pan_y_ = anchor.y - center_y - image_y * next;
-    clamp_pan();
-    update_zoom_combo();
-    render();
-  }
-
-  void set_fit() {
-    fit_ = true;
-    pan_x_ = pan_y_ = 0.0f;
-    sync_fit_combo();
-    render();
-  }
-
-  void update_zoom_combo() {
-    zoom_edit_dirty_ = false;
-    if (!zoom_combo_) return;
-    const int percent = static_cast<int>(std::lround(zoom_ * 100.0f));
-    int selection = CB_ERR;
-    const int values[] = {0, 25, 50, 100, 200, 400};
-    for (int index = 1; index < 6; ++index) {
-      if (values[index] == percent) selection = index;
-    }
-    updating_zoom_text_ = true;
-    const std::wstring label = std::to_wstring(percent) + L"%";
-    ui::set_text(zoom_combo_, label.c_str());
-    SendMessageW(zoom_combo_, CB_SETCURSEL, selection, 0);
-    if (selection == CB_ERR) ui::set_text(zoom_combo_, label.c_str());
-    updating_zoom_text_ = false;
-  }
-
-  void sync_zoom_combo() {
-    if (fit_) sync_fit_combo();
-    else update_zoom_combo();
-  }
-
-  bool apply_typed_zoom() {
-    if (updating_zoom_text_ || !zoom_combo_) return false;
-    wchar_t text[64]{};
-    GetWindowTextW(zoom_combo_, text, 64);
-    std::wstring value(text);
-    value.erase(std::remove_if(value.begin(), value.end(),
-        [](wchar_t ch) { return std::iswspace(ch) != 0; }), value.end());
-    if (!value.empty() && value.back() == L'%') value.pop_back();
-    if (_wcsicmp(value.c_str(), L"fit") == 0 || value == ui::render(HB_UI("Fit"))) {
-      set_fit();
-      return true;
-    }
-    wchar_t* end = nullptr;
-    const double percent = wcstod(value.c_str(), &end);
-    const float fit = fitted_scale();
-    const double min_percent = std::min(1.0, static_cast<double>(fit) * 100.0);
-    const double max_percent = std::max(1600.0, static_cast<double>(fit) * 100.0);
-    if (end == value.c_str() || *end != L'\0' || !std::isfinite(percent) ||
-        percent < min_percent || percent > max_percent) {
-      return false;
-    }
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    set_zoom(static_cast<float>(percent / 100.0),
-             POINT{rect.right / 2, (rect.bottom - toolbar_height_) / 2});
-    sync_zoom_combo();
-    return true;
-  }
-
-  void commit_zoom_edit() {
-    if (!zoom_edit_dirty_) return;
-    zoom_edit_dirty_ = false;
-    if (!apply_typed_zoom()) {
-      sync_zoom_combo();
-    }
-  }
-
-  void select_zoom(int selection) {
-    if (selection <= 0) {
-      set_fit();
-      return;
-    }
-    static constexpr float scales[] = {0.0f, 0.25f, 0.5f, 1.0f, 2.0f, 4.0f};
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    set_zoom(scales[std::clamp(selection, 1, 5)],
-             POINT{rect.right / 2, (rect.bottom - toolbar_height_) / 2});
-  }
-
-  void toggle_fullscreen() {
-    if (!window_) return;
-    if (!fullscreen_) {
-      saved_placement_.length = sizeof(saved_placement_);
-      GetWindowPlacement(window_, &saved_placement_);
-      saved_style_ = GetWindowLongPtrW(window_, GWL_STYLE);
-      MONITORINFO info{sizeof(info)};
-      GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &info);
-      SetWindowLongPtrW(window_, GWL_STYLE, saved_style_ & ~WS_OVERLAPPEDWINDOW);
-      SetWindowPos(window_, HWND_TOP, info.rcMonitor.left, info.rcMonitor.top,
-                   info.rcMonitor.right - info.rcMonitor.left,
-                   info.rcMonitor.bottom - info.rcMonitor.top,
-                   SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-      fullscreen_ = true;
-    } else {
-      SetWindowLongPtrW(window_, GWL_STYLE, saved_style_);
-      SetWindowPlacement(window_, &saved_placement_);
-      SetWindowPos(window_, nullptr, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-      fullscreen_ = false;
-    }
-  }
-
-  void draw_fallback(HDC dc) {
-    RECT rect{};
-    GetClientRect(window_, &rect);
-    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(220, 225, 232));
-    const std::wstring message = ui::render(error_.empty()
-        ? HB_UI("HDR preview is unavailable")
-        : HB_UI("HDR preview unavailable\r\n") + error_);
-    draw_mixed_multiline(dc, toolbar_font_, cjk_toolbar_font_, message, rect,
-                         DT_CENTER | DT_VCENTER);
-  }
-
-  static LRESULT CALLBACK window_proc(HWND window, UINT message,
-                                      WPARAM wparam, LPARAM lparam) {
-    auto* self = reinterpret_cast<PreviewRenderer*>(
-        GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (message == WM_NCCREATE) {
-      auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-      self = static_cast<PreviewRenderer*>(create->lpCreateParams);
-      SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-    }
-    if (!self) return DefWindowProcW(window, message, wparam, lparam);
-    switch (message) {
-      case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        if (self->ready()) self->render();
-        else self->draw_fallback(dc);
-        EndPaint(window, &paint);
-        return 0;
-      }
-      case WM_SIZE:
-        self->layout_toolbar();
-        self->resize();
-        if (!self->fit_ && self->image_width_ > 0 && self->image_height_ > 0) {
-          const float fit = self->fitted_scale();
-          const float clamped_zoom = std::clamp(
-              self->zoom_, std::min(0.01f, fit), std::max(16.0f, fit));
-          if (clamped_zoom != self->zoom_) {
-            self->zoom_ = clamped_zoom;
-            self->update_zoom_combo();
-          }
-        }
-        self->clamp_pan();
-        self->render();
-        return 0;
-      case WM_MEASUREITEM: {
-        auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lparam);
-        if (measure && measure->CtlType == ODT_COMBOBOX) {
-          measure->itemHeight = static_cast<UINT>(
-              MulDiv(20, GetDpiForWindow(window), 96));
-          return TRUE;
-        }
-        break;
-      }
-      case WM_DRAWITEM: {
-        const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
-        if (draw && draw->CtlID == IDC_PREVIEW_ZOOM &&
-            draw_combobox_item(draw, window, self->toolbar_font_,
-                               self->cjk_toolbar_font_, self->dark_,
-                               self->dark_ ? RGB(235, 239, 243) : RGB(28, 35, 43),
-                               RGB(140, 148, 158),
-                               self->dark_ ? RGB(35, 39, 45) : RGB(255, 255, 255))) {
-          return TRUE;
-        }
-        break;
-      }
-      case WM_COMMAND:
-        if (LOWORD(wparam) == IDC_PREVIEW_ZOOM && HIWORD(wparam) == CBN_SELCHANGE) {
-          self->select_zoom(static_cast<int>(SendMessageW(
-              self->zoom_combo_, CB_GETCURSEL, 0, 0)));
-          return 0;
-        }
-        if (LOWORD(wparam) == IDC_PREVIEW_ZOOM && HIWORD(wparam) == CBN_EDITCHANGE) {
-          if (!self->updating_zoom_text_) self->zoom_edit_dirty_ = true;
-          return 0;
-        }
-        if (LOWORD(wparam) == IDC_PREVIEW_FULLSCREEN && HIWORD(wparam) == BN_CLICKED) {
-          self->toggle_fullscreen();
-          return 0;
-        }
-        break;
-      case WM_SETCURSOR:
-        if (LOWORD(lparam) == HTCLIENT) {
-          SetCursor(LoadCursorW(nullptr,
-              self->dragging_ ? IDC_SIZEALL :
-              (!self->levels_.empty() ? IDC_HAND : IDC_ARROW)));
-          return TRUE;
-        }
-        break;
-      case WM_MOUSEWHEEL:
-        if ((GET_KEYSTATE_WPARAM(wparam) & MK_CONTROL) != 0) {
-          POINT anchor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-          ScreenToClient(window, &anchor);
-          const float current = self->fit_ ? self->fitted_scale() : self->zoom_;
-          self->set_zoom(current * (GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 1.2f : 1.0f / 1.2f),
-                         anchor);
-          return 0;
-        }
-        break;
-      case WM_LBUTTONDBLCLK: {
-        if (self->fit_) {
-          self->set_zoom(1.0f, POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)});
-        } else {
-          self->set_fit();
-        }
-        return 0;
-      }
-      case WM_NCLBUTTONDOWN:
-        self->commit_zoom_edit();
-        break;
-      case WM_RBUTTONDOWN:
-      case WM_MBUTTONDOWN:
-        if (GetFocus() == self->zoom_edit_) SetFocus(window);
-        self->commit_zoom_edit();
-        break;
-      case WM_LBUTTONDOWN:
-        if (GetFocus() == self->zoom_edit_) SetFocus(window);
-        self->commit_zoom_edit();
-        self->dragging_ = true;
-        self->drag_origin_ = POINT{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        self->drag_pan_x_ = self->pan_x_;
-        self->drag_pan_y_ = self->pan_y_;
-        SetCapture(window);
-        return 0;
-      case WM_MOUSEMOVE:
-        if (self->dragging_) {
-          if (self->fit_) return 0;
-          const int cursor_x = GET_X_LPARAM(lparam);
-          const int cursor_y = GET_Y_LPARAM(lparam);
-          const float raw_x = self->drag_pan_x_ + cursor_x - self->drag_origin_.x;
-          const float raw_y = self->drag_pan_y_ + cursor_y - self->drag_origin_.y;
-          self->pan_x_ = raw_x;
-          self->pan_y_ = raw_y;
-          self->clamp_pan();
-          if (self->pan_x_ != raw_x) {
-            self->drag_pan_x_ = self->pan_x_;
-            self->drag_origin_.x = cursor_x;
-          }
-          if (self->pan_y_ != raw_y) {
-            self->drag_pan_y_ = self->pan_y_;
-            self->drag_origin_.y = cursor_y;
-          }
-          self->render();
-          return 0;
-        }
-        break;
-      case WM_LBUTTONUP:
-        if (self->dragging_) {
-          self->dragging_ = false;
-          if (GetCapture() == window) ReleaseCapture();
-          return 0;
-        }
-        break;
-      case WM_KEYDOWN:
-        if (wparam == VK_ESCAPE && self->fullscreen_) {
-          self->toggle_fullscreen();
-          return 0;
-        }
-        break;
-      case WM_CTLCOLOREDIT: {
-        const auto dc = reinterpret_cast<HDC>(wparam);
-        SetBkColor(dc, self->dark_ ? RGB(35, 39, 45) : RGB(255, 255, 255));
-        SetTextColor(dc, self->dark_ ? RGB(235, 239, 243) : RGB(28, 35, 43));
-        return reinterpret_cast<LRESULT>(self->surface_brush_);
-      }
-      case WM_ERASEBKGND:
-        return 1;
-      case WM_CLOSE:
-        ShowWindow(window, SW_HIDE);
-        PostMessageW(self->owner_, WM_COMMAND,
-                     MAKEWPARAM(IDC_PREVIEW_TOGGLE, BN_CLICKED),
-                     reinterpret_cast<LPARAM>(window));
-        return 0;
-      case WM_NCDESTROY:
-        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-        break;
-    }
-    return DefWindowProcW(window, message, wparam, lparam);
-  }
-
-  HWND owner_ = nullptr;
-  HWND window_ = nullptr;
-  std::wstring error_;
-  uint32_t image_width_ = 0;
-  uint32_t image_height_ = 0;
-  Microsoft::WRL::ComPtr<ID3D11Device> device_;
-  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
-  Microsoft::WRL::ComPtr<IDXGISwapChain1> swapchain_;
-  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
-  std::vector<PreviewLevel> levels_;
-  std::vector<hdrbridge::preview::LevelExtent> level_extents_;
-  Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
-  Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
-  Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
-  Microsoft::WRL::ComPtr<ID3D11Buffer> view_buffer_;
-  HWND zoom_combo_ = nullptr;
-  HWND zoom_edit_ = nullptr;
-  HWND fullscreen_button_ = nullptr;
-  static constexpr int toolbar_height_ = 44;
-  bool dark_ = false;
-  bool fit_ = true;
-  float zoom_ = 1.0f;
-  float pan_x_ = 0.0f;
-  float pan_y_ = 0.0f;
-  bool dragging_ = false;
-  POINT drag_origin_{};
-  float drag_pan_x_ = 0.0f;
-  float drag_pan_y_ = 0.0f;
-  bool fullscreen_ = false;
-  LONG_PTR saved_style_ = 0;
-  WINDOWPLACEMENT saved_placement_{sizeof(WINDOWPLACEMENT)};
-  HFONT toolbar_font_ = nullptr;
-  HFONT cjk_toolbar_font_ = nullptr;
-  HFONT icon_font_ = nullptr;
-  HBRUSH surface_brush_ = nullptr;
-  bool updating_zoom_text_ = false;
-  bool zoom_edit_dirty_ = false;
-};
 
 std::wstring widen(const std::string& input) {
   if (input.empty()) return {};
@@ -2071,6 +1116,12 @@ void load_split_layout(AppState* state) {
   if (const auto value = read_layout_value(L"RightPanelWidth")) {
     state->right_panel_width = static_cast<int>(*value);
   }
+  if (const auto value = read_layout_value(L"TriLeftWidth")) {
+    state->tri_left_width = static_cast<int>(*value);
+  }
+  if (const auto value = read_layout_value(L"TriRightWidth")) {
+    state->tri_right_width = static_cast<int>(*value);
+  }
   if (const auto value = read_layout_value(L"ActivityPanelHeight")) {
     state->activity_panel_height = static_cast<int>(*value);
   }
@@ -2088,18 +1139,6 @@ int saved_index(const wchar_t* name, int fallback, int maximum) {
 
 std::wstring control_text(HWND control);
 
-int frame_export_index_for(const std::string& format) {
-  if (format == "png") return 1;
-  if (format == "avif") return 2;
-  return 0;
-}
-
-std::string frame_export_name_for(int index) {
-  if (index == 1) return "png";
-  if (index == 2) return "avif";
-  return "jpeg";
-}
-
 std::wstring default_suffix_for_format(int format_index, int transfer_index) {
   switch (format_index) {
     case 0: return L"_ultrahdr";
@@ -2111,7 +1150,6 @@ std::wstring default_suffix_for_format(int format_index, int transfer_index) {
     case 5: return transfer_index == 2 ? L"_gainmap" :
         transfer_index == 1 ? L"_direct-hlg10" : L"_direct-pq10";
     case 6: return L"_gainmap";
-    case 7: return L"_frame";
     default: return L"_ultrahdr";
   }
 }
@@ -2139,49 +1177,84 @@ AppState::DesktopFormatOptions default_format_options(int format) {
 }
 
 bool is_gainmap_options(int format, const AppState::DesktopFormatOptions& opt) {
-  return format == 0 || ((format == 3 || format == 5) && opt.transfer == 2) ||
-      (format == 7 && opt.frame_format == "jpeg");
+  return format == 0 || ((format == 3 || format == 5) && opt.transfer == 2);
 }
 
-bool has_selectable_gamut(int format, const AppState::DesktopFormatOptions& opt) {
-  return format == 1 || format == 2 || format == 3 || format == 5 ||
-      (format == 7 && opt.frame_format != "jpeg");
+bool has_selectable_gamut(int format, const AppState::DesktopFormatOptions& /*opt*/) {
+  return format == 1 || format == 2 || format == 3 || format == 5;
 }
 
 std::string active_gamut_for(int format, const AppState::DesktopFormatOptions& opt) {
-  if (format == 0 || (format == 7 && opt.frame_format == "jpeg")) return "p3";
+  if (format == 0) return "p3";
   return is_gainmap_options(format, opt) ? opt.gainmap_gamut : opt.direct_gamut;
 }
 
 void set_active_gamut(int format, AppState::DesktopFormatOptions& opt,
                       const std::string& gamut) {
-  if (format == 0 || (format == 7 && opt.frame_format == "jpeg")) return;
+  if (format == 0) return;
   if (is_gainmap_options(format, opt)) opt.gainmap_gamut = gamut;
   else opt.direct_gamut = gamut;
 }
 
 bool is_effective_lossless(int format, const AppState::DesktopFormatOptions& opt) {
-  return format == 1 || format == 2 || ((format == 3 || format == 4) && opt.lossless) ||
-      (format == 7 && opt.frame_format == "png");
+  return format == 1 || format == 2 || ((format == 3 || format == 4) && opt.lossless);
 }
 
-bool is_compression_slider(int format, const AppState::DesktopFormatOptions& opt) {
-  return format == 1 || format == 2 || (format == 7 && opt.frame_format == "png");
+bool is_compression_slider(int format, const AppState::DesktopFormatOptions& /*opt*/) {
+  return format == 1 || format == 2;
 }
 
-int& active_encoding_value(int format, AppState::DesktopFormatOptions& opt) {
-  if (format == 7) {
-    if (opt.frame_format == "png") return opt.frame_png_compression;
-    if (opt.frame_format == "avif") return opt.frame_avif_quality;
+int snap_quality_prev(int v, int step, int min_v) {
+  return std::max(min_v, static_cast<int>(std::ceil(static_cast<double>(v) / step - 1.0 - 1e-6)) * step);
+}
+
+int snap_quality_next(int v, int step, int max_v) {
+  return std::min(max_v, static_cast<int>(std::floor(static_cast<double>(v) / step + 1.0 + 1e-6)) * step);
+}
+
+LRESULT CALLBACK quality_slider_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                         UINT_PTR id, DWORD_PTR data) {
+  auto* state = reinterpret_cast<AppState*>(data);
+  if (msg == WM_NCDESTROY) {
+    RemoveWindowSubclass(hwnd, quality_slider_subclass, id);
+    return DefSubclassProc(hwnd, msg, wp, lp);
   }
+  if (state && (msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && (wp == VK_PRIOR || wp == VK_NEXT)))) {
+    const int format_index = std::clamp(
+        static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
+    const auto& opt = state->format_options[static_cast<size_t>(format_index)];
+    if (!is_compression_slider(format_index, opt)) {
+      const int cur = std::clamp(static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0)), 1, 100);
+      auto apply_pos = [&](int next, UINT code) {
+        SendMessageW(hwnd, TBM_SETPOS, TRUE, next);
+        SendMessageW(GetParent(hwnd), WM_HSCROLL,
+                     MAKEWPARAM(code, next), reinterpret_cast<LPARAM>(hwnd));
+      };
+      if (msg == WM_LBUTTONDOWN) {
+        RECT thumb{};
+        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+        const int x = GET_X_LPARAM(lp);
+        if (x < thumb.left || x > thumb.right) {
+          SetFocus(hwnd);
+          apply_pos(x < thumb.left ? snap_quality_prev(cur, 5, 1) : snap_quality_next(cur, 5, 100),
+                    x < thumb.left ? TB_PAGEUP : TB_PAGEDOWN);
+          return 0;
+        }
+      } else {
+        apply_pos(wp == VK_PRIOR ? snap_quality_prev(cur, 5, 1) : snap_quality_next(cur, 5, 100),
+                  wp == VK_PRIOR ? TB_PAGEUP : TB_PAGEDOWN);
+        return 0;
+      }
+    }
+  }
+  return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+int& active_encoding_value(int /*format*/, AppState::DesktopFormatOptions& opt) {
   return opt.quality;
 }
 
-int active_encoding_value(int format, const AppState::DesktopFormatOptions& opt) {
-  if (format == 7) {
-    if (opt.frame_format == "png") return opt.frame_png_compression;
-    if (opt.frame_format == "avif") return opt.frame_avif_quality;
-  }
+int active_encoding_value(int /*format*/, const AppState::DesktopFormatOptions& opt) {
   return opt.quality;
 }
 
@@ -2228,25 +1301,20 @@ void load_conversion_settings(AppState* state) {
         const auto parsed = nlohmann::json::parse(raw, nullptr, false);
         if (parsed.is_object()) {
           loaded_v3 = true;
-          state->active_format = std::clamp(json_int(parsed, "activeFormat", 0), 0, 7);
+          const int raw_format = json_int(parsed, "activeFormat", 0);
+          state->active_format = (raw_format >= 0 && raw_format <= 6) ? raw_format : 0;
           state->use_suffix_enabled = json_bool(parsed, "useSuffix", true);
           const auto formats_it = parsed.find("formats");
           if (formats_it != parsed.end() && formats_it->is_array()) {
             const auto& formats = *formats_it;
-            for (size_t i = 0; i < formats.size() && i < 8; ++i) {
+            for (size_t i = 0; i < formats.size() && i < 7; ++i) {
               if (!formats[i].is_object()) continue;
               const auto& entry = formats[i];
               auto& opt = state->format_options[i];
-              const std::string frame_fmt = json_string(entry, "frameFormat", opt.frame_format);
-              opt.frame_format = (frame_fmt == "png" || frame_fmt == "avif") ? frame_fmt : "jpeg";
-              const int max_transfer = (i == 3 || i == 5) ? 2 : (i == 1 || i == 7 ? 1 : 0);
+              const int max_transfer = (i == 3 || i == 5) ? 2 : (i == 1 ? 1 : 0);
               opt.transfer = std::clamp(json_int(entry, "transfer", opt.transfer), 0, max_transfer);
               opt.quality = std::clamp(json_int(entry, "quality", opt.quality), 1,
                                        (i == 1 || i == 2) ? 9 : 100);
-              opt.frame_png_compression = std::clamp(
-                  json_int(entry, "framePngCompression", opt.frame_png_compression), 1, 9);
-              opt.frame_avif_quality = std::clamp(
-                  json_int(entry, "frameAvifQuality", opt.frame_avif_quality), 1, 100);
               opt.scale_index = std::clamp(json_int(entry, "scaleIndex", opt.scale_index), 0, 2);
               opt.channels = std::clamp(json_int(entry, "channels", opt.channels), 0, 1);
               opt.extraction = std::clamp(json_int(entry, "extraction", opt.extraction), 0, 3);
@@ -2284,7 +1352,7 @@ void load_conversion_settings(AppState* state) {
       constexpr int migrated_format[] = {0, 1, 3, 4, 5, 2, 6};
       saved_format = migrated_format[saved_format];
     }
-    state->active_format = saved_format;
+    state->active_format = (saved_format >= 0 && saved_format <= 6) ? saved_format : 0;
     state->use_suffix_enabled = saved_index(L"UseSuffix", 1, 1) != 0;
     const int legacy_transfer = saved_index(L"OutputTransfer", 0, 2);
     const int legacy_gamut_cicp = saved_index(L"OutputGamutCicp", 9, 12);
@@ -2297,7 +1365,6 @@ void load_conversion_settings(AppState* state) {
     const bool lossless = saved_index(L"Lossless", 1, 1) != 0;
     const bool tiff_compressed = saved_index(L"TiffCompressed", 1, 1) != 0;
     const int gm_export = saved_index(L"GainMapExportFormat", 0, 3);
-    const int frame_export = saved_index(L"FrameExportFormat", 0, 2);
     constexpr size_t legacy_index_for_new[] = {0, 1, 5, 2, 3, 4, 6};
     std::array<int, 9> legacy_enc{95, 4, 6, 90, 95, 95, 95, 95, 4};
     for (size_t index = 0; index < legacy_enc.size(); ++index) {
@@ -2318,11 +1385,9 @@ void load_conversion_settings(AppState* state) {
       opt.xmp = copy_xmp;
       opt.compressed = tiff_compressed;
       opt.extraction = gm_export;
-      opt.frame_format = frame_export_name_for(frame_export);
       if (i == 3 || i == 4) opt.lossless = lossless;
-      if (i == saved_format) {
-        const int max_transfer = (i == 3 || i == 5) ? 2 :
-            (i == 1 || (i == 7 && opt.frame_format != "jpeg") ? 1 : 0);
+      if (i == saved_format && i < 7) {
+        const int max_transfer = (i == 3 || i == 5) ? 2 : (i == 1 ? 1 : 0);
         opt.transfer = std::clamp(legacy_transfer, 0, max_transfer);
         if (legacy_gamut_cicp == 12 || legacy_gamut_cicp == 9) {
           if (is_gainmap_options(i, opt)) opt.gainmap_gamut = legacy_gamut_cicp == 12 ? "p3" : "rec2020";
@@ -2336,7 +1401,6 @@ void load_conversion_settings(AppState* state) {
   SendMessageW(state->use_suffix, BM_SETCHECK,
                state->use_suffix_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   state->last_encoding_format = -1;
-  state->last_encoding_frame_export = -1;
 }
 
 void reset_conversion_settings(AppState* state) {
@@ -2349,7 +1413,6 @@ void reset_conversion_settings(AppState* state) {
   state->active_format = 0;
   state->use_suffix_enabled = true;
   state->last_encoding_format = -1;
-  state->last_encoding_frame_export = -1;
   SendMessageW(state->format, CB_SETCURSEL, 0, 0);
   SendMessageW(state->use_suffix, BM_SETCHECK, BST_CHECKED, 0);
   state->updating_suffix_ui = true;
@@ -2365,13 +1428,15 @@ void save_layout(AppState* state) {
     return;
   }
   write_layout_value(key, L"RightPanelWidth", static_cast<DWORD>(state->right_panel_width));
+  write_layout_value(key, L"TriLeftWidth", static_cast<DWORD>(state->tri_left_width));
+  write_layout_value(key, L"TriRightWidth", static_cast<DWORD>(state->tri_right_width));
   write_layout_value(key, L"ActivityPanelHeight", static_cast<DWORD>(state->activity_panel_height));
   write_layout_value(key, L"FilesPanelHeight", static_cast<DWORD>(state->files_panel_height));
   // If closing mid-task-edit, persist the main page's backed-up defaults rather than the task draft.
   auto saved_options = state->has_main_backup ? state->backup_format_options : state->format_options;
   const int format_index = state->has_main_backup
       ? state->backup_active_format
-      : std::clamp(static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 7);
+      : std::clamp(static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
   const bool use_suffix_to_save = state->has_main_backup
       ? state->backup_use_suffix
       : (SendMessageW(state->use_suffix, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -2380,8 +1445,7 @@ void save_layout(AppState* state) {
     auto& active = state->format_options[static_cast<size_t>(format_index)];
     active.suffix = control_text(state->name_suffix);
     state->use_suffix_enabled = use_suffix_to_save;
-    if (state->last_encoding_format == format_index &&
-        (format_index != 7 || state->last_encoding_frame_export == frame_export_index_for(active.frame_format))) {
+    if (state->last_encoding_format == format_index) {
       const bool compression = is_compression_slider(format_index, active);
       active_encoding_value(format_index, active) = std::clamp(
           static_cast<int>(SendMessageW(state->quality, TBM_GETPOS, 0, 0)),
@@ -2418,38 +1482,74 @@ void save_layout(AppState* state) {
   write_layout_utf8(L"FormatSettingsJson", payload.dump());
   write_layout_value(key, L"OutputFormat", static_cast<DWORD>(format_index));
   write_layout_value(key, L"UseSuffix", use_suffix_to_save ? 1 : 0);
-  WINDOWPLACEMENT placement{sizeof(placement)};
-  if (GetWindowPlacement(state->window, &placement)) {
+  WINDOWPLACEMENT placement = state->preview_fullscreen
+      ? state->fs_saved_placement : WINDOWPLACEMENT{sizeof(WINDOWPLACEMENT)};
+  if (state->preview_fullscreen || GetWindowPlacement(state->window, &placement)) {
     const RECT& rect = placement.rcNormalPosition;
-    write_layout_value(key, L"WindowLeft", static_cast<DWORD>(rect.left));
-    write_layout_value(key, L"WindowTop", static_cast<DWORD>(rect.top));
-    write_layout_value(key, L"WindowWidth", static_cast<DWORD>(rect.right - rect.left));
-    write_layout_value(key, L"WindowHeight", static_cast<DWORD>(rect.bottom - rect.top));
+    nlohmann::json wp = {
+        {"left", rect.left},
+        {"top", rect.top},
+        {"width", rect.right - rect.left},
+        {"height", rect.bottom - rect.top},
+    };
+    write_layout_utf8(L"WindowPlacementV2", wp.dump());
   }
   RegCloseKey(key);
 }
 
 void restore_window_bounds(HWND window) {
-  const auto left_value = read_layout_value(L"WindowLeft");
-  const auto top_value = read_layout_value(L"WindowTop");
-  const auto width_value = read_layout_value(L"WindowWidth");
-  const auto height_value = read_layout_value(L"WindowHeight");
-  if (!left_value || !top_value || !width_value || !height_value) return;
-  int width = std::max(980, static_cast<int>(*width_value));
-  int height = std::max(760, static_cast<int>(*height_value));
-  int left = static_cast<LONG>(*left_value);
-  int top = static_cast<LONG>(*top_value);
-  RECT requested{left, top, left + width, top + height};
+  std::optional<RECT> restored_screen_bounds;
+  const std::string raw = read_layout_utf8(L"WindowPlacementV2");
+  if (!raw.empty()) {
+    try {
+      const auto parsed = nlohmann::json::parse(raw, nullptr, false);
+      if (parsed.is_object() &&
+          parsed.contains("left") && parsed["left"].is_number_integer() &&
+          parsed.contains("top") && parsed["top"].is_number_integer() &&
+          parsed.contains("width") && parsed["width"].is_number_integer() &&
+          parsed.contains("height") && parsed["height"].is_number_integer()) {
+        const auto left = parsed["left"].get<std::int64_t>();
+        const auto top = parsed["top"].get<std::int64_t>();
+        const auto width = parsed["width"].get<std::int64_t>();
+        const auto height = parsed["height"].get<std::int64_t>();
+        constexpr auto lower = std::numeric_limits<LONG>::min();
+        constexpr auto upper = std::numeric_limits<LONG>::max();
+        if (left >= lower && left <= upper && top >= lower && top <= upper &&
+            width > 0 && width <= upper && height > 0 && height <= upper &&
+            left + width <= upper && top + height <= upper) {
+          // rcNormalPosition uses workspace coordinates for this window.
+          // Restore through SetWindowPlacement, then clamp in screen coordinates.
+          WINDOWPLACEMENT placement{sizeof(placement)};
+          placement.showCmd = SW_HIDE;
+          placement.rcNormalPosition = {static_cast<LONG>(left), static_cast<LONG>(top),
+                                        static_cast<LONG>(left + width), static_cast<LONG>(top + height)};
+          RECT screen_bounds{};
+          if (SetWindowPlacement(window, &placement) && GetWindowRect(window, &screen_bounds)) {
+            restored_screen_bounds = screen_bounds;
+          }
+        }
+      }
+    } catch (...) {}
+  }
   MONITORINFO monitor{sizeof(monitor)};
-  GetMonitorInfoW(MonitorFromRect(&requested, MONITOR_DEFAULTTONEAREST), &monitor);
+  if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
   const int work_left = static_cast<int>(monitor.rcWork.left);
   const int work_top = static_cast<int>(monitor.rcWork.top);
-  const int work_right = static_cast<int>(monitor.rcWork.right);
-  const int work_bottom = static_cast<int>(monitor.rcWork.bottom);
-  width = std::min(width, work_right - work_left);
-  height = std::min(height, work_bottom - work_top);
-  left = std::clamp(left, work_left, work_right - width);
-  top = std::clamp(top, work_top, work_bottom - height);
+  const int work_w = static_cast<int>(monitor.rcWork.right - monitor.rcWork.left);
+  const int work_h = static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top);
+  if (!restored_screen_bounds) {
+    const int w = std::min(1792, work_w);
+    const int h = std::min(1024, work_h);
+    const int x = work_left + std::max(0, (work_w - w) / 2);
+    const int y = work_top + std::max(0, (work_h - h) / 2);
+    SetWindowPos(window, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    return;
+  }
+  const auto& bounds = *restored_screen_bounds;
+  const int width = std::min(std::max(980, static_cast<int>(bounds.right - bounds.left)), work_w);
+  const int height = std::min(std::max(760, static_cast<int>(bounds.bottom - bounds.top)), work_h);
+  const int left = std::clamp(static_cast<int>(bounds.left), work_left, work_left + work_w - width);
+  const int top = std::clamp(static_cast<int>(bounds.top), work_top, work_top + work_h - height);
   SetWindowPos(window, nullptr, left, top, width, height,
                SWP_NOACTIVATE | SWP_NOZORDER);
 }
@@ -2530,7 +1630,7 @@ LRESULT CALLBACK queue_subclass(HWND control, UINT message, WPARAM wparam,
 LRESULT CALLBACK splitter_subclass(HWND control, UINT message, WPARAM wparam,
                                    LPARAM lparam, UINT_PTR, DWORD_PTR kind) {
   if (message == WM_SETCURSOR) {
-    SetCursor(LoadCursorW(nullptr, kind == 1 ? IDC_SIZEWE : IDC_SIZENS));
+    SetCursor(LoadCursorW(nullptr, (kind == 1 || kind == 4) ? IDC_SIZEWE : IDC_SIZENS));
     return TRUE;
   }
   if (message == WM_LBUTTONDOWN) {
@@ -2877,8 +1977,12 @@ std::wstring source_summary(const hdrbridge::SourceInfo& i) {
     } else {
       out << HB_UI("Single image");
     }
-    out << HB_UI("\r\n\r\nSOURCE SIGNAL\r\n") << i.bit_depth << L"-bit  "
-        << widen(i.pixel_format) << L"  •  "
+    const std::string depth_prefix = std::to_string(i.bit_depth) + "-bit ";
+    out << HB_UI("\r\n\r\nSOURCE SIGNAL\r\n");
+    if (i.pixel_format.rfind(depth_prefix, 0) != 0) {
+      out << i.bit_depth << L"-bit  ";
+    }
+    out << widen(i.pixel_format) << L"  •  "
         << (!i.range_known ? HB_UI("Unknown range") : i.full_range ? HB_UI("Full range") : HB_UI("Limited range"))
         << HB_UI("\r\n\r\nNATIVE SIGNAL\r\n");
     if (i.native_color_present) {
@@ -2920,6 +2024,12 @@ std::wstring source_summary(const hdrbridge::SourceInfo& i) {
         << HB_UI("\r\nPrimaries  ") << primaries_label(i.primaries)
         << HB_UI("\r\nTransfer   ") << transfer_label(i.transfer)
         << HB_UI("\r\nMatrix     ") << matrix_label(i.matrix);
+    if (i.asset_kind != "direct-hdr" && i.asset_kind != "gain-map-hdr") {
+      out << HB_UI("\r\nReference white  203 nit (BT.2408)");
+    }
+    if (!i.signal_warning.empty()) {
+      out << HB_UI("\r\nWarning    ") << widen(i.signal_warning);
+    }
   }
   out << HB_UI("\r\n\r\nSOURCE METADATA\r\nEXIF  ") << metadata_status_label(i.exif_status)
       << L"\r\nXMP   " << metadata_status_label(i.xmp_status)
@@ -2939,7 +2049,6 @@ std::wstring mode_for_index(int index) {
     case 4: return L"jxr-scrgb-fp16";
     case 5: return L"avif-pq10";
     case 6: return L"gainmap-extract";
-    case 7: return L"photo-frame";
     default: return L"ultrahdr";
   }
 }
@@ -2951,7 +2060,6 @@ int index_for_mode(const std::wstring& mode) {
   if (mode == L"jxr-scrgb-fp16") return 4;
   if (mode == L"avif-pq10") return 5;
   if (mode == L"gainmap-extract") return 6;
-  if (mode == L"photo-frame") return 7;
   return 0;
 }
 
@@ -2962,7 +2070,6 @@ std::wstring format_label_for_mode(const std::wstring& mode) {
   if (mode == L"jxr-scrgb-fp16") return L"JPEG XR FP16";
   if (mode == L"avif-pq10") return L"HDR AVIF";
   if (mode == L"tiff-pq16") return L"HDR TIFF";
-  if (mode == L"photo-frame") return HB_UI("Photo Frame");
   return HB_UI("Gain Map");
 }
 
@@ -2983,6 +2090,18 @@ std::wstring task_summary(const ConversionTask& task) {
   if (task.options.conversion.output_representation == "gainmap" &&
       (task.options.mode == L"jxl-pq16" || task.options.mode == L"avif-pq10")) {
     output_label += HB_UI(" (Gain Map)");
+  }
+  if (task.options.conversion.photo_frame) {
+    output_label += L" + ";
+    output_label += HB_UI("Photo Frame");
+  }
+  if (task.options.conversion.luma_adjust_mode == "nits") {
+    output_label += L" · " + std::to_wstring(static_cast<int>(
+        std::llround(task.options.conversion.luma_target_nits))) + L"nit";
+  } else if (task.options.conversion.luma_adjust_mode == "mult") {
+    wchar_t mbuf[32]{};
+    swprintf_s(mbuf, L" · %.2f×", task.options.conversion.luma_multiplier);
+    output_label += mbuf;
   }
   return source_format_label(task.source) + L" → " + output_label +
       L"    " + marker + L"\r\n" +
@@ -3021,14 +2140,12 @@ std::wstring suffix_for_mode(const std::wstring& mode, bool hlg = false,
   if (mode == L"avif-pq10") return gainmap ? L"_gainmap.avif" :
       hlg ? L"_direct-hlg10.avif" : L"_direct-pq10.avif";
   if (mode == L"gainmap-extract") return L"_gainmap";
-  if (mode == L"photo-frame") return L"_frame.jpg";
   return gainmap ? L"_gainmap.jxl" : hlg ? L"_hlg16.jxl" : L"_pq16.jxl";
 }
 
 std::wstring default_suffix_for_ui(int format_index, int transfer_index) {
   const auto mode = mode_for_index(format_index);
   if (mode == L"gainmap-extract") return L"_gainmap";
-  if (mode == L"photo-frame") return L"_frame";
   const bool repr_output = format_index == 3 || format_index == 5;
   const bool repr_gainmap = repr_output && transfer_index == 2;
   const bool transfer_output = (format_index == 1 || repr_output) && !repr_gainmap;
@@ -3067,7 +2184,7 @@ void clear_preview(AppState* state) {
   cancel_preview(state);
   ++state->preview_generation;
   state->preview_source.clear();
-  if (state->preview_renderer) state->preview_renderer->clear();
+  if (state->edit_workbench) state->edit_workbench->clear_image();
 }
 
 std::wstring cached_gainmap_export_extension(const AppState* state,
@@ -3105,10 +2222,6 @@ void update_output_preview(AppState* state) {
         state->gainmap_export_format, CB_GETCURSEL, 0, 0));
     request.gainmap_export_format = gainmap_format == 1 ? L"png" :
         gainmap_format == 2 ? L"tiff" : gainmap_format == 3 ? L"jpeg" : L"original";
-    if (request.mode == L"photo-frame") {
-      request.gainmap_export_format = widen(frame_export_name_for(std::clamp(static_cast<int>(
-          SendMessageW(state->frame_export_format, CB_GETCURSEL, 0, 0)), 0, 2)));
-    }
     request.collision = SendMessageW(state->collision, CB_GETCURSEL, 0, 0) == 1
         ? hdrbridge::desktop::CollisionPolicy::overwrite
         : hdrbridge::desktop::CollisionPolicy::auto_number;
@@ -3119,25 +2232,57 @@ void update_output_preview(AppState* state) {
   }
 }
 
+void update_luma_summary(AppState* state) {
+  if (!state || !state->luma_summary) return;
+  if (state->active_format == 6) {
+    ui::set_text(state->luma_summary, HB_UI("Extract Gain Map"));
+    return;
+  }
+  std::wstring text = HB_UI("Luminance: ");
+  if (state->luma_mode == "identity" ||
+      (state->luma_mode == "mult" && std::abs(state->luma_multiplier - 1.0) <= 0.005 &&
+       state->luma_color_boost <= 0.0)) {
+    text += HB_UI("Original (1.00×)");
+  } else {
+    if (state->luma_mode == "nits") {
+      text += std::to_wstring(static_cast<int>(std::llround(state->luma_target_nits))) + L" nit";
+    } else {
+      wchar_t mbuf[32]{};
+      swprintf_s(mbuf, L"%.2f×", state->luma_multiplier);
+      text += mbuf;
+    }
+    wchar_t bbuf[64]{};
+    swprintf_s(bbuf, L" · %.2f · %d%%", state->luma_midtone_follow,
+               static_cast<int>(std::llround(state->luma_color_boost * 100.0)));
+    text += bbuf;
+  }
+  ui::set_text(state->luma_summary, text.c_str());
+}
+
 TaskOptions capture_task_options(AppState* state) {
   TaskOptions captured;
   const int index = std::clamp(
-      static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 7);
+      static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
   const auto& opt = state->format_options[static_cast<size_t>(index)];
   captured.mode = mode_for_index(index);
   auto& options = captured.conversion;
   options.mode = narrow(captured.mode);
+  options.photo_frame = (index != 6) && state->photo_frame_enabled;
+  options.luma_adjust_mode = index == 6 ? "identity" : state->luma_mode;
+  options.luma_target_nits = state->luma_target_nits;
+  options.luma_multiplier = state->luma_multiplier;
+  options.luma_midtone_follow = state->luma_midtone_follow;
+  options.luma_color_boost = state->luma_color_boost;
   options.lossless = is_effective_lossless(index, opt);
-  options.copy_exif = index != 7 && opt.exif;
-  options.copy_xmp = index != 7 && opt.xmp;
-  const int frame_export_index = frame_export_index_for(opt.frame_format);
-  const bool frame_png = index == 7 && frame_export_index == 1;
-  const bool frame_avif = index == 7 && frame_export_index == 2;
+  captured.raw_exif = opt.exif;
+  captured.raw_xmp = opt.xmp;
+  options.copy_exif = index != 6 && !options.photo_frame && opt.exif;
+  options.copy_xmp = index != 6 && !options.photo_frame && opt.xmp;
   const int quality = active_encoding_value(index, opt);
   options.image_quality = quality / 100.0f;
   options.base_quality = quality;
   options.gainmap_quality = quality;
-  if (index == 1 || frame_png) options.png_compression_level = quality;
+  if (index == 1) options.png_compression_level = quality;
   if (index == 2) {
     options.tiff_compression_level = quality;
     options.tiff_compressed = opt.compressed;
@@ -3149,14 +2294,12 @@ TaskOptions capture_task_options(AppState* state) {
   options.output_gamut = active_gamut_for(index, opt);
   options.output_representation = non_jpeg_gainmap ? "gainmap" : "direct";
   options.output_transfer =
-      (index == 1 || index == 3 || index == 5 || frame_png || frame_avif) &&
+      (index == 1 || index == 3 || index == 5) &&
       opt.transfer == 1 ? "hlg" : "pq";
   options.overwrite = SendMessageW(state->collision, CB_GETCURSEL, 0, 0) == 1;
   options.gainmap_export_format = opt.extraction == 1 ? "png" :
       opt.extraction == 2 ? "tiff" : opt.extraction == 3 ? "jpeg" : "original";
-  if (index == 7) {
-    options.frame_format = opt.frame_format;
-    options.lossless = frame_png; options.copy_exif = false; options.copy_xmp = false;
+  if (options.photo_frame) {
     wchar_t executable[MAX_PATH]{};
     GetModuleFileNameW(nullptr, executable, MAX_PATH);
     options.frame_font_path = narrow((std::filesystem::path(executable).parent_path() / L"assets" / L"fonts" / L"Roboto-Bold.ttf").wstring());
@@ -3186,7 +2329,7 @@ std::filesystem::path task_output_path(const std::filesystem::path& source,
   request.base_name = options.base_name.empty() ? source.stem().wstring() : options.base_name;
   request.suffix = options.use_suffix ? options.suffix : L"";
   request.mode = options.mode;
-  request.gainmap_export_format = widen(options.mode == L"photo-frame" ? options.conversion.frame_format : options.conversion.gainmap_export_format);
+  request.gainmap_export_format = widen(options.conversion.gainmap_export_format);
   request.collision = options.collision;
   return hdrbridge::desktop::resolve_output_path(request);
 }
@@ -3284,9 +2427,20 @@ void restore_main_options_after_edit(AppState* state) {
   state->use_suffix_enabled = state->backup_use_suffix;
   state->use_source_folder = state->backup_use_source_folder;
   state->selected_folder = state->backup_selected_folder;
+  state->luma_mode = state->backup_luma_mode;
+  state->luma_target_nits = state->backup_luma_target_nits;
+  state->luma_multiplier = state->backup_luma_multiplier;
+  state->luma_midtone_follow = state->backup_luma_midtone_follow;
+  state->luma_color_boost = state->backup_luma_color_boost;
+  state->photo_frame_enabled = state->backup_photo_frame_enabled;
   state->has_main_backup = false;
   state->last_encoding_format = -1;
-  state->last_encoding_frame_export = -1;
+  if (state->edit_workbench) {
+    state->edit_workbench->set_params(
+        state->luma_mode, state->luma_target_nits, state->luma_multiplier,
+        state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
+  }
+  update_luma_summary(state);
   SendMessageW(state->format, CB_SETCURSEL, state->active_format, 0);
   SendMessageW(state->source_folder, BM_SETCHECK,
                state->use_source_folder ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -3361,21 +2515,27 @@ void add_or_update_task(AppState* state) {
 
 void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   const int index = std::clamp(
-      static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 7);
+      static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
   state->active_format = index;
   auto& opt = state->format_options[static_cast<size_t>(index)];
 
   SendMessageW(state->gainmap_resolution, CB_SETCURSEL, opt.scale_index, 0);
   SendMessageW(state->tiff_compression, CB_SETCURSEL, opt.compressed ? 0 : 1, 0);
   SendMessageW(state->gainmap_export_format, CB_SETCURSEL, opt.extraction, 0);
-  const int frame_export_index = frame_export_index_for(opt.frame_format);
-  SendMessageW(state->frame_export_format, CB_SETCURSEL, frame_export_index, 0);
+  SendMessageW(state->photo_frame_check, BM_SETCHECK,
+               index != 6 && state->photo_frame_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+  EnableWindow(state->photo_frame_check, index != 6);
+  const bool meta_allowed = index != 6 && !state->photo_frame_enabled;
+  if (state->edit_workbench) {
+    state->edit_workbench->set_extraction(index == 6, state->luma_mode, state->photo_frame_enabled);
+  }
   SendMessageW(state->copy_exif, BM_SETCHECK,
-               index != 7 && opt.exif ? BST_CHECKED : BST_UNCHECKED, 0);
+               meta_allowed && opt.exif ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(state->copy_xmp, BM_SETCHECK,
-               index != 7 && opt.xmp ? BST_CHECKED : BST_UNCHECKED, 0);
-  EnableWindow(state->copy_exif, index != 7);
-  EnableWindow(state->copy_xmp, index != 7);
+               meta_allowed && opt.xmp ? BST_CHECKED : BST_UNCHECKED, 0);
+  EnableWindow(state->copy_exif, meta_allowed);
+  EnableWindow(state->copy_xmp, meta_allowed);
+  update_luma_summary(state);
 
   const bool representation_output = index == 3 || index == 5;
   const int transfer_index = std::clamp(opt.transfer, 0, representation_output ? 2 : 1);
@@ -3388,16 +2548,11 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   SendMessageW(state->transfer, CB_SETCURSEL, transfer_index, 0);
 
   const int representation_index = representation_output && transfer_index == 2 ? 1 : 0;
-  const bool frame_mode = index == 7;
-  const bool frame_png = frame_mode && frame_export_index == 1;
-  const bool frame_avif = frame_mode && frame_export_index == 2;
-  const bool frame_jpeg = frame_mode && frame_export_index == 0;
-  const bool frame_direct = frame_png || frame_avif;
-  const bool ultrahdr_output = index == 0 || frame_jpeg;
+  const bool ultrahdr_output = index == 0;
   const bool gainmap_output = ultrahdr_output ||
       (representation_output && representation_index == 1);
   const bool transfer_output =
-      (index == 1 || index == 3 || index == 5 || frame_direct) && !gainmap_output;
+      (index == 1 || index == 3 || index == 5) && !gainmap_output;
   ShowWindow(state->transfer, (transfer_output || representation_output) ? SW_SHOW : SW_HIDE);
   ShowWindow(state->representation, SW_HIDE);
   ShowWindow(state->lossless, SW_SHOW);
@@ -3407,7 +2562,6 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   ShowWindow(state->gainmap_channels, gainmap_output ? SW_SHOW : SW_HIDE);
   ShowWindow(state->tiff_compression, index == 2 ? SW_SHOW : SW_HIDE);
   ShowWindow(state->gainmap_export_format, index == 6 ? SW_SHOW : SW_HIDE);
-  ShowWindow(state->frame_export_format, frame_mode ? SW_SHOW : SW_HIDE);
   const bool selectable_gamut = has_selectable_gamut(index, opt);
   ShowWindow(state->gamut, (ultrahdr_output || selectable_gamut) ? SW_SHOW : SW_HIDE);
   ui::send(state->gamut, CB_RESETCONTENT, 0, 0);
@@ -3434,7 +2588,6 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
     }
   }
   SendMessageW(state->gamut, CB_SETCURSEL, selected_gamut, 0);
-  EnableWindow(state->frame_export_format, frame_mode);
   EnableWindow(state->gamut, ultrahdr_output || selectable_gamut);
   EnableWindow(state->transfer, transfer_output || representation_output);
   EnableWindow(state->gainmap_resolution, gainmap_output);
@@ -3453,7 +2606,6 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   const bool compression = is_compression_slider(index, opt);
   const int value = std::clamp(active_encoding_value(index, opt), 1, compression ? 9 : 100);
   if (state->last_encoding_format != index ||
-      (index == 7 && state->last_encoding_frame_export != frame_export_index) ||
       SendMessageW(state->quality, TBM_GETPOS, 0, 0) != value) {
     SendMessageW(state->quality, TBM_SETRANGE, TRUE,
                  compression ? MAKELPARAM(1, 9) : MAKELPARAM(1, 100));
@@ -3462,9 +2614,8 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
     ui::set_text(state->quality_value,
                    (std::to_wstring(value) + (compression ? L"" : L"%")).c_str());
     state->last_encoding_format = index;
-    state->last_encoding_frame_export = frame_export_index;
   }
-  const bool lossy = index == 0 || index == 5 || frame_jpeg || frame_avif || !lossless_checked;
+  const bool lossy = index == 0 || index == 5 || !lossless_checked;
   const bool compression_level_enabled = index != 2 || opt.compressed;
   const bool gainmap_jpeg = index == 6 && opt.extraction == 3;
   EnableWindow(state->quality, ((lossy || compression) && index != 6 || gainmap_jpeg) &&
@@ -3485,7 +2636,58 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   layout(state, client.right, client.bottom);
 }
 
+void toggle_preview_fullscreen(AppState* s) {
+  if (!s || !s->window || !s->edit_workbench) return;
+  if (!s->preview_fullscreen) {
+    s->fs_saved_placement.length = sizeof(s->fs_saved_placement);
+    if (!GetWindowPlacement(s->window, &s->fs_saved_placement)) return;
+    s->fs_saved_style = GetWindowLongPtrW(s->window, GWL_STYLE);
+    MONITORINFO info{sizeof(info)};
+    GetMonitorInfoW(MonitorFromWindow(s->window, MONITOR_DEFAULTTONEAREST), &info);
+    s->preview_fullscreen = true;
+    s->edit_workbench->set_fullscreen_state(true);
+    SetWindowLongPtrW(s->window, GWL_STYLE, (s->fs_saved_style & ~WS_OVERLAPPEDWINDOW) | WS_CLIPCHILDREN);
+    SetWindowPos(s->window, HWND_TOP, info.rcMonitor.left, info.rcMonitor.top,
+                 info.rcMonitor.right - info.rcMonitor.left,
+                 info.rcMonitor.bottom - info.rcMonitor.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  } else {
+    s->preview_fullscreen = false;
+    s->edit_workbench->set_fullscreen_state(false);
+    SetWindowLongPtrW(s->window, GWL_STYLE, s->fs_saved_style | WS_CLIPCHILDREN);
+    SetWindowPlacement(s->window, &s->fs_saved_placement);
+    SetWindowPos(s->window, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+  }
+  RECT cr{}; GetClientRect(s->window, &cr);
+  layout(s, cr.right, cr.bottom);
+}
+
 void layout(AppState* s, int width, int height) {
+  if (s->preview_fullscreen && s->edit_workbench) {
+    const UINT dpi = GetDpiForWindow(s->window);
+    for (HWND ctl : {s->title, s->version, s->reset_layout, s->reset_settings, s->preview_toggle,
+                     s->vertical_splitter, s->right_splitter, s->horizontal_splitter,
+                     s->queue_label, s->open, s->remove, s->clear, s->queue,
+                     s->source_path, s->files_splitter, s->inspector_label, s->inspector,
+                     s->output_label, s->format, s->representation, s->gamut, s->transfer,
+                     s->gainmap_resolution, s->gainmap_channels, s->tiff_compression,
+                     s->gainmap_export_format,
+                     s->lossless, s->copy_exif, s->copy_xmp, s->photo_frame_check,
+                     s->quality, s->quality_value, s->source_folder, s->choose_folder,
+                     s->folder_path, s->base_name, s->name_suffix, s->collision,
+                     s->use_suffix, s->convert, s->remove_all_tasks, s->cancel_button,
+                     s->tasks_label, s->tasks, s->progress, s->activity_label, s->log}) {
+      if (ctl) ShowWindow(ctl, SW_HIDE);
+    }
+    s->edit_workbench->show(true);
+    s->edit_workbench->set_bounds(0, 0, width, height, dpi);
+    return;
+  }
+  for (HWND ctl : {s->title, s->version, s->reset_layout, s->reset_settings,
+                   s->preview_toggle, s->horizontal_splitter, s->activity_label, s->log}) {
+    if (ctl) ShowWindow(ctl, SW_SHOW);
+  }
   const int margin = 24, gap = 24;
   const UINT dpi = GetDpiForWindow(s->window);
   const int pad = MulDiv(4, dpi, 96);
@@ -3511,123 +2713,230 @@ void layout(AppState* s, int width, int height) {
   s->activity_panel_height = std::clamp(s->activity_panel_height, 160, max_activity_height);
   const int split_y = height - s->activity_panel_height;
   const int content_bottom = split_y - 10;
-  const int max_right_width = std::max(470, width - margin * 2 - gap - 400);
-  s->right_panel_width = std::clamp(s->right_panel_width, 470, max_right_width);
-  const int right_width = s->right_panel_width;
-  const int left_width = width - margin * 2 - gap - right_width;
-  const int right_x = margin + left_width + gap;
-  MoveWindow(s->title, margin, title_y, title_size.cx + pad, title_metrics.tmHeight + pad, TRUE);
-  MoveWindow(s->version, margin + title_size.cx + pad * 2, version_y,
-             version_size.cx + pad * 2, version_metrics.tmHeight + pad, TRUE);
+  const bool tri = s->preview_enabled;
+  const bool show_left = !tri || !s->left_collapsed;
+  const bool show_right = !tri || !s->right_collapsed;
+
+  int left_width = 0, right_width = 0, center_x = margin, center_width = 0, right_x = width - margin;
+  if (!tri) {
+    const int max_right_width = std::max(470, width - margin * 2 - gap - 400);
+    right_width = s->right_panel_width = std::clamp(s->right_panel_width, 470, max_right_width);
+    left_width = std::max(280, width - margin * 2 - gap - right_width);
+    right_x = width - margin - right_width;
+  } else {
+    const int usable = std::max(320, width - margin * 2);
+    const int min_center = std::min(300, usable);
+    const int gaps_w = (show_left ? gap : 0) + (show_right ? gap : 0);
+    int lw = show_left ? std::clamp(s->tri_left_width, 260, std::max(260, usable - min_center - gaps_w)) : 0;
+    int rw = show_right ? std::clamp(s->tri_right_width, 380, std::max(380, usable - min_center - gaps_w)) : 0;
+    const int max_side_sum = std::max(0, usable - min_center - gaps_w);
+    if (lw + rw > max_side_sum && (lw + rw) > 0) {
+      const int over = (lw + rw) - max_side_sum;
+      const int take_l = show_left ? std::min(std::max(0, lw - 240), over * lw / std::max(1, lw + rw)) : 0;
+      lw -= take_l;
+      rw -= std::min(std::max(0, rw - 320), over - take_l);
+      if (lw + rw > max_side_sum) {
+        const int rem = (lw + rw) - max_side_sum;
+        if (show_left) lw = std::max(200, lw - rem / 2);
+        if (show_right) rw = std::max(260, rw - (rem - rem / 2));
+      }
+    }
+    left_width = lw;
+    right_width = rw;
+    if (show_left) s->tri_left_width = left_width;
+    if (show_right) s->tri_right_width = right_width;
+    right_x = width - margin - right_width;
+    center_x = margin + (show_left ? left_width + gap : 0);
+    center_width = std::max(160, (show_right ? right_x - gap : width - margin) - center_x);
+  }
+
+  // Batch positioning with DeferWindowPos to eliminate white/blue artifact squares during resize.
+  HDWP dwp = BeginDeferWindowPos(52);
+  auto defer_move = [&](HWND h, int x, int y, int w, int ht) {
+    if (!h) return;
+    if (dwp) dwp = DeferWindowPos(dwp, h, nullptr, x, y, std::max(0, w), std::max(0, ht),
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+    else MoveWindow(h, x, y, std::max(0, w), std::max(0, ht), TRUE);
+  };
+
+  defer_move(s->title, margin, title_y, title_size.cx + pad, title_metrics.tmHeight + pad);
+  defer_move(s->version, margin + title_size.cx + pad * 2, version_y,
+             version_size.cx + pad * 2, version_metrics.tmHeight + pad);
   constexpr int reset_button_width = 144;
   constexpr int reset_button_gap = 8;
   constexpr int preview_button_width = 92;
   constexpr int preview_button_gap = 8;
-  MoveWindow(s->preview_toggle, width - margin - preview_button_width, 7,
-             preview_button_width, 30, TRUE);
-  MoveWindow(s->reset_settings,
+  defer_move(s->preview_toggle, width - margin - preview_button_width, 7,
+             preview_button_width, 30);
+  defer_move(s->reset_settings,
              width - margin - preview_button_width - preview_button_gap - reset_button_width, 7,
-             reset_button_width, 30, TRUE);
-  MoveWindow(s->reset_layout,
+             reset_button_width, 30);
+  defer_move(s->reset_layout,
              width - margin - reset_button_width * 2 - reset_button_gap - preview_button_width - preview_button_gap, 7,
-             reset_button_width, 30, TRUE);
-  MoveWindow(s->vertical_splitter, margin + left_width + 8, content_top,
-             8, std::max(40, content_bottom - content_top), TRUE);
-  MoveWindow(s->horizontal_splitter, margin, split_y, width - margin * 2, 6, TRUE);
-  MoveWindow(s->queue_label, margin, content_top + 3, 120, 26, TRUE);
-  constexpr int queue_button_width = 86;
-  constexpr int queue_button_gap = 8;
-  const int queue_actions_width = queue_button_width * 3 + queue_button_gap * 2;
-  const int queue_actions_x = margin + left_width - queue_actions_width;
-  MoveWindow(s->open, queue_actions_x, content_top, queue_button_width, 32, TRUE);
-  MoveWindow(s->remove, queue_actions_x + queue_button_width + queue_button_gap,
-             content_top, queue_button_width, 32, TRUE);
-  MoveWindow(s->clear, queue_actions_x + (queue_button_width + queue_button_gap) * 2,
-             content_top, queue_button_width, 32, TRUE);
-  const int available_left = std::max(300, content_bottom - content_top - 86);
-  s->files_panel_height = std::clamp(s->files_panel_height, 150,
-                                     std::max(150, available_left - 150));
-  const int queue_height = s->files_panel_height;
-  MoveWindow(s->queue, margin, content_top + 38, left_width, queue_height, TRUE);
-  MoveWindow(s->source_path, margin, content_top + 44 + queue_height, left_width, 26, TRUE);
-  MoveWindow(s->files_splitter, margin, content_top + 72 + queue_height,
-             left_width, 6, TRUE);
-  MoveWindow(s->inspector_label, margin, content_top + 84 + queue_height, left_width, 26, TRUE);
-  const int inspector_y = content_top + 114 + queue_height;
-  MoveWindow(s->inspector, margin, inspector_y, left_width,
-             std::max(110, content_bottom - inspector_y), TRUE);
+             reset_button_width, 30);
 
-  MoveWindow(s->output_label, right_x, content_top + 3, right_width, 26, TRUE);
-  MoveWindow(s->format, right_x, content_top + 36, right_width, 220, TRUE);
-  MoveWindow(s->representation, right_x, content_top + 72, right_width, 150, TRUE);
-  const int format_index = static_cast<int>(SendMessageW(s->format, CB_GETCURSEL, 0, 0));
-  const bool non_jpeg_gainmap = (format_index == 3 || format_index == 5) &&
-      SendMessageW(s->transfer, CB_GETCURSEL, 0, 0) == 2;
-  const int representation_offset = non_jpeg_gainmap ? 34 : 0;
-  const int color_row_y = content_top + 72;
-  const int gainmap_option_gap = 8;
-  const int gainmap_option_width = (right_width - gainmap_option_gap) / 2;
-  if (format_index == 7) {
-    MoveWindow(s->frame_export_format, right_x, color_row_y,
-               gainmap_option_width, 150, TRUE);
-    MoveWindow(s->gamut, right_x + gainmap_option_width + gainmap_option_gap,
-               color_row_y, right_width - gainmap_option_width - gainmap_option_gap, 150, TRUE);
-  } else {
-    MoveWindow(s->gamut, right_x, color_row_y, right_width, 150, TRUE);
+  if (show_left) {
+    defer_move(s->vertical_splitter, margin + left_width + 8, content_top,
+               8, std::max(40, content_bottom - content_top));
   }
-  const int transfer_row_y = non_jpeg_gainmap ? content_top + 140 : content_top + 106;
-  const int parameter_row_y = content_top + 106;
-  MoveWindow(s->transfer, right_x, transfer_row_y, right_width, 170, TRUE);
-  MoveWindow(s->gainmap_resolution, right_x, parameter_row_y,
-             gainmap_option_width, 150, TRUE);
-  MoveWindow(s->gainmap_channels,
-             right_x + gainmap_option_width + gainmap_option_gap,
-             parameter_row_y, right_width - gainmap_option_width - gainmap_option_gap, 150, TRUE);
-  MoveWindow(s->tiff_compression, right_x, content_top + 106, right_width, 150, TRUE);
-  MoveWindow(s->gainmap_export_format, right_x, content_top + 72, right_width, 150, TRUE);
-  const int lower_offset = representation_offset;
-  const int option_gap = 8;
-  const int option_width = (right_width - option_gap * 2) / 3;
-  MoveWindow(s->lossless, right_x, content_top + 142 + lower_offset, option_width, 28, TRUE);
-  MoveWindow(s->copy_exif, right_x + option_width + option_gap,
-             content_top + 142 + lower_offset, option_width, 28, TRUE);
-  MoveWindow(s->copy_xmp, right_x + (option_width + option_gap) * 2,
-             content_top + 142 + lower_offset, option_width, 28, TRUE);
-  MoveWindow(s->quality, right_x, content_top + 174 + lower_offset, right_width - 62, 24, TRUE);
-  MoveWindow(s->quality_value, right_x + right_width - 54, content_top + 174 + lower_offset, 54, 24, TRUE);
-  MoveWindow(s->source_folder, right_x, content_top + 206 + lower_offset, 160, 28, TRUE);
-  MoveWindow(s->choose_folder, right_x + 168, content_top + 204 + lower_offset, 104, 32, TRUE);
-  MoveWindow(s->folder_path, right_x + 282, content_top + 208 + lower_offset, right_width - 282, 24, TRUE);
-  MoveWindow(s->base_name, right_x, content_top + 242 + lower_offset, right_width * 57 / 100, 30, TRUE);
-  MoveWindow(s->name_suffix, right_x + right_width * 59 / 100, content_top + 242 + lower_offset,
-             right_width * 41 / 100, 30, TRUE);
-  const int collision_width = right_width * 72 / 100;
-  MoveWindow(s->collision, right_x, content_top + 278 + lower_offset, collision_width, 110, TRUE);
-  MoveWindow(s->use_suffix, right_x + collision_width + 8, content_top + 278 + lower_offset,
-             right_width - collision_width - 8, 30, TRUE);
-  const int action_gap = 10;
-  constexpr int action_height = 38;
-  const int task_action_width = (right_width - action_gap * 2) / 3;
-  MoveWindow(s->convert, right_x, content_top + 316 + lower_offset,
-             task_action_width, action_height, TRUE);
-  MoveWindow(s->remove_all_tasks,
-             right_x + task_action_width + action_gap,
-             content_top + 316 + lower_offset,
-             task_action_width, action_height, TRUE);
-  MoveWindow(s->cancel_button,
-             right_x + (task_action_width + action_gap) * 2,
-             content_top + 316 + lower_offset,
-             right_width - task_action_width * 2 - action_gap * 2,
-             action_height, TRUE);
-  MoveWindow(s->tasks_label, right_x, content_top + 362 + lower_offset, right_width, 24, TRUE);
-  MoveWindow(s->tasks, right_x, content_top + 388 + lower_offset, right_width,
-             std::max(100, content_bottom - (content_top + 388 + lower_offset)), TRUE);
+  ShowWindow(s->vertical_splitter, show_left ? SW_SHOW : SW_HIDE);
+  if (tri && show_right) {
+    defer_move(s->right_splitter, right_x - 16, content_top,
+               8, std::max(40, content_bottom - content_top));
+  }
+  ShowWindow(s->right_splitter, (tri && show_right) ? SW_SHOW : SW_HIDE);
 
-  const int status_y = split_y + 12;
-  MoveWindow(s->progress, margin, status_y, width - margin * 2, 8, TRUE);
-  MoveWindow(s->activity_label, margin, status_y + 16, width - margin * 2, 24, TRUE);
-  MoveWindow(s->log, margin, status_y + 44, width - margin * 2,
-             height - (status_y + 44) - margin, TRUE);
+  defer_move(s->horizontal_splitter, margin, split_y, width - margin * 2, 6);
+
+  const int left_vis = show_left ? SW_SHOW : SW_HIDE;
+  for (HWND ctl : {s->queue_label, s->open, s->remove, s->clear, s->queue,
+                   s->source_path, s->files_splitter, s->inspector_label, s->inspector}) {
+    if (ctl) ShowWindow(ctl, left_vis);
+  }
+  if (show_left) {
+    defer_move(s->queue_label, margin, content_top + 3, std::min(120, std::max(40, left_width - 270)), 26);
+    constexpr int queue_button_width = 82;
+    constexpr int queue_button_gap = 6;
+    const int queue_actions_width = queue_button_width * 3 + queue_button_gap * 2;
+    const int queue_actions_x = margin + left_width - queue_actions_width;
+    defer_move(s->open, queue_actions_x, content_top, queue_button_width, 30);
+    defer_move(s->remove, queue_actions_x + queue_button_width + queue_button_gap,
+               content_top, queue_button_width, 30);
+    defer_move(s->clear, queue_actions_x + (queue_button_width + queue_button_gap) * 2,
+               content_top, queue_button_width, 30);
+    const int available_left = std::max(300, content_bottom - content_top - 86);
+    s->files_panel_height = std::clamp(s->files_panel_height, 150,
+                                       std::max(150, available_left - 150));
+    const int queue_height = s->files_panel_height;
+    defer_move(s->queue, margin, content_top + 38, left_width, queue_height);
+    defer_move(s->source_path, margin, content_top + 44 + queue_height, left_width, 26);
+    defer_move(s->files_splitter, margin, content_top + 72 + queue_height, left_width, 6);
+    defer_move(s->inspector_label, margin, content_top + 84 + queue_height, left_width, 26);
+    const int inspector_y = content_top + 112 + queue_height;
+    defer_move(s->inspector, margin, inspector_y, left_width,
+               std::max(110, content_bottom - inspector_y));
+  }
+
+  ShowWindow(s->look_label, SW_HIDE);
+  ShowWindow(s->luma_summary, SW_HIDE);
+  ShowWindow(s->luma_adjust, SW_HIDE);
+  ShowWindow(s->luma_reset, SW_HIDE);
+
+  const int format_index = static_cast<int>(SendMessageW(s->format, CB_GETCURSEL, 0, 0));
+  if (!show_right) {
+    for (HWND ctl : {s->output_label, s->format, s->representation, s->gamut, s->transfer,
+                     s->gainmap_resolution, s->gainmap_channels, s->tiff_compression,
+                     s->gainmap_export_format,
+                     s->lossless, s->copy_exif, s->copy_xmp, s->photo_frame_check,
+                     s->quality, s->quality_value, s->source_folder, s->choose_folder,
+                     s->folder_path, s->base_name, s->name_suffix, s->collision,
+                     s->use_suffix, s->convert, s->remove_all_tasks, s->cancel_button,
+                     s->tasks_label, s->tasks}) {
+      if (ctl) ShowWindow(ctl, SW_HIDE);
+    }
+  } else {
+    const auto& opt = s->format_options[static_cast<size_t>(std::clamp(format_index, 0, 6))];
+    const bool rep_out = format_index == 3 || format_index == 5;
+    const int tr_idx = std::clamp(opt.transfer, 0, rep_out ? 2 : 1);
+    const bool uhdr_out = format_index == 0;
+    const bool gm_out = uhdr_out || (rep_out && tr_idx == 2);
+    const bool tr_out = (format_index == 1 || format_index == 3 || format_index == 5) && !gm_out;
+    const bool sel_gamut = has_selectable_gamut(format_index, opt);
+    for (HWND ctl : {s->output_label, s->format, s->lossless, s->copy_exif, s->copy_xmp,
+                     s->photo_frame_check, s->quality, s->quality_value,
+                     s->source_folder, s->choose_folder, s->folder_path,
+                     s->base_name, s->name_suffix, s->collision, s->use_suffix,
+                     s->convert, s->remove_all_tasks, s->cancel_button,
+                     s->tasks_label, s->tasks}) {
+      if (ctl) ShowWindow(ctl, SW_SHOW);
+    }
+    ShowWindow(s->representation, SW_HIDE);
+    ShowWindow(s->transfer, (tr_out || rep_out) ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->gainmap_resolution, gm_out ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->gainmap_channels, gm_out ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->tiff_compression, format_index == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->gainmap_export_format, format_index == 6 ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->gamut, (uhdr_out || sel_gamut) ? SW_SHOW : SW_HIDE);
+
+    const int exp_top = content_top;
+    defer_move(s->output_label, right_x, exp_top + 3, right_width, 26);
+    defer_move(s->format, right_x, exp_top + 36, right_width, 220);
+    defer_move(s->representation, right_x, exp_top + 72, right_width, 150);
+    const bool non_jpeg_gainmap = (format_index == 3 || format_index == 5) &&
+        SendMessageW(s->transfer, CB_GETCURSEL, 0, 0) == 2;
+    const int representation_offset = non_jpeg_gainmap ? 34 : 0;
+    const int color_row_y = exp_top + 72;
+    const int gainmap_option_gap = 8;
+    const int gainmap_option_width = (right_width - gainmap_option_gap) / 2;
+    defer_move(s->gamut, right_x, color_row_y, right_width, 150);
+    const int transfer_row_y = non_jpeg_gainmap ? exp_top + 140 : exp_top + 106;
+    const int parameter_row_y = exp_top + 106;
+    defer_move(s->transfer, right_x, transfer_row_y, right_width, 170);
+    defer_move(s->gainmap_resolution, right_x, parameter_row_y, gainmap_option_width, 150);
+    defer_move(s->gainmap_channels, right_x + gainmap_option_width + gainmap_option_gap,
+               parameter_row_y, right_width - gainmap_option_width - gainmap_option_gap, 150);
+    defer_move(s->tiff_compression, right_x, exp_top + 106, right_width, 150);
+    defer_move(s->gainmap_export_format, right_x, exp_top + 72, right_width, 150);
+    const int lower_offset = representation_offset;
+    const int option_gap = 6;
+    const int option_width = (right_width - option_gap * 3) / 4;
+    defer_move(s->lossless, right_x, exp_top + 142 + lower_offset, option_width, 28);
+    defer_move(s->copy_exif, right_x + option_width + option_gap,
+               exp_top + 142 + lower_offset, option_width, 28);
+    defer_move(s->copy_xmp, right_x + (option_width + option_gap) * 2,
+               exp_top + 142 + lower_offset, option_width, 28);
+    defer_move(s->photo_frame_check, right_x + (option_width + option_gap) * 3,
+               exp_top + 142 + lower_offset, right_width - (option_width + option_gap) * 3, 28);
+    defer_move(s->quality, right_x, exp_top + 174 + lower_offset, right_width - 62, 24);
+    defer_move(s->quality_value, right_x + right_width - 54, exp_top + 174 + lower_offset, 54, 24);
+    defer_move(s->source_folder, right_x, exp_top + 206 + lower_offset, 140, 28);
+    defer_move(s->choose_folder, right_x + 146, exp_top + 204 + lower_offset, 96, 32);
+    defer_move(s->folder_path, right_x + 250, exp_top + 208 + lower_offset, std::max(40, right_width - 250), 24);
+    defer_move(s->base_name, right_x, exp_top + 242 + lower_offset, right_width * 57 / 100, 30);
+    defer_move(s->name_suffix, right_x + right_width * 59 / 100, exp_top + 242 + lower_offset,
+               right_width * 41 / 100, 30);
+    const int collision_width = right_width * 70 / 100;
+    defer_move(s->collision, right_x, exp_top + 278 + lower_offset, collision_width, 110);
+    defer_move(s->use_suffix, right_x + collision_width + 8, exp_top + 278 + lower_offset,
+               right_width - collision_width - 8, 30);
+    const int action_gap = 10;
+    constexpr int action_height = 38;
+    const int task_action_width = (right_width - action_gap * 2) / 3;
+    defer_move(s->convert, right_x, exp_top + 316 + lower_offset, task_action_width, action_height);
+    defer_move(s->remove_all_tasks, right_x + task_action_width + action_gap,
+               exp_top + 316 + lower_offset, task_action_width, action_height);
+    defer_move(s->cancel_button, right_x + (task_action_width + action_gap) * 2,
+               exp_top + 316 + lower_offset, right_width - task_action_width * 2 - action_gap * 2, action_height);
+    defer_move(s->tasks_label, right_x, exp_top + 362 + lower_offset, right_width, 24);
+    defer_move(s->tasks, right_x, exp_top + 388 + lower_offset, right_width,
+               std::max(100, content_bottom - (exp_top + 388 + lower_offset)));
+  }
+
+  // Tighten gap above ACTIVITY to match SOURCE INSPECTOR spacing (collapse hidden progress bar).
+  const bool progress_visible = IsWindowVisible(s->progress) != FALSE;
+  const int status_y = split_y + 10;
+  if (progress_visible) {
+    defer_move(s->progress, margin, status_y, width - margin * 2, 8);
+    defer_move(s->activity_label, margin, status_y + 14, width - margin * 2, 24);
+    defer_move(s->log, margin, status_y + 40, width - margin * 2,
+               std::max(40, height - (status_y + 40) - margin));
+  } else {
+    defer_move(s->progress, margin, status_y, width - margin * 2, 0);
+    defer_move(s->activity_label, margin, status_y, width - margin * 2, 24);
+    defer_move(s->log, margin, status_y + 26, width - margin * 2,
+               std::max(40, height - (status_y + 26) - margin));
+  }
+  if (dwp) EndDeferWindowPos(dwp);
+
+  if (s->edit_workbench) {
+    s->edit_workbench->show(tri);
+    if (tri) {
+      s->edit_workbench->set_collapsed_states(
+          s->left_collapsed, s->right_collapsed, s->edit_workbench->sliders_collapsed());
+      s->edit_workbench->set_bounds(center_x, content_top, center_width,
+                                      std::max(180, content_bottom - content_top), dpi);
+    }
+  }
   RedrawWindow(s->title, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
 }
 
@@ -3651,7 +2960,7 @@ std::wstring queue_result_summary(const std::filesystem::path& path,
     return path.filename().wstring() + HB_UI("    Converted");
   }
   if (status == QueueStatus::skipped) {
-    return path.filename().wstring() + HB_UI("    Skipped \u2014 No HDR data");
+    return path.filename().wstring() + HB_UI("    Skipped \u2014 No gain map");
   }
   if (status == QueueStatus::failed) {
     return path.filename().wstring() + HB_UI("    Failed \u2014 Decode error");
@@ -3678,13 +2987,13 @@ void replace_queue_summary(HWND queue, int index, const std::wstring& text) {
 }
 
 void request_preview(AppState* state, const std::filesystem::path& path) {
-  if (!state->preview_enabled || !state->preview_renderer || path.empty()) return;
+  if (!state->preview_enabled || path.empty()) return;
   cancel_preview(state);
   const uint64_t generation = ++state->preview_generation;
+  if (state->edit_workbench) state->edit_workbench->clear_image();
   state->preview_source = path;
   const auto cancel = std::make_shared<std::atomic_bool>(false);
   state->preview_cancel = cancel;
-  state->preview_renderer->show(true);
   state->preview_worker.submit(state->window, generation, path, cancel);
 }
 
@@ -3997,7 +3306,6 @@ void set_running(AppState* state, bool running) {
   EnableWindow(state->gainmap_resolution, !running);
   EnableWindow(state->gainmap_channels, !running);
   EnableWindow(state->gainmap_export_format, !running);
-  EnableWindow(state->frame_export_format, !running);
   EnableWindow(state->source_folder, !running);
   EnableWindow(state->choose_folder, !running);
   EnableWindow(state->base_name, !running);
@@ -4052,11 +3360,11 @@ void start_task_queue(AppState* state,
                 index, QueueStatus::running, L"", L""}));
         try {
           const auto info = hdrbridge::inspect(tasks[index].source);
-          if (info.asset_kind != "direct-hdr" && info.asset_kind != "gain-map-hdr") {
+          if (tasks[index].options.mode == L"gainmap-extract" && !info.gain_map_present) {
             ++skipped;
             PostMessageW(window, WM_APP_ITEM_STATUS, 0,
                 reinterpret_cast<LPARAM>(new ItemStatusPayload{
-                    index, QueueStatus::skipped, L"", L"No HDR data"}));
+                    index, QueueStatus::skipped, L"", L"No gain map"}));
             const int overall = static_cast<int>((ordinal + 1u) * 100u / runnable.size());
             PostMessageW(window, WM_APP_TASK_PROGRESS, 0,
                 reinterpret_cast<LPARAM>(new TaskProgressPayload{
@@ -4247,15 +3555,58 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     SendMessageW(version_tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
     owned->reset_layout = add_control(window, L"BUTTON", HB_UI("Reset layout"), BS_PUSHBUTTON, IDC_RESET_LAYOUT);
     owned->reset_settings = add_control(window, L"BUTTON", HB_UI("Reset settings"), BS_PUSHBUTTON, IDC_RESET_SETTINGS);
+    owned->edit_workbench = std::make_unique<hdrbridge::desktop::EditWorkbench>();
+    owned->edit_workbench->create(window);
+    {
+      wchar_t exe[MAX_PATH]{};
+      GetModuleFileNameW(nullptr, exe, MAX_PATH);
+      const auto base = std::filesystem::path(exe).parent_path() / L"assets";
+      owned->edit_workbench->set_frame_assets(
+          narrow((base / L"fonts" / L"Roboto-Bold.ttf").wstring()),
+          narrow((base / L"frame-logos").wstring()));
+    }
+    owned->edit_workbench->on_changed = [raw = owned.get()] {
+      if (!raw->edit_workbench) return;
+      raw->luma_mode = raw->edit_workbench->mode();
+      raw->luma_target_nits = raw->edit_workbench->target_nits();
+      raw->luma_multiplier = raw->edit_workbench->multiplier();
+      raw->luma_midtone_follow = raw->edit_workbench->midtone_follow();
+      raw->luma_color_boost = raw->edit_workbench->color_boost();
+    };
+    owned->edit_workbench->on_frame_changed = [raw = owned.get()](bool on) {
+      raw->photo_frame_enabled = on;
+      SendMessageW(raw->photo_frame_check, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+      update_mode_ui(raw, false);
+    };
+    owned->edit_workbench->on_toggle_left = [raw = owned.get()] {
+      raw->left_collapsed = !raw->left_collapsed;
+      RECT rc{}; GetClientRect(raw->window, &rc);
+      layout(raw, rc.right, rc.bottom);
+    };
+    owned->edit_workbench->on_toggle_right = [raw = owned.get()] {
+      raw->right_collapsed = !raw->right_collapsed;
+      RECT rc{}; GetClientRect(raw->window, &rc);
+      layout(raw, rc.right, rc.bottom);
+    };
+    owned->edit_workbench->on_toggle_fullscreen = [raw = owned.get()] {
+      toggle_preview_fullscreen(raw);
+    };
+    owned->edit_workbench->on_error = [raw = owned.get()](const std::wstring& err) {
+      append_log(raw, HB_UI("PREVIEW  ") + err);
+    };
     owned->preview_toggle = add_control(window, L"BUTTON", HB_UI("Preview"), BS_PUSHBUTTON,
                                         IDC_PREVIEW_TOGGLE);
-    owned->preview_renderer = std::make_unique<PreviewRenderer>(window);
-    owned->preview_renderer->create();
     owned->vertical_splitter = add_control(window, L"STATIC", L"", SS_NOTIFY, IDC_VERTICAL_SPLITTER);
+    owned->right_splitter = add_control(window, L"STATIC", L"", SS_NOTIFY, IDC_RIGHT_SPLITTER);
     owned->horizontal_splitter = add_control(window, L"STATIC", L"", SS_NOTIFY, IDC_HORIZONTAL_SPLITTER);
     owned->files_splitter = add_control(window, L"STATIC", L"", SS_NOTIFY, IDC_FILES_SPLITTER);
     owned->queue_label = add_control(window, L"STATIC", HB_UI("FILES"), SS_LEFT, IDC_QUEUE_LABEL);
-    owned->output_label = add_control(window, L"STATIC", HB_UI("OUTPUT"), SS_LEFT, IDC_OUTPUT_LABEL);
+    owned->look_label = add_control(window, L"STATIC", HB_UI("LOOK"), SS_LEFT, IDC_LOOK_LABEL);
+    owned->luma_summary = add_control(window, L"STATIC", HB_UI("Original (1.00×)"), SS_LEFT | SS_PATHELLIPSIS, IDC_LUMA_SUMMARY);
+    owned->photo_frame_check = add_control(window, L"BUTTON", HB_UI("Frame"), BS_AUTOCHECKBOX, IDC_PHOTO_FRAME);
+    owned->luma_adjust = add_control(window, L"BUTTON", HB_UI("Adjust…"), BS_PUSHBUTTON, IDC_LUMA_ADJUST);
+    owned->luma_reset = add_control(window, L"BUTTON", HB_UI("Reset"), BS_PUSHBUTTON, IDC_LUMA_RESET);
+    owned->output_label = add_control(window, L"STATIC", HB_UI("EXPORT"), SS_LEFT, IDC_OUTPUT_LABEL);
     owned->inspector_label = add_control(window, L"STATIC", HB_UI("SOURCE INSPECTOR"), SS_LEFT, IDC_INSPECTOR_LABEL);
     owned->activity_label = add_control(window, L"STATIC", HB_UI("ACTIVITY"), SS_LEFT, IDC_ACTIVITY_LABEL);
     owned->tasks_label = add_control(window, L"STATIC", HB_UI("TASKS"), SS_LEFT, IDC_TASKS_LABEL);
@@ -4289,8 +3640,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                                 L"JPEG XL",
                                 L"JPEG XR FP16",
                                 L"HDR AVIF",
-                                HB_UI("Extract Gain Map"),
-                                HB_UI("Photo Frame")}) {
+                                HB_UI("Extract Gain Map")}) {
       ui::send(owned->format, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
     }
     SendMessageW(owned->format, CB_SETCURSEL, 0, 0);
@@ -4330,17 +3680,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     SendMessageW(owned->gainmap_export_format, CB_SETCURSEL, 0, 0);
     ShowWindow(owned->gainmap_export_format, SW_HIDE);
-    owned->frame_export_format = add_control(
-        window, WC_COMBOBOXW, L"", kComboStyle,
-        IDC_FRAME_EXPORT_FORMAT);
-    for (const wchar_t* item : {HB_UI("Format: Ultra HDR JPEG"),
-                                HB_UI("Format: PNG"),
-                                HB_UI("Format: AVIF")}) {
-      ui::send(owned->frame_export_format, CB_ADDSTRING, 0,
-                   reinterpret_cast<LPARAM>(item));
-    }
-    SendMessageW(owned->frame_export_format, CB_SETCURSEL, 0, 0);
-    ShowWindow(owned->frame_export_format, SW_HIDE);
     owned->lossless = add_control(window, L"BUTTON", HB_UI("Lossless"), BS_AUTOCHECKBOX, IDC_LOSSLESS);
     owned->copy_exif = add_control(window, L"BUTTON", L"EXIF", BS_AUTOCHECKBOX, IDC_COPY_EXIF);
     owned->copy_xmp = add_control(window, L"BUTTON", L"XMP", BS_AUTOCHECKBOX, IDC_COPY_XMP);
@@ -4350,6 +3689,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->quality = add_control(window, TRACKBAR_CLASSW, L"", TBS_AUTOTICKS, IDC_QUALITY);
     SendMessageW(owned->quality, TBM_SETRANGE, TRUE, MAKELPARAM(1, 100));
     SendMessageW(owned->quality, TBM_SETPOS, TRUE, 95);
+    SetWindowSubclass(owned->quality, quality_slider_subclass, 1, reinterpret_cast<DWORD_PTR>(owned.get()));
     owned->quality_value = add_control(window, L"STATIC", L"95%", SS_CENTER, IDC_QUALITY_VALUE);
     owned->source_folder = add_control(window, L"BUTTON", HB_UI("Source folder"), BS_AUTOCHECKBOX, IDC_SOURCE_FOLDER);
     SendMessageW(owned->source_folder, BM_SETCHECK, BST_CHECKED, 0);
@@ -4395,8 +3735,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     SetWindowSubclass(owned->vertical_splitter, splitter_subclass, 1, 1);
     SetWindowSubclass(owned->horizontal_splitter, splitter_subclass, 1, 2);
     SetWindowSubclass(owned->files_splitter, splitter_subclass, 1, 3);
+    SetWindowSubclass(owned->right_splitter, splitter_subclass, 1, 4);
     const auto static_data = reinterpret_cast<DWORD_PTR>(owned.get());
     for (HWND label : {owned->title, owned->version, owned->queue_label,
+                       owned->look_label, owned->luma_summary,
                        owned->output_label, owned->inspector_label,
                        owned->activity_label, owned->tasks_label,
                        owned->source_path, owned->quality_value,
@@ -4407,7 +3749,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                        owned->representation, owned->gainmap_resolution,
                        owned->gainmap_channels,
                        owned->tiff_compression, owned->gainmap_export_format,
-                       owned->frame_export_format,
                        owned->collision}) {
       SetWindowSubclass(combo, combo_mixed_subclass, 1, static_data);
     }
@@ -4424,6 +3765,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     load_conversion_settings(state);
     apply_fonts(state);
     apply_theme(state);
+    if (state->edit_workbench) {
+      state->edit_workbench->set_theme(state->dark, state->background_color,
+          state->surface_color, state->text_color, state->muted_text_color, state->font);
+    }
     refresh_inspector(state);
     refresh_activity(state);
     update_mode_ui(state);
@@ -4988,7 +4333,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             ui::apply_dialog_language();
             ui::refresh();
             apply_fonts(state);
-            if (state->preview_renderer) state->preview_renderer->refresh_fonts();
             refresh_inspector(state);
             refresh_activity(state);
             set_base_name_cue(state, state->inputs.size() > 1u ? HB_UI("Per-source base names")
@@ -4996,7 +4340,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             RECT client{};
             GetClientRect(window, &client);
             layout(state, client.right, client.bottom);
-            if (state->preview_renderer) InvalidateRect(state->preview_renderer->window(), nullptr, TRUE);
             RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
             RedrawWindow(state->title, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
           }
@@ -5004,19 +4347,52 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case IDC_VERSION:
           if (HIWORD(wparam) == STN_CLICKED) start_update_check(state, true);
           return 0;
-        case IDC_PREVIEW_TOGGLE:
+        case IDC_LUMA_ADJUST:
+          if (!state->preview_enabled) {
+            state->preview_enabled = true;
+            ui::set_text(state->preview_toggle, HB_UI("Hide"));
+          }
+          if (!state->input.empty()) request_preview(state, state->input);
+          break;
+        case IDC_LUMA_RESET:
+          state->luma_mode = "identity";
+          state->luma_multiplier = 1.0;
+          state->luma_midtone_follow = 0.50;
+          state->luma_color_boost = 0.0;
+          if (state->edit_workbench) {
+            state->edit_workbench->set_params(
+                state->luma_mode, state->luma_target_nits, state->luma_multiplier,
+                state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
+          }
+          update_luma_summary(state);
+          break;
+        case IDC_PHOTO_FRAME:
+          state->photo_frame_enabled =
+              SendMessageW(state->photo_frame_check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+          if (state->edit_workbench) state->edit_workbench->set_frame_preview(state->photo_frame_enabled);
+          update_mode_ui(state, false);
+          break;
+        case IDC_PREVIEW_TOGGLE: {
           state->preview_enabled = !state->preview_enabled;
-          if (state->preview_enabled && !state->input.empty()) {
-            request_preview(state, state->input);
-          } else if (state->preview_enabled && state->preview_renderer) {
-            state->preview_renderer->show(true);
-          } else if (state->preview_renderer) {
+          if (state->preview_enabled) {
+            if (state->edit_workbench) {
+              state->edit_workbench->set_theme(state->dark, state->background_color,
+                  state->surface_color, state->text_color, state->muted_text_color, state->font);
+              state->edit_workbench->set_params(
+                  state->luma_mode, state->luma_target_nits, state->luma_multiplier,
+                  state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
+            }
+            if (!state->input.empty()) request_preview(state, state->input);
+          } else {
             cancel_preview(state);
-            state->preview_renderer->show(false);
+            if (state->edit_workbench) state->edit_workbench->show(false);
           }
           ui::set_text(state->preview_toggle,
                          state->preview_enabled ? HB_UI("Hide") : HB_UI("Preview"));
+          RECT cr{}; GetClientRect(window, &cr);
+          layout(state, cr.right, cr.bottom);
           break;
+        }
         case IDC_OPEN: choose_source(state); break;
         case IDC_QUEUE:
           if (HIWORD(wparam) == LBN_SELCHANGE) {
@@ -5070,48 +4446,56 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               state->backup_selected_folder = state->selected_folder;
               state->backup_collision = std::clamp(static_cast<int>(
                   SendMessageW(state->collision, CB_GETCURSEL, 0, 0)), 0, 1);
+              state->backup_luma_mode = state->luma_mode;
+              state->backup_luma_target_nits = state->luma_target_nits;
+              state->backup_luma_multiplier = state->luma_multiplier;
+              state->backup_luma_midtone_follow = state->luma_midtone_follow;
+              state->backup_luma_color_boost = state->luma_color_boost;
+              state->backup_photo_frame_enabled = state->photo_frame_enabled;
               state->has_main_backup = true;
             }
             const auto& task = state->conversion_tasks[static_cast<size_t>(selected)];
             state->editing_task = selected;
             state->input = task.source;
+            state->luma_mode = task.options.conversion.luma_adjust_mode;
+            state->luma_target_nits = task.options.conversion.luma_target_nits;
+            state->luma_multiplier = task.options.conversion.luma_multiplier;
+            state->luma_midtone_follow = task.options.conversion.luma_midtone_follow;
+            state->luma_color_boost = task.options.conversion.luma_color_boost;
+            state->photo_frame_enabled = task.options.conversion.photo_frame;
+            if (state->edit_workbench) {
+              state->edit_workbench->set_params(
+                  state->luma_mode, state->luma_target_nits, state->luma_multiplier,
+                  state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
+            }
+            if (state->preview_enabled) {
+              request_preview(state, task.source);
+            }
             const std::wstring task_source_text = task.source.wstring();
             ui::send(state->source_path, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(task_source_text.c_str()));
-            const int format_index = std::clamp(index_for_mode(task.options.mode), 0, 7);
+            const int format_index = std::clamp(index_for_mode(task.options.mode), 0, 6);
             state->active_format = format_index;
             auto& opt = state->format_options[static_cast<size_t>(format_index)];
-            if (format_index == 7) {
-              opt.frame_format = task.options.conversion.frame_format == "png" ? "png" :
-                  task.options.conversion.frame_format == "avif" ? "avif" : "jpeg";
-            }
-            const bool task_frame_png = format_index == 7 && opt.frame_format == "png";
-            const bool task_frame_avif = format_index == 7 && opt.frame_format == "avif";
-            const int quality = (format_index == 1 || task_frame_png)
+            const int quality = format_index == 1
                 ? task.options.conversion.png_compression_level
                 : format_index == 2 ? task.options.conversion.tiff_compression_level
                 : task.options.conversion.base_quality;
-            if (task_frame_png) opt.frame_png_compression = std::clamp(quality, 1, 9);
-            else if (task_frame_avif) opt.frame_avif_quality = std::clamp(quality, 1, 100);
-            else opt.quality = std::clamp(quality, 1, (format_index == 1 || format_index == 2) ? 9 : 100);
+            opt.quality = std::clamp(quality, 1, (format_index == 1 || format_index == 2) ? 9 : 100);
             if (format_index == 2) {
               opt.compressed = task.options.conversion.tiff_compressed;
             } else if (format_index == 3 || format_index == 4) {
               opt.lossless = task.options.conversion.lossless;
             }
-            if (format_index != 7) {
-              opt.exif = task.options.conversion.copy_exif;
-              opt.xmp = task.options.conversion.copy_xmp;
-            }
+            opt.exif = task.options.raw_exif;
+            opt.xmp = task.options.raw_xmp;
             opt.scale_index = task.options.conversion.gainmap_scale == 1 ? 2 :
                               task.options.conversion.gainmap_scale == 4 ? 0 : 1;
             opt.channels = task.options.conversion.multi_channel_gainmap ? 1 : 0;
             const auto& gm_format = task.options.conversion.gainmap_export_format;
             opt.extraction = gm_format == "png" ? 1 : gm_format == "tiff" ? 2 :
                              gm_format == "jpeg" ? 3 : 0;
-            if (format_index != 7 || opt.frame_format != "jpeg") {
-              opt.transfer = task.options.conversion.output_representation == "gainmap" ? 2 :
-                             task.options.conversion.output_transfer == "hlg" ? 1 : 0;
-            }
+            opt.transfer = task.options.conversion.output_representation == "gainmap" ? 2 :
+                           task.options.conversion.output_transfer == "hlg" ? 1 : 0;
             if (task.options.conversion.output_gamut == "p3" ||
                 task.options.conversion.output_gamut == "rec2020") {
               set_active_gamut(format_index, opt, task.options.conversion.output_gamut);
@@ -5119,7 +4503,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             opt.suffix = task.options.suffix;
             state->use_suffix_enabled = task.options.use_suffix;
             state->last_encoding_format = -1;
-            state->last_encoding_frame_export = -1;
             SendMessageW(state->format, CB_SETCURSEL, format_index, 0);
             SendMessageW(state->collision, CB_SETCURSEL,
                          task.options.collision == hdrbridge::desktop::CollisionPolicy::overwrite ? 1 : 0, 0);
@@ -5143,12 +4526,18 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case IDC_CLEAR: clear_sources(state); break;
         case IDC_RESET_LAYOUT: {
           state->right_panel_width = 620;
-          state->activity_panel_height = 230;
+          state->tri_left_width = 500;
+          state->tri_right_width = 500;
+          state->activity_panel_height = 210;
           state->files_panel_height = 270;
+          state->left_collapsed = false;
+          state->right_collapsed = false;
+          if (state->edit_workbench) {
+            state->edit_workbench->set_collapsed_states(false, false, false);
+          }
           RECT rect{};
           GetClientRect(window, &rect);
           layout(state, rect.right, rect.bottom);
-          if (state->preview_renderer) state->preview_renderer->reset_layout();
           save_layout(state);
           break;
         }
@@ -5160,7 +4549,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           if (HIWORD(wparam) == CBN_SELCHANGE) {
             const int prev_format = state->active_format;
             const int next_format = std::clamp(
-                static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 7);
+                static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
             if (prev_format >= 0 && prev_format < 8 && prev_format != next_format) {
               state->format_options[static_cast<size_t>(prev_format)].suffix =
                   control_text(state->name_suffix);
@@ -5212,10 +4601,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           }
           break;
         case IDC_GAINMAP_CHANNELS:
-          if (HIWORD(wparam) == CBN_SELCHANGE &&
-              (state->active_format == 0 ||
-               (state->active_format == 7 &&
-                state->format_options[7].frame_format == "jpeg"))) {
+          if (HIWORD(wparam) == CBN_SELCHANGE && state->active_format == 0) {
             state->format_options[static_cast<size_t>(state->active_format)].channels =
                 std::clamp(static_cast<int>(SendMessageW(
                     state->gainmap_channels, CB_GETCURSEL, 0, 0)), 0, 1);
@@ -5229,13 +4615,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           update_mode_ui(state);
           break;
         case IDC_COPY_EXIF:
-          if (state->active_format != 7) {
+          if (!state->photo_frame_enabled) {
             state->format_options[static_cast<size_t>(state->active_format)].exif =
                 SendMessageW(state->copy_exif, BM_GETCHECK, 0, 0) == BST_CHECKED;
           }
           break;
         case IDC_COPY_XMP:
-          if (state->active_format != 7) {
+          if (!state->photo_frame_enabled) {
             state->format_options[static_cast<size_t>(state->active_format)].xmp =
                 SendMessageW(state->copy_xmp, BM_GETCHECK, 0, 0) == BST_CHECKED;
           }
@@ -5252,15 +4638,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             state->format_options[static_cast<size_t>(state->active_format)].extraction =
                 std::clamp(static_cast<int>(SendMessageW(
                     state->gainmap_export_format, CB_GETCURSEL, 0, 0)), 0, 3);
-            update_mode_ui(state);
-          }
-          break;
-        case IDC_FRAME_EXPORT_FORMAT:
-          if (HIWORD(wparam) == CBN_SELCHANGE) {
-            const int sel = std::clamp(static_cast<int>(
-                SendMessageW(state->frame_export_format, CB_GETCURSEL, 0, 0)), 0, 2);
-            state->format_options[static_cast<size_t>(state->active_format)].frame_format =
-                frame_export_name_for(sel);
             update_mode_ui(state);
           }
           break;
@@ -5321,27 +4698,31 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_APP_PREVIEW_READY: {
       std::unique_ptr<PreviewPayload> payload(
           reinterpret_cast<PreviewPayload*>(lparam));
-      if (payload->generation == state->preview_generation &&
-          state->preview_renderer && state->preview_enabled) {
-        state->preview_renderer->set_image(
-            std::move(payload->image), std::move(payload->mip_levels));
+      if (payload->generation == state->preview_generation && state->preview_enabled) {
+        if (state->edit_workbench) {
+          state->edit_workbench->set_image(payload->image, std::move(payload->mip_levels));
+        }
       }
       return 0;
     }
     case WM_APP_PREVIEW_ERROR: {
       std::unique_ptr<PreviewErrorPayload> payload(
           reinterpret_cast<PreviewErrorPayload*>(lparam));
-      if (payload->generation == state->preview_generation &&
-          state->preview_renderer && state->preview_enabled) {
+      if (payload->generation == state->preview_generation && state->preview_enabled) {
         state->preview_source.clear();
-        state->preview_renderer->clear();
+        if (state->edit_workbench) state->edit_workbench->clear_image();
         append_log(state, HB_UI("PREVIEW  ") + ui::mark_known(payload->error));
       }
       return 0;
     }
     case WM_APP_PROGRESS: {
       std::unique_ptr<std::wstring> stage(reinterpret_cast<std::wstring*>(lparam));
+      const bool was_vis = IsWindowVisible(state->progress) != FALSE;
       ShowWindow(state->progress, SW_SHOW);
+      if (!was_vis) {
+        RECT cr{}; GetClientRect(window, &cr);
+        layout(state, cr.right, cr.bottom);
+      }
       SendMessageW(state->progress, PBM_SETPOS, wparam, 0);
       ui::set_text(state->status, ui::mark_progress(*stage).c_str());
       append_log(state, std::to_wstring(wparam) + L"%  " + ui::mark_progress(*stage));
@@ -5476,6 +4857,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         KillTimer(window, kProgressResetTimer);
         SendMessageW(state->progress, PBM_SETPOS, 0, 0);
         ShowWindow(state->progress, SW_HIDE);
+        RECT cr{}; GetClientRect(window, &cr);
+        layout(state, cr.right, cr.bottom);
         return 0;
       }
       if (wparam == kUpdateCheckTimer) {
@@ -5492,7 +4875,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       RECT rect{};
       GetClientRect(window, &rect);
       if (wparam == 1) {
-        state->right_panel_width = rect.right - 24 - point.x - 12;
+        if (state->preview_enabled) state->tri_left_width = point.x - 24 - 8;
+        else state->right_panel_width = rect.right - 24 - point.x - 12;
+      } else if (wparam == 4) {
+        if (state->preview_enabled) state->tri_right_width = rect.right - 24 - point.x - 12;
       } else if (wparam == 2) {
         state->activity_panel_height = rect.bottom - point.y;
       } else {
@@ -5537,7 +4923,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return 0;
       }
       cancel_preview(state);
-      if (state->preview_renderer) state->preview_renderer->show(false);
       ShowWindow(window, SW_HIDE);
       DestroyWindow(window);
       return 0;
@@ -5550,7 +4935,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       RemoveWindowSubclass(state->vertical_splitter, splitter_subclass, 1);
       RemoveWindowSubclass(state->horizontal_splitter, splitter_subclass, 1);
       RemoveWindowSubclass(state->files_splitter, splitter_subclass, 1);
+      RemoveWindowSubclass(state->right_splitter, splitter_subclass, 1);
       for (HWND label : {state->title, state->version, state->queue_label,
+                         state->look_label, state->luma_summary,
                          state->output_label, state->inspector_label,
                          state->activity_label, state->tasks_label,
                          state->source_path, state->quality_value,
@@ -5561,7 +4948,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                          state->representation, state->gainmap_resolution,
                          state->gainmap_channels,
                          state->tiff_compression, state->gainmap_export_format,
-                         state->frame_export_format,
                          state->collision}) {
         RemoveWindowSubclass(combo, combo_mixed_subclass, 1);
       }
@@ -5584,11 +4970,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       const auto dc = reinterpret_cast<HDC>(wparam);
       const auto control = reinterpret_cast<HWND>(lparam);
       SetBkMode(dc, TRANSPARENT);
-      if (control == state->vertical_splitter || control == state->horizontal_splitter ||
-          control == state->files_splitter) {
+      if (control == state->vertical_splitter || control == state->right_splitter ||
+          control == state->horizontal_splitter || control == state->files_splitter) {
         return reinterpret_cast<LRESULT>(state->surface_brush);
       }
       const bool primary = control == state->title || control == state->queue_label ||
+                           control == state->look_label ||
                            control == state->output_label ||
                            control == state->inspector_label ||
                            control == state->activity_label || control == state->status;
@@ -5647,7 +5034,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
     return 1;
   }
   HWND window = CreateWindowExW(0, kWindowClass, L"HDR Bridge",
-      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 900,
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1792, 1024,
       nullptr, nullptr, instance, nullptr);
   if (!window) {
     CoUninitialize();
@@ -5666,15 +5053,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
     if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
-      HWND root = GetAncestor(message.hwnd, GA_ROOT);
-      wchar_t class_name[64]{};
+      auto* main_state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
       wchar_t focus_class[64]{};
-      if (root && root != message.hwnd &&
-          GetClassNameW(root, class_name, 64) > 0 &&
-          wcscmp(class_name, L"HDRBridgePreviewWindow") == 0 &&
-          !(GetClassNameW(message.hwnd, focus_class, 64) > 0 &&
-            _wcsicmp(focus_class, L"Edit") == 0)) {
-        SendMessageW(root, WM_KEYDOWN, message.wParam, message.lParam);
+      const bool in_edit = GetClassNameW(message.hwnd, focus_class, 64) > 0 &&
+                           _wcsicmp(focus_class, L"Edit") == 0;
+      if (main_state && main_state->preview_fullscreen && !in_edit) {
+        toggle_preview_fullscreen(main_state);
         continue;
       }
     }

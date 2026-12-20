@@ -4,6 +4,7 @@
 #include "color/gamut.h"
 #include "color/icc_profile.h"
 #include "color/pq.h"
+#include "codecs/gainmap/verification.h"
 #include "color/signaling.h"
 #include "infrastructure/files.h"
 #include "infrastructure/pixel_workers.h"
@@ -58,13 +59,16 @@ void encode_avif(const std::filesystem::path& path, const DecodedImage& decoded,
   int stride = 0;
   uint8_t* plane = heif_image_get_plane(image.get(), heif_channel_interleaved, &stride);
   if (!plane || stride < static_cast<int>(decoded.info.width * 6u)) throw std::runtime_error("invalid direct PQ AVIF RGB10 plane");
-  for (uint32_t y = 0; y < decoded.info.height; ++y) {
-    auto* row = reinterpret_cast<uint16_t*>(plane + static_cast<size_t>(y) * stride);
-    const auto* source = pixels.data() + static_cast<size_t>(y) * decoded.info.width * 3u;
-    for (size_t i = 0; i < static_cast<size_t>(decoded.info.width) * 3u; ++i) {
-      row[i] = static_cast<uint16_t>((static_cast<uint32_t>(source[i]) * 1023u + 32767u) / 65535u);
+  const size_t row_samples = static_cast<size_t>(decoded.info.width) * 3u;
+  parallel_row_blocks(decoded.info.height, decoded.info.width, [&](size_t y_begin, size_t y_end) {
+    for (size_t y = y_begin; y < y_end; ++y) {
+      auto* row = reinterpret_cast<uint16_t*>(plane + y * static_cast<size_t>(stride));
+      const auto* source = pixels.data() + y * row_samples;
+      for (size_t i = 0; i < row_samples; ++i) {
+        row[i] = static_cast<uint16_t>((static_cast<uint32_t>(source[i]) * 1023u + 32767u) / 65535u);
+      }
     }
-  }
+  });
   ContextPtr context(heif_context_alloc());
   if (!context) throw std::bad_alloc();
   heif_encoder* raw_encoder = nullptr;
@@ -167,58 +171,97 @@ static void assign_rgb16(avifRGBImage& rgb, const std::vector<uint16_t>& pixels,
   rgb.chromaDownsampling = AVIF_CHROMA_DOWNSAMPLING_BEST_QUALITY;
 }
 
-void encode_gainmap_avif(const std::filesystem::path& path,
-                         const DecodedImage& decoded,
-                         const ConversionOptions& options) {
-  const avifColorPrimaries primaries = options.output_gamut == "rec709"
-      ? AVIF_COLOR_PRIMARIES_BT709
-      : options.output_gamut == "p3" ? AVIF_COLOR_PRIMARIES_SMPTE432
-                                      : AVIF_COLOR_PRIMARIES_BT2020;
+static void build_simple_gainmap_pair_impl(const DecodedImage& decoded,
+                                           const std::string& output_gamut,
+                                           std::vector<uint16_t>& out_sdr_srgb16,
+                                           std::vector<uint16_t>* out_hdr_pq16) {
   const auto& lut = pq_nits_lut();
-  const bool to_p3 = options.output_gamut == "p3";
-  const bool to_rec709 = options.output_gamut == "rec709";
+  const bool to_p3 = output_gamut == "p3";
+  const bool to_rec709 = output_gamut == "rec709";
   const bool needs_gamut = to_p3 || to_rec709;
   const size_t pixel_count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
-  std::vector<uint16_t> converted_alternate;
-  if (needs_gamut) converted_alternate.resize(pixel_count * 3u);
+  out_sdr_srgb16.resize(pixel_count * 3u);
+  if (out_hdr_pq16) out_hdr_pq16->resize(pixel_count * 3u);
 
   // The base is an SDR rendition in the selected gamut. Its simple 203-nit
   // reference mapping is only the backward-compatible presentation; the ISO
   // gain map reconstructs the original high-precision PQ alternate rendition.
-  std::vector<uint16_t> base_pixels(pixel_count * 3u);
   parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
     for (size_t p = begin; p < end; ++p) {
       const size_t idx = p * 3u;
+      if (!needs_gamut) {
+        for (size_t c = 0; c < 3; ++c) {
+          const uint16_t code = decoded.rgb[idx + c];
+          if (out_hdr_pq16) (*out_hdr_pq16)[idx + c] = code;
+          const double linear = std::clamp(lut[code], 0.0, 10000.0) / 203.0;
+          if (linear >= 1.0) {
+            out_sdr_srgb16[idx + c] = 65535u;
+          } else {
+            const double srgb = linear <= 0.0031308 ? 12.92 * linear
+                : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+            out_sdr_srgb16[idx + c] = static_cast<uint16_t>(
+                std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
+          }
+        }
+        continue;
+      }
       const double r = lut[decoded.rgb[idx]];
       const double g = lut[decoded.rgb[idx + 1u]];
       const double b = lut[decoded.rgb[idx + 2u]];
       const std::array<double, 3> nits = to_p3
           ? apply_gamut_matrix(kRec2020ToP3, r, g, b)
-          : to_rec709 ? apply_gamut_matrix(kRec2020ToRec709, r, g, b)
-                      : std::array<double, 3>{r, g, b};
+          : apply_gamut_matrix(kRec2020ToRec709, r, g, b);
       for (size_t c = 0; c < 3; ++c) {
         const double clamped_nits = std::clamp(nits[c], 0.0, 10000.0);
-        if (needs_gamut) {
-          converted_alternate[idx + c] = static_cast<uint16_t>(
+        if (out_hdr_pq16) {
+          (*out_hdr_pq16)[idx + c] = static_cast<uint16_t>(
               std::llround(forward_pq(clamped_nits) * 65535.0));
         }
         const double linear = clamped_nits / 203.0;
         if (linear >= 1.0) {
-          base_pixels[idx + c] = 65535u;
+          out_sdr_srgb16[idx + c] = 65535u;
         } else {
           const double srgb = linear <= 0.0031308 ? 12.92 * linear
               : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
-          base_pixels[idx + c] = static_cast<uint16_t>(
+          out_sdr_srgb16[idx + c] = static_cast<uint16_t>(
               std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
         }
       }
     }
   });
-  const std::vector<uint16_t>& alternate_pixels =
-      needs_gamut ? converted_alternate : decoded.rgb;
+}
 
-  AvifImagePtr base(avifImageCreate(decoded.info.width, decoded.info.height, 12,
-                                    AVIF_PIXEL_FORMAT_YUV444));
+void build_simple_gainmap_pair(const DecodedImage& decoded,
+                               const std::string& output_gamut,
+                               std::vector<uint16_t>& out_sdr_srgb16,
+                               std::vector<uint16_t>& out_hdr_pq16) {
+  build_simple_gainmap_pair_impl(decoded, output_gamut, out_sdr_srgb16, &out_hdr_pq16);
+}
+
+void encode_gainmap_avif_from_pair(const std::filesystem::path& path,
+                                   uint32_t width, uint32_t height,
+                                   const std::vector<uint16_t>& base_pixels,
+                                   const std::vector<uint16_t>& alternate_pixels,
+                                   const DecodedImage& metadata_source,
+                                   const ConversionOptions& options) {
+  if (!width || !height ||
+      static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height) {
+    throw std::runtime_error("invalid gain-map AVIF dimensions");
+  }
+  const size_t pixel_count = static_cast<size_t>(width) * height;
+  if (pixel_count > std::numeric_limits<size_t>::max() / 3u) {
+    throw std::runtime_error("gain-map AVIF dimensions are too large");
+  }
+  const size_t expected_samples = pixel_count * 3u;
+  if (base_pixels.size() != expected_samples || alternate_pixels.size() != expected_samples) {
+    throw std::runtime_error("gain-map AVIF input pixel buffer size mismatch");
+  }
+  const avifColorPrimaries primaries = options.output_gamut == "rec709"
+      ? AVIF_COLOR_PRIMARIES_BT709
+      : options.output_gamut == "p3" ? AVIF_COLOR_PRIMARIES_SMPTE432
+                                      : AVIF_COLOR_PRIMARIES_BT2020;
+
+  AvifImagePtr base(avifImageCreate(width, height, 12, AVIF_PIXEL_FORMAT_YUV444));
   if (!base) throw std::bad_alloc();
   base->colorPrimaries = primaries;
   base->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
@@ -226,12 +269,11 @@ void encode_gainmap_avif(const std::filesystem::path& path,
   base->yuvRange = AVIF_RANGE_FULL;
   avifRGBImage base_rgb{};
   avifRGBImageSetDefaults(&base_rgb, base.get());
-  assign_rgb16(base_rgb, base_pixels, decoded.info.width, decoded.info.height);
+  assign_rgb16(base_rgb, base_pixels, width, height);
   require_avif_result(avifImageRGBToYUV(base.get(), &base_rgb), {},
                       "convert gain-map AVIF SDR base to YUV");
 
-  AvifImagePtr alternate(avifImageCreate(decoded.info.width, decoded.info.height, 12,
-                                         AVIF_PIXEL_FORMAT_YUV444));
+  AvifImagePtr alternate(avifImageCreate(width, height, 12, AVIF_PIXEL_FORMAT_YUV444));
   if (!alternate) throw std::bad_alloc();
   alternate->colorPrimaries = primaries;
   alternate->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SMPTE2084;
@@ -239,15 +281,15 @@ void encode_gainmap_avif(const std::filesystem::path& path,
   alternate->yuvRange = AVIF_RANGE_FULL;
   avifRGBImage alternate_rgb{};
   avifRGBImageSetDefaults(&alternate_rgb, alternate.get());
-  assign_rgb16(alternate_rgb, alternate_pixels, decoded.info.width, decoded.info.height);
+  assign_rgb16(alternate_rgb, alternate_pixels, width, height);
   require_avif_result(avifImageRGBToYUV(alternate.get(), &alternate_rgb), {},
                       "convert gain-map AVIF HDR alternate to YUV");
 
   AvifGainMapPtr gain(avifGainMapCreate());
   if (!gain) throw std::bad_alloc();
   const uint32_t scale = static_cast<uint32_t>(std::clamp(options.gainmap_scale, 1, 4));
-  const uint32_t map_width = std::max(1u, (decoded.info.width + scale - 1u) / scale);
-  const uint32_t map_height = std::max(1u, (decoded.info.height + scale - 1u) / scale);
+  const uint32_t map_width = std::max(1u, (width + scale - 1u) / scale);
+  const uint32_t map_height = std::max(1u, (height + scale - 1u) / scale);
   gain->image = avifImageCreate(map_width, map_height, 10,
       options.multi_channel_gainmap ? AVIF_PIXEL_FORMAT_YUV444 : AVIF_PIXEL_FORMAT_YUV400);
   if (!gain->image) throw std::bad_alloc();
@@ -263,12 +305,12 @@ void encode_gainmap_avif(const std::filesystem::path& path,
                       "compute ISO gain map for AVIF");
   base->gainMap = gain.release();
 
-  if (options.copy_exif && !decoded.exif.empty()) {
-    const auto exif = exif_tiff_payload(decoded.exif);
+  if (options.copy_exif && !metadata_source.exif.empty()) {
+    const auto exif = exif_tiff_payload(metadata_source.exif);
     if (!exif.empty()) avifImageSetMetadataExif(base.get(), exif.data(), exif.size());
   }
-  if (options.copy_xmp && !decoded.xmp.empty()) {
-    avifImageSetMetadataXMP(base.get(), decoded.xmp.data(), decoded.xmp.size());
+  if (options.copy_xmp && !metadata_source.xmp.empty()) {
+    avifImageSetMetadataXMP(base.get(), metadata_source.xmp.data(), metadata_source.xmp.size());
   }
   AvifEncoderPtr encoder(avifEncoderCreate());
   if (!encoder) throw std::bad_alloc();
@@ -286,6 +328,23 @@ void encode_gainmap_avif(const std::filesystem::path& path,
   std::vector<uint8_t> bytes(encoded.data, encoded.data + encoded.size);
   avifRWDataFree(&encoded);
   write_file(path, bytes);
+}
+
+void encode_gainmap_avif(const std::filesystem::path& path,
+                         const DecodedImage& decoded,
+                         const ConversionOptions& options) {
+  std::vector<uint16_t> base_pixels;
+  const bool needs_gamut = options.output_gamut == "p3" || options.output_gamut == "rec709";
+  if (!needs_gamut) {
+    build_simple_gainmap_pair_impl(decoded, options.output_gamut, base_pixels, nullptr);
+    encode_gainmap_avif_from_pair(path, decoded.info.width, decoded.info.height,
+                                  base_pixels, decoded.rgb, decoded, options);
+    return;
+  }
+  std::vector<uint16_t> alternate_pixels;
+  build_simple_gainmap_pair_impl(decoded, options.output_gamut, base_pixels, &alternate_pixels);
+  encode_gainmap_avif_from_pair(path, decoded.info.width, decoded.info.height,
+                                base_pixels, alternate_pixels, decoded, options);
 }
 
 Verification decode_avif(const std::filesystem::path& path,
@@ -352,6 +411,7 @@ Verification decode_avif(const std::filesystem::path& path,
 }
 
 Verification verify_gainmap_avif(const std::filesystem::path& path, const DecodedImage& decoded,
+                                 const ConversionOptions& options,
                                 std::atomic_bool* cancel) {
   const auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel);
   Verification verification;
@@ -363,9 +423,7 @@ Verification verify_gainmap_avif(const std::filesystem::path& path, const Decode
   verification.gain_map_width = reconstructed.info.gain_map_width;
   verification.gain_map_height = reconstructed.info.gain_map_height;
   verification.gain_map_channels = reconstructed.info.gain_map_channels;
-  verification.passed = verification.width == decoded.info.width &&
-                        verification.height == decoded.info.height &&
-                        verification.gain_map_width > 0;
+  verify_rgb_gainmap_reconstruction(verification, decoded, reconstructed.rec2020_pq_rgb, options);
   verification.checks.push_back("AVIF tmap relationship and gain-map metadata parsed");
   verification.checks.push_back("gain-map HDR reconstruction completed");
   return verification;

@@ -12,10 +12,7 @@ const double kHlgC = 0.5 - kHlgA * std::log(4.0 * kHlgA);
 constexpr double kHlgSystemGamma1000 = 1.2;
 
 double inverse_hlg_oetf(double signal) {
-  const double value = std::clamp(signal, 0.0, 1.0);
-  return value <= 0.5
-      ? value * value / 3.0
-      : (std::exp((value - kHlgC) / kHlgA) + kHlgB) / 12.0;
+  return extended_hlg_scene(std::clamp(signal, 0.0, 1.0));
 }
 
 double forward_hlg_oetf(double scene_linear) {
@@ -25,8 +22,9 @@ double forward_hlg_oetf(double scene_linear) {
       : kHlgA * std::log(12.0 * value - kHlgB) + kHlgC;
 }
 
-double rec2020_luminance(const std::array<double, 3>& rgb) {
-  return std::max(0.0, 0.2627 * rgb[0] + 0.6780 * rgb[1] + 0.0593 * rgb[2]);
+double weighted_luminance(const std::array<double, 3>& rgb,
+                          const std::array<double, 3>& weights) {
+  return std::max(0.0, weights[0] * rgb[0] + weights[1] * rgb[1] + weights[2] * rgb[2]);
 }
 
 }  // namespace
@@ -45,15 +43,27 @@ const char* name(Kind kind) {
   }
 }
 
+double extended_hlg_scene(double signal) {
+  const double value = std::abs(signal);
+  const double scene = value <= 0.5 ? value * value / 3.0
+      : (std::exp((value - kHlgC) / kHlgA) + kHlgB) / 12.0;
+  return std::copysign(scene, signal);
+}
+
 double pq_to_nits(double encoded) {
+  return extended_pq_to_nits(std::clamp(encoded, 0.0, 1.0));
+}
+
+double extended_pq_to_nits(double encoded) {
   constexpr double m1 = 2610.0 / 16384.0;
   constexpr double m2 = 2523.0 / 32.0;
   constexpr double c1 = 3424.0 / 4096.0;
   constexpr double c2 = 2413.0 / 128.0;
   constexpr double c3 = 2392.0 / 128.0;
-  const double p = std::pow(std::clamp(encoded, 0.0, 1.0), 1.0 / m2);
-  return std::pow(std::max(p - c1, 0.0) / std::max(c2 - c3 * p, 1e-12),
-                  1.0 / m1) * 10000.0;
+  const double p = std::pow(std::abs(encoded), 1.0 / m2);
+  const double nits = std::pow(std::max(p - c1, 0.0) / std::max(c2 - c3 * p, 1e-12),
+                               1.0 / m1) * 10000.0;
+  return std::copysign(nits, encoded);
 }
 
 double nits_to_pq(double nits) {
@@ -67,25 +77,30 @@ double nits_to_pq(double nits) {
 }
 
 std::array<double, 3> hlg_to_linear_nits(
-    const std::array<double, 3>& signal, double peak_nits) {
+    const std::array<double, 3>& signal,
+    const std::array<double, 3>& luma_weights,
+    double peak_nits) {
   std::array<double, 3> scene{
       inverse_hlg_oetf(signal[0]),
       inverse_hlg_oetf(signal[1]),
       inverse_hlg_oetf(signal[2])};
-  const double scene_luminance = rec2020_luminance(scene);
+  const double scene_luminance = weighted_luminance(scene, luma_weights);
+  if (scene_luminance <= 0.0) return {0.0, 0.0, 0.0};
   const double ootf = peak_nits *
       std::pow(scene_luminance, kHlgSystemGamma1000 - 1.0);
   return {scene[0] * ootf, scene[1] * ootf, scene[2] * ootf};
 }
 
 std::array<double, 3> linear_nits_to_hlg(
-    const std::array<double, 3>& nits, double peak_nits) {
+    const std::array<double, 3>& nits,
+    const std::array<double, 3>& luma_weights,
+    double peak_nits) {
   const double safe_peak = std::max(peak_nits, 1.0);
   const std::array<double, 3> display{
       std::max(nits[0], 0.0) / safe_peak,
       std::max(nits[1], 0.0) / safe_peak,
       std::max(nits[2], 0.0) / safe_peak};
-  const double display_luminance = rec2020_luminance(display);
+  const double display_luminance = weighted_luminance(display, luma_weights);
   if (display_luminance <= 0.0) return {0.0, 0.0, 0.0};
   const double scene_luminance =
       std::pow(display_luminance, 1.0 / kHlgSystemGamma1000);
@@ -95,6 +110,16 @@ std::array<double, 3> linear_nits_to_hlg(
       std::clamp(forward_hlg_oetf(display[0] * inverse_ootf), 0.0, 1.0),
       std::clamp(forward_hlg_oetf(display[1] * inverse_ootf), 0.0, 1.0),
       std::clamp(forward_hlg_oetf(display[2] * inverse_ootf), 0.0, 1.0)};
+}
+
+std::array<double, 3> hlg_to_linear_nits(
+    const std::array<double, 3>& signal, double peak_nits) {
+  return hlg_to_linear_nits(signal, kRec2020LumaWeights, peak_nits);
+}
+
+std::array<double, 3> linear_nits_to_hlg(
+    const std::array<double, 3>& nits, double peak_nits) {
+  return linear_nits_to_hlg(nits, kRec2020LumaWeights, peak_nits);
 }
 
 }  // namespace hdrbridge::transfer

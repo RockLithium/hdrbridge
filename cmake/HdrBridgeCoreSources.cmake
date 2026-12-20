@@ -30,6 +30,7 @@ function(hdrbridge_add_core_sources target)
     "${core_src}/color/gamut.cpp"
     "${core_src}/color/hdr_transfer.cpp"
     "${core_src}/color/icc_profile.cpp"
+    "${core_src}/color/luminance_mapping.cpp"
     "${core_src}/color/pq.cpp"
     "${core_src}/color/scrgb.cpp"
     "${core_src}/color/signaling.cpp"
@@ -54,6 +55,7 @@ function(hdrbridge_add_core_sources target)
   )
   if(WIN32 OR ANDROID)
     target_sources(${target} PRIVATE
+      "${core_src}/color/sdr_input.cpp"
       "${core_src}/photo_frame/frame_exif.cpp"
       "${core_src}/photo_frame/frame_xmp.cpp"
       "${core_src}/photo_frame/photo_frame.cpp"

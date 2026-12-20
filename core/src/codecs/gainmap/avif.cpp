@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 namespace hdrbridge::gainmap {
@@ -190,7 +191,7 @@ SourceInfo source_info(const std::filesystem::path& path,
   return info;
 }
 
-double independent_formula_check(const avifImage* base_image,
+std::optional<double> independent_formula_check(const avifImage* base_image,
                                  const avifGainMap* gain,
                                  const avifRGBImage& official) {
   if (!gain->image || gain->image->width != base_image->width ||
@@ -198,7 +199,7 @@ double independent_formula_check(const avifImage* base_image,
       base_image->colorPrimaries != AVIF_COLOR_PRIMARIES_SMPTE432 ||
       base_image->transferCharacteristics != AVIF_TRANSFER_CHARACTERISTICS_SRGB ||
       !gain->useBaseColorSpace) {
-    return 0.0;
+    return std::nullopt;
   }
 
   avifRGBImage base{};
@@ -207,7 +208,7 @@ double independent_formula_check(const avifImage* base_image,
   if (avifRGBImageAllocatePixels(&base) != AVIF_RESULT_OK) throw std::bad_alloc();
   struct FreeRgb { avifRGBImage* image; ~FreeRgb() { avifRGBImageFreePixels(image); } } free_base{&base};
   avifResult result = avifImageYUVToRGB(base_image, &base);
-  if (result != AVIF_RESULT_OK) return 0.0;
+  if (result != AVIF_RESULT_OK) return std::nullopt;
 
   avifRGBImage map{};
   avifRGBImageSetDefaults(&map, gain->image);
@@ -215,10 +216,12 @@ double independent_formula_check(const avifImage* base_image,
   if (avifRGBImageAllocatePixels(&map) != AVIF_RESULT_OK) throw std::bad_alloc();
   FreeRgb free_map{&map};
   result = avifImageYUVToRGB(gain->image, &map);
-  if (result != AVIF_RESULT_OK) return 0.0;
+  if (result != AVIF_RESULT_OK) return std::nullopt;
 
   const double base_headroom = fraction(gain->baseHdrHeadroom);
   const double alternate_headroom = fraction(gain->alternateHdrHeadroom);
+  if (alternate_headroom == base_headroom || base.depth <= 8 || map.depth <= 8)
+    return std::nullopt;
   const double selected_headroom = std::max(base_headroom, alternate_headroom);
   const double f = std::clamp((selected_headroom - base_headroom) /
                               (alternate_headroom - base_headroom), 0.0, 1.0);
@@ -309,8 +312,10 @@ ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
                decoder->diag, "reconstruct full-capacity AVIF gain-map HDR");
   output.max_cll = clli.maxCLL;
   output.max_pall = clli.maxPALL;
-  output.independent_formula_max_error =
-      independent_formula_check(decoder->image, decoder->image->gainMap, *rgb);
+  if (auto error = independent_formula_check(decoder->image, decoder->image->gainMap, *rgb)) {
+    output.independent_formula_max_error = *error;
+    output.independent_formula_checked = true;
+  }
   output.rec2020_pq_rgb.resize(
       checked_gainmap_samples(decoder->image->width, decoder->image->height, 3u));
   for (uint32_t y = 0; y < decoder->image->height; ++y) {

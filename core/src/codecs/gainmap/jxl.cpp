@@ -4,7 +4,9 @@
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
 #include "codecs/jxl_metadata_boxes.h"
+#include "color/gamut.h"
 #include "image/orientation.h"
+#include "infrastructure/pixel_workers.h"
 #include <jxl/decode_cxx.h>
 #include <jxl/resizable_parallel_runner_cxx.h>
 #include <algorithm>
@@ -21,13 +23,12 @@ using namespace detail;
 
 namespace {
 
-double sample_jxl_map_bilinear(const std::vector<uint16_t>& map, uint32_t map_width,
-                               uint32_t map_height, uint32_t map_channels,
-                               uint32_t base_width, uint32_t base_height,
-                               uint32_t x, uint32_t y, size_t channel) {
+double sample_jxl_map_bilinear_at(const std::vector<uint16_t>& map, uint32_t map_width,
+                                  uint32_t map_channels,
+                                  const BilinearAxisSample& sx,
+                                  const BilinearAxisSample& sy,
+                                  size_t channel) {
   const size_t actual_channel = map_channels == 1 ? 0 : channel;
-  const auto sx = bilinear_axis_sample(x, map_width, base_width);
-  const auto sy = bilinear_axis_sample(y, map_height, base_height);
   const auto at = [&](uint32_t px, uint32_t py) {
     return map[(static_cast<size_t>(py) * map_width + static_cast<size_t>(px)) * map_channels + actual_channel] / 65535.0;
   };
@@ -145,12 +146,23 @@ JxlRaster decode_jxl_raster(const uint8_t* bytes, size_t size, bool decode_pixel
           decoder.get(), JXL_COLOR_PROFILE_TARGET_ORIGINAL, &output.color) == JXL_DEC_SUCCESS;
       if (read_metadata && decode_pixels && output.color_valid) {
         JxlColorEncoding decoded_color{};
+        const auto same_xy = [](const double a[2], const double b[2]) {
+          return std::abs(a[0] - b[0]) <= 1e-6 && std::abs(a[1] - b[1]) <= 1e-6;
+        };
         if (JxlDecoderGetColorAsEncodedProfile(decoder.get(), JXL_COLOR_PROFILE_TARGET_DATA,
                                                &decoded_color) != JXL_DEC_SUCCESS ||
             decoded_color.color_space != output.color.color_space ||
             decoded_color.white_point != output.color.white_point ||
+            (output.color.white_point == JXL_WHITE_POINT_CUSTOM &&
+             !same_xy(decoded_color.white_point_xy, output.color.white_point_xy)) ||
             decoded_color.primaries != output.color.primaries ||
-            decoded_color.transfer_function != output.color.transfer_function) {
+            (output.color.primaries == JXL_PRIMARIES_CUSTOM &&
+             (!same_xy(decoded_color.primaries_red_xy, output.color.primaries_red_xy) ||
+              !same_xy(decoded_color.primaries_green_xy, output.color.primaries_green_xy) ||
+              !same_xy(decoded_color.primaries_blue_xy, output.color.primaries_blue_xy))) ||
+            decoded_color.transfer_function != output.color.transfer_function ||
+            (output.color.transfer_function == JXL_TRANSFER_FUNCTION_GAMMA &&
+             std::abs(decoded_color.gamma - output.color.gamma) > 1e-6)) {
           throw std::runtime_error("jhgm decoded RGB does not match the structured base color");
         }
       }
@@ -177,7 +189,11 @@ JxlRaster decode_jxl_raster(const uint8_t* bytes, size_t size, bool decode_pixel
   return output;
 }
 
-double jxl_base_to_linear(double value, uint16_t transfer) {
+double jxl_base_to_linear(double value, uint16_t transfer, double gamma = 0.0) {
+  if (transfer == JXL_TRANSFER_FUNCTION_LINEAR) return value;
+  if (transfer == JXL_TRANSFER_FUNCTION_GAMMA && gamma > 0.0) {
+    return std::pow(std::max(value, 0.0), 1.0 / gamma);
+  }
   if (transfer == JXL_TRANSFER_FUNCTION_709) {
     return value < 0.081 ? value / 4.5 : std::pow((value + 0.099) / 1.099, 1.0 / 0.45);
   }
@@ -185,13 +201,32 @@ double jxl_base_to_linear(double value, uint16_t transfer) {
 }
 
 void validate_jxl_hdr_base_color(const JxlRaster& base) {
+  const bool ok_tf = base.color.transfer_function == JXL_TRANSFER_FUNCTION_SRGB ||
+                     base.color.transfer_function == JXL_TRANSFER_FUNCTION_709 ||
+                     base.color.transfer_function == JXL_TRANSFER_FUNCTION_LINEAR ||
+                     (base.color.transfer_function == JXL_TRANSFER_FUNCTION_GAMMA &&
+                      std::isfinite(base.color.gamma) && base.color.gamma > 0.0);
+  const auto valid_custom_xy = [](const JxlColorEncoding& c) {
+    const double wx = c.white_point_xy[0], wy = c.white_point_xy[1];
+    const double rx = c.primaries_red_xy[0], ry = c.primaries_red_xy[1];
+    const double gx = c.primaries_green_xy[0], gy = c.primaries_green_xy[1];
+    const double bx = c.primaries_blue_xy[0], by = c.primaries_blue_xy[1];
+    const bool all_finite =
+        std::isfinite(wx) && std::isfinite(wy) &&
+        std::isfinite(rx) && std::isfinite(ry) &&
+        std::isfinite(gx) && std::isfinite(gy) &&
+        std::isfinite(bx) && std::isfinite(by);
+    if (!all_finite || wy <= 0.0 || ry <= 0.0 || gy <= 0.0 || by <= 0.0) return false;
+    const double det = (rx - bx) * (gy - by) - (gx - bx) * (ry - by);
+    return std::isfinite(det) && std::abs(det) > 1e-6;
+  };
+  const bool std_prim = base.color.primaries == JXL_PRIMARIES_P3 ||
+                        base.color.primaries == JXL_PRIMARIES_SRGB ||
+                        base.color.primaries == JXL_PRIMARIES_2100;
+  const bool ok_prim = (std_prim && base.color.white_point != JXL_WHITE_POINT_CUSTOM) ||
+                       valid_custom_xy(base.color);
   if (!base.color_valid || base.channels != 3 || base.color.color_space != JXL_COLOR_SPACE_RGB ||
-      base.color.white_point != JXL_WHITE_POINT_D65 ||
-      (base.color.transfer_function != JXL_TRANSFER_FUNCTION_SRGB &&
-       base.color.transfer_function != JXL_TRANSFER_FUNCTION_709) ||
-      (base.color.primaries != JXL_PRIMARIES_P3 &&
-       base.color.primaries != JXL_PRIMARIES_SRGB &&
-       base.color.primaries != JXL_PRIMARIES_2100)) {
+      !ok_tf || !ok_prim) {
     throw std::runtime_error("unsupported jhgm SDR base color encoding");
   }
 }
@@ -241,20 +276,27 @@ SourceInfo describe_jxl_gainmap(const std::filesystem::path& path, const IsoGain
   info.bit_depth = info.base_bit_depth = base.bits; info.base_channels = base.channels;
   info.base_codec = "JPEG XL";
   if (base.color_valid && base.color.color_space == JXL_COLOR_SPACE_RGB) {
+    const bool is_dci_p3 = base.color.primaries == JXL_PRIMARIES_P3 &&
+                           base.color.white_point == JXL_WHITE_POINT_DCI;
     info.base_color_space = base.color.primaries == JXL_PRIMARIES_SRGB ? "Rec.709" :
                             base.color.primaries == JXL_PRIMARIES_2100 ? "Rec.2020" :
-                            base.color.primaries == JXL_PRIMARIES_P3 ? "Display P3" : "Custom ICC / RGB";
+                            base.color.primaries == JXL_PRIMARIES_P3 ? (is_dci_p3 ? "DCI-P3" : "Display P3") :
+                            "Custom ICC / RGB";
     info.native_color_present = true;
     info.native_color_description = "JPEG XL structured base color (CICP equivalent)";
     info.native_primaries = info.primaries = base.color.primaries == JXL_PRIMARIES_P3 ?
-        12 : static_cast<uint16_t>(base.color.primaries);
+        (is_dci_p3 ? 11 : 12) : static_cast<uint16_t>(base.color.primaries);
     info.native_transfer = info.transfer = static_cast<uint16_t>(base.color.transfer_function);
     info.native_matrix = info.matrix = 0;
     info.native_full_range = info.full_range = true;
     info.native_range_known = info.range_known = true;
     info.resolved_signaling_source = "Native";
     info.base_transfer = base.color.transfer_function == JXL_TRANSFER_FUNCTION_709 ? "BT.709" :
-                         base.color.transfer_function == JXL_TRANSFER_FUNCTION_SRGB ? "sRGB" : "Custom transfer";
+                         base.color.transfer_function == JXL_TRANSFER_FUNCTION_SRGB ? "sRGB" :
+                         base.color.transfer_function == JXL_TRANSFER_FUNCTION_LINEAR ? "Linear" :
+                         base.color.transfer_function == JXL_TRANSFER_FUNCTION_GAMMA
+                             ? ("Gamma " + std::to_string(base.color.gamma > 0.0 ? 1.0 / base.color.gamma : 0.0))
+                             : "Custom transfer";
   } else {
     info.base_color_space = "ICC / unspecified";
     info.base_transfer = "Unspecified";
@@ -329,31 +371,70 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
   const auto reconstruction = Clock::now();
   const uint16_t base_transfer = output.info.native_transfer;
   const uint16_t base_primaries = output.info.native_primaries;
-  for (uint32_t y = 0; y < base.height; ++y) {
-    if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
-    for (uint32_t x = 0; x < base.width; ++x) {
-      const size_t pixel = static_cast<size_t>(y) * base.width + x;
-      std::array<double, 3> base_linear_rgb{};
-      for (size_t channel = 0; channel < 3; ++channel) {
-        const double base_linear = jxl_base_to_linear(base.pixels[pixel * 3u + channel] / 65535.0,
-                                                       base_transfer);
-        const double encoded_map = sample_jxl_map_bilinear(
-            map.pixels, map.width, map.height, map.channels,
-            base.width, base.height, x, y, channel);
-        const double log_gain = metadata.minimum[channel] +
-            (metadata.maximum[channel] - metadata.minimum[channel]) *
-            std::pow(encoded_map, 1.0 / metadata.gamma[channel]);
-        base_linear_rgb[channel] = (base_linear + metadata.base_offset[channel]) *
-                          std::exp2(log_gain * weight) - metadata.alternate_offset[channel];
-      }
-      const auto rec2020 = rec2020_from_gainmap_base(base_linear_rgb, base_primaries);
-      const double pixel_max = std::max({rec2020[0], rec2020[1], rec2020[2], 0.0}) * 203.0;
-      max_nits = std::max(max_nits, pixel_max); sum_nits += pixel_max;
-      for (size_t channel = 0; channel < 3; ++channel) {
-        output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
-            forward_pq(std::max(rec2020[channel], 0.0) * 203.0) * 65535.0));
-      }
-    }
+  const bool use_custom_matrix = base.color.white_point != JXL_WHITE_POINT_D65 ||
+      (base.color.primaries != JXL_PRIMARIES_P3 &&
+       base.color.primaries != JXL_PRIMARIES_SRGB &&
+       base.color.primaries != JXL_PRIMARIES_2100);
+  const std::array<double, 8> base_xy = {
+      base.color.white_point_xy[0], base.color.white_point_xy[1],
+      base.color.primaries_red_xy[0], base.color.primaries_red_xy[1],
+      base.color.primaries_green_xy[0], base.color.primaries_green_xy[1],
+      base.color.primaries_blue_xy[0], base.color.primaries_blue_xy[1]};
+  const auto custom_to_2020 = use_custom_matrix
+      ? hdrbridge::detail::rgb_to_rec2020_matrix(base_xy) : std::array<double, 9>{};
+  std::vector<double> base_lut(65536);
+  for (size_t i = 0; i < base_lut.size(); ++i) {
+    base_lut[i] = jxl_base_to_linear(static_cast<double>(i) / 65535.0, base_transfer, base.color.gamma);
+  }
+  struct WorkerStats {
+    double max_nits = 0.0;
+    long double sum_nits = 0.0;
+  };
+  std::vector<WorkerStats> stats(default_worker_count());
+  const bool mono_map = (map.channels == 1);
+  const size_t workers = hdrbridge::detail::parallel_indexed_row_blocks(
+      base.height, base.width, [&](size_t worker, size_t row_begin, size_t row_end) {
+        auto& local = stats[worker];
+        for (size_t row = row_begin; row < row_end; ++row) {
+          if ((row & 31u) == 0u && cancel && cancel->load()) {
+            throw std::runtime_error("conversion cancelled");
+          }
+          const uint32_t y = static_cast<uint32_t>(row);
+          const auto sy = bilinear_axis_sample(y, map.height, base.height);
+          for (uint32_t x = 0; x < base.width; ++x) {
+            const size_t pixel = static_cast<size_t>(y) * base.width + x;
+            const auto sx = bilinear_axis_sample(x, map.width, base.width);
+            const double mono_encoded = mono_map
+                ? sample_jxl_map_bilinear_at(map.pixels, map.width, map.channels, sx, sy, 0)
+                : 0.0;
+            std::array<double, 3> base_linear_rgb{};
+            for (size_t channel = 0; channel < 3; ++channel) {
+              const double base_linear = base_lut[base.pixels[pixel * 3u + channel]];
+              const double encoded_map = mono_map
+                  ? mono_encoded
+                  : sample_jxl_map_bilinear_at(map.pixels, map.width, map.channels, sx, sy, channel);
+              const double log_gain = metadata.minimum[channel] +
+                  (metadata.maximum[channel] - metadata.minimum[channel]) *
+                  std::pow(encoded_map, 1.0 / metadata.gamma[channel]);
+              base_linear_rgb[channel] = (base_linear + metadata.base_offset[channel]) *
+                                std::exp2(log_gain * weight) - metadata.alternate_offset[channel];
+            }
+            const auto rec2020 = use_custom_matrix
+                ? hdrbridge::detail::apply_gamut_matrix(custom_to_2020, base_linear_rgb[0], base_linear_rgb[1], base_linear_rgb[2])
+                : rec2020_from_gainmap_base(base_linear_rgb, base_primaries);
+            const double pixel_max = std::max({rec2020[0], rec2020[1], rec2020[2], 0.0}) * 203.0;
+            local.max_nits = std::max(local.max_nits, pixel_max);
+            local.sum_nits += pixel_max;
+            for (size_t channel = 0; channel < 3; ++channel) {
+              output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
+                  forward_pq(std::max(rec2020[channel], 0.0) * 203.0) * 65535.0));
+            }
+          }
+        }
+      });
+  for (size_t worker = 0; worker < workers; ++worker) {
+    max_nits = std::max(max_nits, stats[worker].max_nits);
+    sum_nits += stats[worker].sum_nits;
   }
   output.reconstruction_ms = elapsed_ms(reconstruction);
   output.max_cll = static_cast<uint16_t>(std::clamp(std::llround(max_nits), 0ll, 65535ll));

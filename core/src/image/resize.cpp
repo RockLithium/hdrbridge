@@ -48,7 +48,7 @@ DecodedImage resize_linear_hdr_to_fit(const DecodedImage& source,
   output.xmp = source.xmp;
   output.rgb.resize(static_cast<size_t>(output.info.width) * output.info.height * 3u);
   const auto& lut = pq_nits_lut();
-  parallel_pixel_blocks(output.info.height, [&](size_t begin, size_t end) {
+  parallel_row_blocks(output.info.height, output.info.width, [&](size_t begin, size_t end) {
   for (size_t y = begin; y < end; ++y) {
     const auto sy = bilinear_coord_sample((y + 0.5) / scale - 0.5, source.info.height);
     for (uint32_t x = 0; x < output.info.width; ++x) {
@@ -71,8 +71,8 @@ DecodedImage resize_linear_hdr_to_fit(const DecodedImage& source,
   return output;
 }
 
-// Resample in linear light and composite straight alpha over black before
-// converting to the display's scRGB representation.
+// Resample in premultiplied linear light, then unpremultiply to preserve
+// straight alpha before converting to the display's scRGB representation.
 std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
                                           uint32_t width, uint32_t height,
                                           uint32_t max_dimension,
@@ -86,34 +86,58 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
   const auto& lut = pq_nits_lut();
   std::vector<uint16_t> rgba(count * 4u);
   report(progress, 44, "Resampling linear HDR preview");
-  parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
-    check_cancel(cancel);
-    for (size_t p = begin; p < end; ++p) {
-      const uint32_t x = static_cast<uint32_t>(p % width);
-      const uint32_t y = static_cast<uint32_t>(p / width);
-      const auto sx = bilinear_coord_sample((x + 0.5) / scale - 0.5, source.info.width);
-      const auto sy = bilinear_coord_sample((y + 0.5) / scale - 0.5, source.info.height);
-      const size_t samples[] = {static_cast<size_t>(sy.lower) * source.info.width + sx.lower,
-                                static_cast<size_t>(sy.lower) * source.info.width + sx.upper,
-                                static_cast<size_t>(sy.upper) * source.info.width + sx.lower,
-                                static_cast<size_t>(sy.upper) * source.info.width + sx.upper};
-      double rgb[3];
-      for (size_t c = 0; c < 3; ++c) {
-        double v[4];
-        for (size_t i = 0; i < 4; ++i) {
-          v[i] = lut[source.rgb[samples[i] * 3u + c]];
-          if (has_alpha) v[i] *= source.alpha[samples[i]] / 65535.0;
+  parallel_row_blocks(height, width, [&](size_t begin, size_t end) {
+    for (size_t y = begin; y < end; ++y) {
+      check_cancel(cancel);
+      const auto sy = bilinear_coord_sample((static_cast<double>(y) + 0.5) / scale - 0.5,
+                                            source.info.height);
+      const size_t sy_lo_row = static_cast<size_t>(sy.lower) * source.info.width;
+      const size_t sy_hi_row = static_cast<size_t>(sy.upper) * source.info.width;
+      const size_t dst_row = y * width;
+      for (uint32_t x = 0; x < width; ++x) {
+        const auto sx = bilinear_coord_sample((x + 0.5) / scale - 0.5, source.info.width);
+        const size_t samples[] = {sy_lo_row + sx.lower, sy_lo_row + sx.upper,
+                                  sy_hi_row + sx.lower, sy_hi_row + sx.upper};
+        double alpha_out = 1.0;
+        double rgb[3]{0.0, 0.0, 0.0};
+        if (has_alpha) {
+          const double a0 = source.alpha[samples[0]] / 65535.0;
+          const double a1 = source.alpha[samples[1]] / 65535.0;
+          const double a2 = source.alpha[samples[2]] / 65535.0;
+          const double a3 = source.alpha[samples[3]] / 65535.0;
+          const double a_top = a0 + (a1 - a0) * sx.fraction;
+          const double a_bottom = a2 + (a3 - a2) * sx.fraction;
+          alpha_out = a_top + (a_bottom - a_top) * sy.fraction;
+          if (alpha_out > 1e-6) {
+            const double inv_a = 1.0 / (alpha_out * 80.0);
+            for (size_t c = 0; c < 3; ++c) {
+              const double v0 = lut[source.rgb[samples[0] * 3u + c]] * a0;
+              const double v1 = lut[source.rgb[samples[1] * 3u + c]] * a1;
+              const double v2 = lut[source.rgb[samples[2] * 3u + c]] * a2;
+              const double v3 = lut[source.rgb[samples[3] * 3u + c]] * a3;
+              const double top = v0 + (v1 - v0) * sx.fraction;
+              const double bottom = v2 + (v3 - v2) * sx.fraction;
+              rgb[c] = (top + (bottom - top) * sy.fraction) * inv_a;
+            }
+          }
+        } else {
+          for (size_t c = 0; c < 3; ++c) {
+            const double v0 = lut[source.rgb[samples[0] * 3u + c]];
+            const double v1 = lut[source.rgb[samples[1] * 3u + c]];
+            const double v2 = lut[source.rgb[samples[2] * 3u + c]];
+            const double v3 = lut[source.rgb[samples[3] * 3u + c]];
+            const double top = v0 + (v1 - v0) * sx.fraction;
+            const double bottom = v2 + (v3 - v2) * sx.fraction;
+            rgb[c] = (top + (bottom - top) * sy.fraction) / 80.0;
+          }
         }
-        const double top = v[0] + (v[1] - v[0]) * sx.fraction;
-        const double bottom = v[2] + (v[3] - v[2]) * sx.fraction;
-        rgb[c] = (top + (bottom - top) * sy.fraction) / 80.0;
+        const size_t p = dst_row + x;
+        const auto scrgb = apply_gamut_matrix(kRec2020ToRec709, rgb[0], rgb[1], rgb[2]);
+        rgba[p * 4u] = float_to_half(static_cast<float>(std::clamp(scrgb[0], -65504.0, 65504.0)));
+        rgba[p * 4u + 1u] = float_to_half(static_cast<float>(std::clamp(scrgb[1], -65504.0, 65504.0)));
+        rgba[p * 4u + 2u] = float_to_half(static_cast<float>(std::clamp(scrgb[2], -65504.0, 65504.0)));
+        rgba[p * 4u + 3u] = float_to_half(static_cast<float>(std::clamp(alpha_out, 0.0, 1.0)));
       }
-      const double r = rgb[0], g = rgb[1], b = rgb[2];
-      const auto scrgb = apply_gamut_matrix(kRec2020ToRec709, r, g, b);
-      rgba[p * 4u] = float_to_half(static_cast<float>(std::clamp(scrgb[0], -65504.0, 65504.0)));
-      rgba[p * 4u + 1u] = float_to_half(static_cast<float>(std::clamp(scrgb[1], -65504.0, 65504.0)));
-      rgba[p * 4u + 2u] = float_to_half(static_cast<float>(std::clamp(scrgb[2], -65504.0, 65504.0)));
-      rgba[p * 4u + 3u] = float_to_half(1.0f);
     }
   });
   report(progress, 62, "Linear FP16 scRGB transform complete");

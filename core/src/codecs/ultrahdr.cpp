@@ -16,12 +16,105 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <ultrahdr/ultrahdrcommon.h>
 
 #ifdef _WIN32
 #include "infrastructure/wic.h"
 #endif
 
 namespace hdrbridge::detail {
+
+static uhdr_color_gamut_t uhdr_gamut_from_name(const std::string& name) {
+  return name == "rec709" ? UHDR_CG_BT_709 :
+         name == "p3" ? UHDR_CG_DISPLAY_P3 : UHDR_CG_BT_2100;
+}
+
+static void configure_uhdr_encoder(uhdr_codec_private_t* encoder,
+                                   const DecodedImage& metadata_source,
+                                   const ConversionOptions& options,
+                                   const HdrStats& stats) {
+  require_uhdr(uhdr_enc_set_quality(encoder, std::clamp(options.base_quality, 0, 100), UHDR_BASE_IMG), "set Ultra HDR base quality");
+  require_uhdr(uhdr_enc_set_quality(encoder, std::clamp(options.gainmap_quality, 0, 100), UHDR_GAIN_MAP_IMG), "set Ultra HDR gain-map quality");
+  require_uhdr(uhdr_enc_set_gainmap_scale_factor(encoder, std::clamp(options.gainmap_scale, 1, 128)), "set Ultra HDR gain-map scale");
+  require_uhdr(uhdr_enc_set_using_multi_channel_gainmap(encoder, options.multi_channel_gainmap ? 1 : 0), "set Ultra HDR gain-map channel mode");
+  require_uhdr(uhdr_enc_set_target_display_peak_brightness(
+                   encoder, static_cast<float>(stats.chosen_target_nits)),
+               "set faithful Ultra HDR target peak brightness");
+  require_uhdr(uhdr_enc_set_preset(encoder, UHDR_USAGE_BEST_QUALITY), "set Ultra HDR preset");
+  require_uhdr(uhdr_enc_set_output_format(encoder, UHDR_CODEC_JPG), "set Ultra HDR JPEG output");
+  auto jpeg_exif = options.copy_exif
+      ? jpeg_exif_from_heif(metadata_source.exif, metadata_source.info.width, metadata_source.info.height)
+      : std::vector<uint8_t>{};
+  if (!jpeg_exif.empty()) {
+    uhdr_mem_block_t exif{jpeg_exif.data(), jpeg_exif.size(), jpeg_exif.size()};
+    require_uhdr(uhdr_enc_set_exif_data(encoder, &exif), "set Ultra HDR Exif");
+  }
+}
+
+static std::vector<uint32_t> pack_pq16_to_rgba1010102(
+    const std::vector<uint16_t>& rgb16, uint32_t width, uint32_t height) {
+  const size_t count = static_cast<size_t>(width) * height;
+  std::vector<uint32_t> packed(count);
+  parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      const uint32_t r = (static_cast<uint32_t>(rgb16[i * 3u]) * 1023u + 32767u) / 65535u;
+      const uint32_t g = (static_cast<uint32_t>(rgb16[i * 3u + 1u]) * 1023u + 32767u) / 65535u;
+      const uint32_t b = (static_cast<uint32_t>(rgb16[i * 3u + 2u]) * 1023u + 32767u) / 65535u;
+      packed[i] = r | (g << 10) | (b << 20) | (3u << 30);
+    }
+  });
+  return packed;
+}
+
+std::vector<uint16_t> build_ultrahdr_sdr_base_srgb16(
+    const std::vector<uint16_t>& hdr_target_pq16,
+    uint32_t width, uint32_t height,
+    const std::string& hdr_gamut) {
+  if (!width || !height ||
+      static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height) {
+    throw std::runtime_error("invalid HDR source for Ultra HDR SDR base generation");
+  }
+  const size_t pixel_count = static_cast<size_t>(width) * height;
+  if (pixel_count > std::numeric_limits<size_t>::max() / 3u ||
+      hdr_target_pq16.size() != pixel_count * 3u) {
+    throw std::runtime_error("invalid HDR source for Ultra HDR SDR base generation");
+  }
+  auto packed = pack_pq16_to_rgba1010102(hdr_target_pq16, width, height);
+  uhdr_raw_image_t hdr{};
+  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+  hdr.cg = uhdr_gamut_from_name(hdr_gamut);
+  hdr.ct = UHDR_CT_PQ;
+  hdr.range = UHDR_CR_FULL_RANGE;
+  hdr.w = width;
+  hdr.h = height;
+  hdr.planes[UHDR_PLANE_PACKED] = packed.data();
+  hdr.stride[UHDR_PLANE_PACKED] = width;
+
+  std::vector<uint32_t> sdr_rgba8(pixel_count);
+  uhdr_raw_image_t sdr{};
+  sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  sdr.cg = UHDR_CG_UNSPECIFIED;
+  sdr.ct = UHDR_CT_UNSPECIFIED;
+  sdr.range = UHDR_CR_UNSPECIFIED;
+  sdr.w = width;
+  sdr.h = height;
+  sdr.planes[UHDR_PLANE_PACKED] = sdr_rgba8.data();
+  sdr.stride[UHDR_PLANE_PACKED] = width;
+
+  ultrahdr::UltraHdr helper;
+  require_uhdr(helper.toneMap(&hdr, &sdr), "tone map unframed Ultra HDR SDR base");
+
+  std::vector<uint16_t> out(pixel_count * 3u);
+  const auto* bytes = reinterpret_cast<const uint8_t*>(sdr_rgba8.data());
+  parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      out[i * 3u + 0u] = static_cast<uint16_t>(bytes[i * 4u + 0u]) * 257u;
+      out[i * 3u + 1u] = static_cast<uint16_t>(bytes[i * 4u + 1u]) * 257u;
+      out[i * 3u + 2u] = static_cast<uint16_t>(bytes[i * 4u + 2u]) * 257u;
+    }
+  });
+  return out;
+}
 
 std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const ConversionOptions& options,
                                      const HdrStats& stats) {
@@ -34,8 +127,7 @@ std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const Conversi
   auto packed = pq16_to_rgba1010102(gamut_source);
   uhdr_raw_image_t hdr{};
   hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
-  hdr.cg = options.output_gamut == "rec709" ? UHDR_CG_BT_709 :
-           options.output_gamut == "p3" ? UHDR_CG_DISPLAY_P3 : UHDR_CG_BT_2100;
+  hdr.cg = uhdr_gamut_from_name(options.output_gamut);
   hdr.ct = UHDR_CT_PQ;
   hdr.range = UHDR_CR_FULL_RANGE;
   hdr.w = decoded.info.width;
@@ -46,23 +138,71 @@ std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const Conversi
   UhdrEncoderPtr encoder(uhdr_create_encoder());
   if (!encoder) throw std::runtime_error("cannot create Ultra HDR encoder");
   require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &hdr, UHDR_HDR_IMG), "set Ultra HDR PQ input");
-  require_uhdr(uhdr_enc_set_quality(encoder.get(), std::clamp(options.base_quality, 0, 100), UHDR_BASE_IMG), "set Ultra HDR base quality");
-  require_uhdr(uhdr_enc_set_quality(encoder.get(), std::clamp(options.gainmap_quality, 0, 100), UHDR_GAIN_MAP_IMG), "set Ultra HDR gain-map quality");
-  require_uhdr(uhdr_enc_set_gainmap_scale_factor(encoder.get(), std::clamp(options.gainmap_scale, 1, 128)), "set Ultra HDR gain-map scale");
-  require_uhdr(uhdr_enc_set_using_multi_channel_gainmap(encoder.get(), options.multi_channel_gainmap ? 1 : 0), "set Ultra HDR gain-map channel mode");
-  require_uhdr(uhdr_enc_set_target_display_peak_brightness(
-                   encoder.get(), static_cast<float>(stats.chosen_target_nits)),
-               "set faithful Ultra HDR target peak brightness");
-  require_uhdr(uhdr_enc_set_preset(encoder.get(), UHDR_USAGE_BEST_QUALITY), "set Ultra HDR preset");
-  require_uhdr(uhdr_enc_set_output_format(encoder.get(), UHDR_CODEC_JPG), "set Ultra HDR JPEG output");
-  auto jpeg_exif = options.copy_exif
-      ? jpeg_exif_from_heif(decoded.exif, decoded.info.width, decoded.info.height)
-      : std::vector<uint8_t>{};
-  if (!jpeg_exif.empty()) {
-    uhdr_mem_block_t exif{jpeg_exif.data(), jpeg_exif.size(), jpeg_exif.size()};
-    require_uhdr(uhdr_enc_set_exif_data(encoder.get(), &exif), "set Ultra HDR Exif");
-  }
+  configure_uhdr_encoder(encoder.get(), decoded, options, stats);
   require_uhdr(uhdr_encode(encoder.get()), "encode Ultra HDR");
+  uhdr_compressed_image_t* output = uhdr_get_encoded_stream(encoder.get());
+  if (!output || !output->data || output->data_sz == 0) throw std::runtime_error("Ultra HDR encoder returned empty output");
+  const auto* first = static_cast<const uint8_t*>(output->data);
+  return {first, first + output->data_sz};
+}
+
+std::vector<uint8_t> encode_ultrahdr_with_base(
+    const DecodedImage& hdr_canonical,
+    const std::vector<uint16_t>& hdr_target_pq16,
+    const std::vector<uint16_t>& sdr_base_srgb16,
+    const std::string& sdr_gamut,
+    const ConversionOptions& options,
+    const HdrStats& stats) {
+  const uint32_t w = hdr_canonical.info.width;
+  const uint32_t h = hdr_canonical.info.height;
+  if (!w || !h ||
+      static_cast<size_t>(w) > std::numeric_limits<size_t>::max() / h) {
+    throw std::runtime_error("invalid paired SDR/HDR buffers for Ultra HDR encoding");
+  }
+  const size_t pixel_count = static_cast<size_t>(w) * h;
+  if (pixel_count > std::numeric_limits<size_t>::max() / 3u ||
+      hdr_target_pq16.size() != pixel_count * 3u ||
+      sdr_base_srgb16.size() != pixel_count * 3u) {
+    throw std::runtime_error("invalid paired SDR/HDR buffers for Ultra HDR encoding");
+  }
+  auto packed = pack_pq16_to_rgba1010102(hdr_target_pq16, w, h);
+  std::vector<uint32_t> sdr_rgba8(pixel_count);
+  auto* out_bytes = reinterpret_cast<uint8_t*>(sdr_rgba8.data());
+  parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+      out_bytes[i * 4u + 0u] = static_cast<uint8_t>((sdr_base_srgb16[i * 3u + 0u] + 128u) / 257u);
+      out_bytes[i * 4u + 1u] = static_cast<uint8_t>((sdr_base_srgb16[i * 3u + 1u] + 128u) / 257u);
+      out_bytes[i * 4u + 2u] = static_cast<uint8_t>((sdr_base_srgb16[i * 3u + 2u] + 128u) / 257u);
+      out_bytes[i * 4u + 3u] = 255u;
+    }
+  });
+
+  uhdr_raw_image_t hdr{};
+  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+  hdr.cg = uhdr_gamut_from_name(options.output_gamut);
+  hdr.ct = UHDR_CT_PQ;
+  hdr.range = UHDR_CR_FULL_RANGE;
+  hdr.w = w;
+  hdr.h = h;
+  hdr.planes[UHDR_PLANE_PACKED] = packed.data();
+  hdr.stride[UHDR_PLANE_PACKED] = w;
+
+  uhdr_raw_image_t sdr{};
+  sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
+  sdr.cg = uhdr_gamut_from_name(sdr_gamut);
+  sdr.ct = UHDR_CT_SRGB;
+  sdr.range = UHDR_CR_FULL_RANGE;
+  sdr.w = w;
+  sdr.h = h;
+  sdr.planes[UHDR_PLANE_PACKED] = sdr_rgba8.data();
+  sdr.stride[UHDR_PLANE_PACKED] = w;
+
+  UhdrEncoderPtr encoder(uhdr_create_encoder());
+  if (!encoder) throw std::runtime_error("cannot create Ultra HDR encoder");
+  require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &hdr, UHDR_HDR_IMG), "set Ultra HDR PQ input");
+  require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &sdr, UHDR_SDR_IMG), "set Ultra HDR SDR base input");
+  configure_uhdr_encoder(encoder.get(), hdr_canonical, options, stats);
+  require_uhdr(uhdr_encode(encoder.get()), "encode paired Ultra HDR");
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(encoder.get());
   if (!output || !output->data || output->data_sz == 0) throw std::runtime_error("Ultra HDR encoder returned empty output");
   const auto* first = static_cast<const uint8_t*>(output->data);
@@ -238,9 +378,18 @@ Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
         : "gain-map capacity does not match chosen target peak");
     v.checks.push_back("linear-light source reconstruction RMSE recorded");
   }
-  v.checks.push_back(v.finite && v.max_value > 0.0 ? "finite non-empty HDR reconstruction" : "invalid HDR reconstruction");
+  // Black is a valid image. Only reject a black reconstruction when the
+  // encoder was actually given non-black pixels.
+  const bool dimensions_match = !expected ||
+      (expected->info.width == v.width && expected->info.height == v.height);
+  const bool signal_ok = v.max_value > 0.0 || (v.max_value == 0.0 &&
+      (!expected || (!expected->rgb.empty() && std::all_of(expected->rgb.begin(), expected->rgb.end(),
+          [](uint16_t code) { return code == 0; }))));
+  v.checks.push_back(v.finite && signal_ok && dimensions_match
+      ? "finite HDR reconstruction consistent with source dimensions and signal"
+      : "invalid HDR reconstruction or unexpected loss of signal");
   v.passed = v.width > 0 && v.height > 0 && base_width == v.width && base_height == v.height &&
-             gain_width > 0 && gain_height > 0 && metadata && v.finite && v.max_value > 0.0;
+             gain_width > 0 && gain_height > 0 && metadata && v.finite && dimensions_match && signal_ok;
   if (expected_stats && metadata) {
     const double expected_capacity = expected_stats->chosen_target_nits / 203.0;
     v.passed = v.passed && std::abs(metadata->hdr_capacity_max - expected_capacity) <=

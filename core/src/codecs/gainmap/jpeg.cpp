@@ -4,6 +4,9 @@
 #include "codecs/gainmap/icc_description.h"
 #include "codecs/gainmap/reconstruction_math.h"
 #include "codecs/jpeg_probe.h"
+#include "color/half_float.h"
+#include "color/luminance_mapping.h"
+#include "color/sdr_input.h"
 #include "color/signaling.h"
 #include "image/orientation.h"
 #include "infrastructure/progress.h"
@@ -14,7 +17,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <csetjmp>
+#include <cstdio>
 #include <cstring>
+#include <jpeglib.h>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -52,27 +58,7 @@ void require_uhdr(uhdr_error_info_t status, const char* operation) {
 }
 
 float half_to_float_local(uint16_t half) {
-  const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16u;
-  uint32_t exponent = (half >> 10u) & 0x1fu;
-  uint32_t mantissa = half & 0x03ffu;
-  uint32_t bits = 0;
-  if (exponent == 0) {
-    if (mantissa == 0) {
-      bits = sign;
-    } else {
-      int shift = 0;
-      while ((mantissa & 0x0400u) == 0) { mantissa <<= 1u; ++shift; }
-      mantissa &= 0x03ffu;
-      bits = sign | static_cast<uint32_t>(127 - 15 - shift) << 23u | mantissa << 13u;
-    }
-  } else if (exponent == 31) {
-    bits = sign | 0x7f800000u | mantissa << 13u;
-  } else {
-    bits = sign | (exponent + 112u) << 23u | mantissa << 13u;
-  }
-  float value = 0.0f;
-  std::memcpy(&value, &bits, sizeof(value));
-  return value;
+  return hdrbridge::detail::half_to_float(half);
 }
 
 std::vector<uint8_t> standalone_gainmap_jpeg(const uint8_t* data, size_t size) {
@@ -1014,15 +1000,24 @@ void populate_jpeg_gainmap_source_info(
     }
   }
 
+  const auto same_bytes = [](const uint8_t* a, size_t na, const uint8_t* b, size_t nb) {
+    return na == nb && (na == 0 || std::memcmp(a, b, na) == 0);
+  };
   auto base_icc = hdrbridge::detail::parse_icc_signal(
       outer_probe.icc.data(), outer_probe.icc.size());
-  if (!base_icc.valid) {
+  if (!base_icc.valid && !base_probe.icc.empty() &&
+      !same_bytes(base_probe.icc.data(), base_probe.icc.size(),
+                  outer_probe.icc.data(), outer_probe.icc.size())) {
     base_icc = hdrbridge::detail::parse_icc_signal(
         base_probe.icc.data(), base_probe.icc.size());
   }
   if (!base_icc.valid) {
     if (auto* icc = uhdr_dec_get_icc(decoder); icc && icc->data && icc->data_sz) {
-      base_icc = hdrbridge::detail::parse_icc_signal(icc->data, icc->data_sz);
+      const auto* ptr = static_cast<const uint8_t*>(icc->data);
+      if (!same_bytes(ptr, icc->data_sz, outer_probe.icc.data(), outer_probe.icc.size()) &&
+          !same_bytes(ptr, icc->data_sz, base_probe.icc.data(), base_probe.icc.size())) {
+        base_icc = hdrbridge::detail::parse_icc_signal(ptr, icc->data_sz);
+      }
     }
   }
   base_icc.present = base_icc.present || info.icc_present;
@@ -1104,10 +1099,80 @@ void populate_jpeg_gainmap_source_info(
   info.orientation_normalized = true;
 }
 
+#if defined(_WIN32) || defined(__ANDROID__)
+std::vector<float> decode_jpeg_cmyk_ink(const uint8_t* bytes, size_t size,
+                                        uint32_t& width, uint32_t& height,
+                                        std::string& chroma_out,
+                                        std::atomic_bool* cancel) {
+  if (!bytes || size == 0 || size > std::numeric_limits<unsigned long>::max()) {
+    throw std::runtime_error("CMYK JPEG is empty or too large");
+  }
+  struct ErrorManager {
+    jpeg_error_mgr base{};
+    jmp_buf jump{};
+    char message[JMSG_LENGTH_MAX]{};
+  };
+  struct State {
+    ErrorManager error;
+    jpeg_decompress_struct decoder{};
+    std::vector<uint8_t> row;
+    std::vector<float> ink;
+    ~State() { jpeg_destroy_decompress(&decoder); }
+  };
+  const auto state = std::make_unique<State>();
+  state->decoder.err = jpeg_std_error(&state->error.base);
+  state->error.base.error_exit = [](j_common_ptr common) {
+    auto* manager = reinterpret_cast<ErrorManager*>(common->err);
+    (*common->err->format_message)(common, manager->message);
+    longjmp(manager->jump, 1);
+  };
+  if (setjmp(state->error.jump)) {
+    throw std::runtime_error(std::string("CMYK JPEG decode failed: ") + state->error.message);
+  }
+  jpeg_create_decompress(&state->decoder);
+  jpeg_mem_src(&state->decoder, const_cast<unsigned char*>(bytes), static_cast<unsigned long>(size));
+  if (jpeg_read_header(&state->decoder, TRUE) != JPEG_HEADER_OK) {
+    throw std::runtime_error("CMYK JPEG header is invalid");
+  }
+  const bool is_ycck = state->decoder.jpeg_color_space == JCS_YCCK ||
+      (state->decoder.saw_Adobe_marker && state->decoder.Adobe_transform == 2);
+  chroma_out = is_ycck ? "YCCK (4 components)" : "CMYK (4 components)";
+  state->decoder.out_color_space = JCS_CMYK;
+  // Adobe APP14 CMYK/YCCK streams store inverted ink values (255 = 0% ink, 0 = 100% ink).
+  // libjpeg converts YCCK -> CMYK while preserving that polarity; normalize exactly once here.
+  const bool adobe_inverted = state->decoder.saw_Adobe_marker != FALSE;
+  if (!jpeg_start_decompress(&state->decoder)) {
+    throw std::runtime_error("CMYK JPEG could not start decoding");
+  }
+  width = state->decoder.output_width;
+  height = state->decoder.output_height;
+  if (!width || !height || state->decoder.output_components != 4) {
+    throw std::runtime_error("CMYK JPEG did not decode to 4 components");
+  }
+  const size_t sample_count = checked_gainmap_samples(width, height, 4u);
+  state->row.resize(static_cast<size_t>(width) * 4u);
+  state->ink.resize(sample_count);
+  while (state->decoder.output_scanline < state->decoder.output_height) {
+    check_gainmap_cancel(cancel);
+    JSAMPROW row_ptr = state->row.data();
+    jpeg_read_scanlines(&state->decoder, &row_ptr, 1);
+    const uint32_t y = state->decoder.output_scanline - 1u;
+    const size_t row_off = static_cast<size_t>(y) * width * 4u;
+    for (size_t i = 0; i < static_cast<size_t>(width) * 4u; ++i) {
+      const float norm = state->row[i] / 255.0f;
+      state->ink[row_off + i] = adobe_inverted ? (1.0f - norm) : norm;
+    }
+  }
+  jpeg_finish_decompress(&state->decoder);
+  return std::move(state->ink);
+}
+#endif
+
 SourceInfo inspect_plain_jpeg_bytes(const std::filesystem::path& path,
                                     const std::vector<uint8_t>& bytes,
-                                    jpeg::Probe* out_probe = nullptr) {
-  const auto probe = jpeg::inspect(bytes.data(), bytes.size());
+                                    jpeg::Probe* out_probe = nullptr,
+                                    hdrbridge::detail::SdrColorEncoding* out_sdr_color = nullptr) {
+  auto probe = jpeg::inspect(bytes.data(), bytes.size());
   if (probe.width == 0 || probe.height == 0 || probe.bit_depth == 0 || probe.channels == 0) {
     throw std::runtime_error("JPEG input decode failed");
   }
@@ -1120,11 +1185,6 @@ SourceInfo inspect_plain_jpeg_bytes(const std::filesystem::path& path,
   info.height = probe.height;
   info.bit_depth = probe.bit_depth;
   info.codec = "JPEG";
-  info.chroma = probe.channels == 1 ? "grayscale" :
-                probe.channels == 3 ? "YCbCr/RGB, 3 components" :
-                std::to_string(probe.channels) + " components";
-  info.pixel_format = "JPEG " + info.chroma;
-  info.color_signal_kind = "JPEG ICC / application markers";
   info.exif_present = probe.exif_present;
   info.xmp_present = probe.xmp_present;
   info.icc_present = probe.icc_present;
@@ -1133,6 +1193,22 @@ SourceInfo inspect_plain_jpeg_bytes(const std::filesystem::path& path,
       probe.icc_present && !probe.icc.empty() ? probe.icc.size() : 0);
   icc.present = icc.present || info.icc_present;
   hdrbridge::detail::store_icc_signal(info, icc);
+  const bool is_cmyk = probe.channels == 4 &&
+      (icc.is_cmyk || (probe.adobe_present && (probe.adobe_transform == 0 || probe.adobe_transform == 2)) ||
+       !probe.adobe_present);
+  if (probe.channels == 4 && !is_cmyk) {
+    throw std::runtime_error(
+        "unsupported 4-channel JPEG with non-CMYK Adobe APP14 transform " +
+        std::to_string(probe.adobe_transform));
+  }
+  info.color_model = is_cmyk ? "CMYK" : (probe.channels == 1 ? "Gray" : "RGB");
+  info.chroma = is_cmyk
+      ? ((probe.adobe_present && probe.adobe_transform == 2) ? "YCCK (4 components)" : "CMYK (4 components)")
+      : probe.channels == 1 ? "grayscale" :
+        probe.channels == 3 ? "YCbCr/RGB, 3 components" :
+        std::to_string(probe.channels) + " components";
+  info.pixel_format = "JPEG " + info.chroma;
+  info.color_signal_kind = "JPEG ICC / application markers";
   if (icc.valid) {
     info.primaries = icc.primaries;
     info.transfer = icc.transfer ? icc.transfer : icc.sdr_transfer;
@@ -1141,6 +1217,31 @@ SourceInfo inspect_plain_jpeg_bytes(const std::filesystem::path& path,
       info.resolved_signaling_source = "ICC";
     }
   }
+#if defined(_WIN32) || defined(__ANDROID__)
+  if (is_cmyk) {
+    hdrbridge::detail::resolve_color_signaling(info, false);
+    info.full_range = info.range_known = true;
+  } else {
+    hdrbridge::detail::SdrColorEncoding sdr_color;
+    if (icc.valid) {
+      sdr_color.icc = probe.icc;
+      info.primaries = icc.primaries;
+      info.transfer = icc.transfer ? icc.transfer : icc.sdr_transfer;
+      info.resolved_signaling_source = "ICC";
+    } else {
+      sdr_color.primaries = 1;
+      sdr_color.transfer = 13;
+      info.primaries = 1;
+      info.transfer = 13;
+      info.resolved_signaling_source = "Assumed sRGB";
+    }
+    info.color_signal_kind = info.resolved_signaling_source;
+    info.full_range = info.range_known = true;
+    if (out_sdr_color) *out_sdr_color = sdr_color;
+  }
+#else
+  (void)out_sdr_color;
+#endif
   info.profile = !info.icc_description.empty()
       ? info.icc_description
       : "unprofiled / unspecified";
@@ -1149,8 +1250,18 @@ SourceInfo inspect_plain_jpeg_bytes(const std::filesystem::path& path,
   info.original_orientation = orientation::read_exif_orientation(probe.exif);
   info.orientation_status = orientation::has_exif_orientation(probe.exif)
       ? "present" : "absent";
+  if (info.original_orientation >= 5) {
+    std::swap(info.width, info.height);
+  }
   info.orientation_normalized = false;
-  if (out_probe) *out_probe = probe;
+  if (out_probe) {
+    *out_probe = std::move(probe);
+    if (out_sdr_color && !out_sdr_color->icc.empty()) {
+      out_sdr_color->icc = out_probe->icc;
+    }
+  } else if (out_sdr_color) {
+    out_sdr_color->icc = {};
+  }
   return info;
 }
 
@@ -1308,10 +1419,41 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
   auto session = try_open_gainmap_jpeg_bytes(bytes, /*configure_linear_fp16=*/true);
   if (!session) {
     jpeg::Probe probe;
+    hdrbridge::detail::SdrColorEncoding sdr_color;
     hdrbridge::detail::DecodedImage decoded;
-    decoded.info = inspect_plain_jpeg_bytes(path, bytes, &probe);
+    decoded.info = inspect_plain_jpeg_bytes(path, bytes, &probe, &sdr_color);
     decoded.exif = std::move(probe.exif);
     decoded.xmp = std::move(probe.xmp);
+#if defined(_WIN32) || defined(__ANDROID__)
+    if (decoded.info.color_model == "CMYK") {
+      if (decoded.info.color_signaling_conflict) {
+        throw std::runtime_error("CMYK color model conflicts with PQ/HLG HDR transfer tag");
+      }
+      if (probe.icc.empty()) {
+        throw std::runtime_error("CMYK profile required");
+      }
+      uint32_t cmyk_w = 0, cmyk_h = 0;
+      std::string chroma;
+      auto ink = decode_jpeg_cmyk_ink(bytes.data(), bytes.size(), cmyk_w, cmyk_h, chroma, cancel);
+      decoded.info.width = cmyk_w;
+      decoded.info.height = cmyk_h;
+      decoded.info.chroma = chroma;
+      decoded.info.pixel_format = "JPEG " + chroma;
+      decoded.info.orientation_normalized = false;
+      hdrbridge::detail::convert_cmyk_input(decoded, ink, probe.icc);
+      decoded.timings.decode_ms = elapsed_ms(decode_start);
+      return decoded;
+    }
+    uint32_t sdr_w = 0, sdr_h = 0;
+    auto samples = decode_jpeg_rgb16(bytes.data(), bytes.size(), sdr_w, sdr_h, cancel);
+    if (!samples.empty() && sdr_w > 0 && sdr_h > 0) {
+      decoded.info.width = sdr_w;
+      decoded.info.height = sdr_h;
+      decoded.info.orientation_normalized = false;
+      decoded.rgb = std::move(samples);
+      hdrbridge::detail::convert_sdr_input(decoded, sdr_color);
+    }
+#endif
     decoded.timings.decode_ms = elapsed_ms(decode_start);
     return decoded;
   }

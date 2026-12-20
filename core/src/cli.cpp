@@ -2,11 +2,25 @@
 
 #include <atomic>
 #include <charconv>
+#include <cmath>
+#include <stdexcept>
 #include <exception>
 #include <iostream>
 #include <string>
 
 namespace {
+double luma_value(const std::string& flag, double minimum, double maximum) {
+  const auto offset = flag.find('=') + 1;
+  const char* end = flag.data() + flag.size();
+  double value = 0;
+  const auto parsed = std::from_chars(flag.data() + offset, end, value);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(value) ||
+      value < minimum || value > maximum) {
+    throw std::runtime_error("invalid or out-of-range value for " + flag.substr(0, offset - 1));
+  }
+  return value;
+}
+
 void usage() {
   std::cerr << "HDR Bridge CLI\n"
             << "  hdrbridge-cli inspect <HDR input>\n"
@@ -16,7 +30,8 @@ void usage() {
             << "      [--base-quality=0..100] [--gainmap-quality=0..100] [--gainmap-scale=1|2|4]\n"
             << "      [--single-channel-gainmap|--rgb-gainmap] [--no-icc] [--png-icc-name=<description>] [--png-compression=1..9]\n"
             << "      [--tiff-compression=1..9|--tiff-uncompressed] [--diagnostic-icc-only] [--lossy] [--overwrite]\n"
-            << "      [--mode=photo-frame --frame-format=jpeg|png|avif --frame-font=<path> --frame-caption1=<text> --frame-caption2=<text>]\n"
+            << "      [--photo-frame --frame-font=<path> --frame-caption1=<text> --frame-caption2=<text>]\n"
+            << "      [--luma-mode=identity|nits|mult --luma-nits=<0..10000> --luma-mult=<0.05..50> --luma-midtone=<0.05..0.95> --luma-color-boost=<0..1>]\n"
             << "  hdrbridge-cli verify <output> <mode>\n"
             << "  hdrbridge-cli benchmark-cache <input> <output-a> <mode-a> <output-b> <mode-b>\n";
 }
@@ -59,10 +74,20 @@ int main(int argc, char** argv) {
         else if (flag == "--rgb-gainmap") options.multi_channel_gainmap = true;
         else if (flag == "--no-icc") options.embed_hdr_icc = false;
         else if (flag.rfind("--mode=", 0) == 0) options.mode = flag.substr(7);
-        else if (flag.rfind("--frame-format=", 0) == 0) options.frame_format = flag.substr(15);
+        else if (flag == "--photo-frame") options.photo_frame = true;
         else if (flag.rfind("--frame-font=", 0) == 0) options.frame_font_path = flag.substr(13);
         else if (flag.rfind("--frame-caption1=", 0) == 0) options.frame_caption1 = flag.substr(17);
         else if (flag.rfind("--frame-caption2=", 0) == 0) options.frame_caption2 = flag.substr(17);
+        else if (flag.rfind("--luma-mode=", 0) == 0) {
+          options.luma_adjust_mode = flag.substr(12);
+          if (options.luma_adjust_mode != "identity" && options.luma_adjust_mode != "nits" &&
+              options.luma_adjust_mode != "mult")
+            throw std::runtime_error("--luma-mode expects identity, nits or mult");
+        }
+        else if (flag.rfind("--luma-nits=", 0) == 0) options.luma_target_nits = luma_value(flag, 0, 10000);
+        else if (flag.rfind("--luma-mult=", 0) == 0) options.luma_multiplier = luma_value(flag, 0.05, 50);
+        else if (flag.rfind("--luma-midtone=", 0) == 0) options.luma_midtone_follow = luma_value(flag, 0.05, 0.95);
+        else if (flag.rfind("--luma-color-boost=", 0) == 0) options.luma_color_boost = luma_value(flag, 0, 1);
         else if (flag.rfind("--gainmap-format=", 0) == 0) options.gainmap_export_format = flag.substr(17);
         else if (flag.rfind("--gamut=", 0) == 0) {
           options.output_gamut = flag.substr(8);
@@ -107,7 +132,6 @@ int main(int argc, char** argv) {
         else throw std::runtime_error("unknown option: " + flag);
       }
       const bool p3_default = options.mode == "ultrahdr" ||
-          (options.mode == "photo-frame" && options.frame_format == "jpeg") ||
           options.output_representation == "gainmap";
       if (!gamut_explicit) {
         options.output_gamut = p3_default ? "p3" : "rec2020";

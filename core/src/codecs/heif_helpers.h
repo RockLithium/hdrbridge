@@ -34,6 +34,7 @@ OpenedHeif open_heif(const std::filesystem::path& path);
 
 OpenedHeif open_heif_bytes(std::vector<uint8_t> bytes);
 
-SourceInfo inspect_opened(const std::filesystem::path& path, const OpenedHeif& opened);
+SourceInfo inspect_opened(const std::filesystem::path& path, const OpenedHeif& opened,
+                          std::vector<uint8_t>* embedded_icc = nullptr);
 
 }  // namespace hdrbridge::detail

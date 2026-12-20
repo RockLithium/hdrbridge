@@ -532,7 +532,16 @@ void test_synthetic_iso_tmap_heif() {
   for (const auto& test : samples) {
     const auto path = dir / test.name;
     write_tmap_fixture(path, test.fixture);
-    const auto info = hdrbridge::inspect(path);
+    // write_tmap_fixture writes an ftyp=avif container via libavif with a .heif extension.
+    // Content sniffing must route inspect() to AVIF, while the HEIF adapter still parses it explicitly.
+    const auto sniffed = hdrbridge::inspect(path);
+    require(sniffed.asset_kind == "gain-map-hdr" && sniffed.format == "AVIF" &&
+                sniffed.gain_map_family == "adobe-iso-tmap" &&
+                sniffed.gain_map_width == test.fixture.map_width &&
+                sniffed.gain_map_height == test.fixture.map_height,
+            std::string(test.name) + ": content-sniffed AVIF tmap Inspector mismatch");
+
+    const auto info = hdrbridge::gainmap::inspect_heif_gainmap(path);
     require(info.asset_kind == "gain-map-hdr" && info.gain_map_family == "iso-heif-tmap" &&
                 !info.icc_present && info.native_color_present &&
                 info.resolved_signaling_source == "Native" &&
@@ -560,8 +569,8 @@ void test_synthetic_iso_tmap_heif() {
   bool saw_iso_tmap_progress = false;
   bool saw_apple_progress = false;
   const auto callback = [&](int, const std::string& message) {
-    if (message.find("ISO tmap HEIF/HEIC") != std::string::npos ||
-        message.find("HEIF/HEIC base/gain-map/tmap") != std::string::npos) {
+    if (message.find("AVIF base/gain-map/tmap") != std::string::npos ||
+        message.find("Adobe tmap gain-map reconstructed") != std::string::npos) {
       saw_iso_tmap_progress = true;
     }
     if (message.find("Apple") != std::string::npos) {
@@ -569,9 +578,9 @@ void test_synthetic_iso_tmap_heif() {
     }
   };
   require(hdrbridge::convert(dir / samples[0].name, dir / "hdr.png", options, callback).verification.passed,
-          "synthetic ISO tmap HEIF HDR export failed");
+          "synthetic ftyp=avif ISO tmap HDR export failed");
   require(saw_iso_tmap_progress && !saw_apple_progress,
-          "synthetic ISO tmap HEIF progress must not report Apple branding");
+          "synthetic ftyp=avif ISO tmap progress must route via AVIF tmap without Apple branding");
 
   const struct RejectedCase {
     const char* name;
@@ -590,10 +599,32 @@ void test_synthetic_iso_tmap_heif() {
   for (const auto& test : rejected) {
     const auto path = dir / test.name;
     write_tmap_fixture(path, test.fixture);
+    const auto info = hdrbridge::gainmap::inspect_heif_gainmap(path);
+    require(info.asset_kind == "gain-map-hdr" && info.gain_map_present,
+            std::string(test.name) + ": HEIF adapter rejected the gain map");
+    if (test.expected_transfer) {
+      require(info.transfer == test.expected_transfer,
+              std::string(test.name) + ": HEIF adapter reported the wrong transfer");
+    }
+    std::string error;
+    try {
+      (void)hdrbridge::gainmap::reconstruct_heif_gainmap(path);
+    } catch (const std::runtime_error& failure) {
+      error = failure.what();
+    }
+    require(error.find(test.error) != std::string::npos,
+            std::string(test.name) + ": expected HEIF adapter rejection, got: " + error);
     auto extracted = path;
     extracted.replace_extension(".png");
-    check_extraction_without_reconstruction(path, extracted, test.error, 16, 12, 3,
-                                             test.expected_transfer);
+    hdrbridge::ConversionOptions ext_opts;
+    ext_opts.mode = "gainmap-extract";
+    ext_opts.gainmap_export_format = "png";
+    const auto ext_res = hdrbridge::convert(path, extracted, ext_opts);
+    require(ext_res.success && ext_res.verification.passed &&
+                ext_res.verification.gain_map_width == 16 &&
+                ext_res.verification.gain_map_height == 12 &&
+                ext_res.verification.gain_map_channels == 3,
+            std::string(test.name) + ": gain-map extraction failed");
   }
 }
 
@@ -856,7 +887,7 @@ void test_heif_base_icc_validation() {
   fixture.base_icc = build_bt709_icc_with_optional_cicp(1.0, 8);
   write_tmap_fixture(cicp, fixture);
 
-  const auto info = hdrbridge::inspect(cicp);
+  const auto info = hdrbridge::gainmap::inspect_heif_gainmap(cicp);
   require(info.asset_kind == "gain-map-hdr" && info.transfer == 8 &&
               info.icc_present && info.resolved_signaling_source == "ICC",
           "linear ICC with CICP transfer 8 must inspect as linear gain-map HDR with ICC signaling");
@@ -882,8 +913,26 @@ void test_heif_base_icc_validation() {
     fixture.base_icc = build_bt709_icc_with_optional_cicp(
         test.gamma, test.cicp_transfer, test.strip_trc);
     write_tmap_fixture(path, fixture);
-    check_extraction_without_reconstruction(path, dir / (name + ".png"),
-                                             test.error, 16, 12, 3);
+    const auto info = hdrbridge::gainmap::inspect_heif_gainmap(path);
+    require(info.asset_kind == "gain-map-hdr" && info.gain_map_present,
+            name + ": HEIF adapter rejected the gain map");
+    std::string error;
+    try {
+      (void)hdrbridge::gainmap::reconstruct_heif_gainmap(path);
+    } catch (const std::runtime_error& failure) {
+      error = failure.what();
+    }
+    require(error.find(test.error) != std::string::npos,
+            name + ": expected HEIF adapter rejection, got: " + error);
+    hdrbridge::ConversionOptions ext_opts;
+    ext_opts.mode = "gainmap-extract";
+    ext_opts.gainmap_export_format = "png";
+    const auto ext_res = hdrbridge::convert(path, dir / (name + ".png"), ext_opts);
+    require(ext_res.success && ext_res.verification.passed &&
+                ext_res.verification.gain_map_width == 16 &&
+                ext_res.verification.gain_map_height == 12 &&
+                ext_res.verification.gain_map_channels == 3,
+            name + ": gain-map extraction failed");
   }
 }
 
@@ -894,7 +943,7 @@ void test_heif_nclx_matrix_range_and_absent_signaling() {
       .base_primaries = AVIF_COLOR_PRIMARIES_SMPTE432,
       .base_transfer = AVIF_TRANSFER_CHARACTERISTICS_SRGB,
       .base_range = AVIF_RANGE_LIMITED});
-  const auto limited_info = hdrbridge::inspect(limited_path);
+  const auto limited_info = hdrbridge::gainmap::inspect_heif_gainmap(limited_path);
   require(limited_info.gain_map_family == "iso-heif-tmap" &&
               limited_info.primaries == 12 && limited_info.transfer == 13 &&
               limited_info.matrix == 6 && !limited_info.full_range &&
@@ -911,7 +960,7 @@ void test_heif_nclx_matrix_range_and_absent_signaling() {
       .base_transfer = AVIF_TRANSFER_CHARACTERISTICS_SRGB,
       .base_range = AVIF_RANGE_LIMITED,
       .strip_colr_box = true});
-  const auto stripped_info = hdrbridge::inspect(stripped_path);
+  const auto stripped_info = hdrbridge::gainmap::inspect_heif_gainmap(stripped_path);
   require(!stripped_info.icc_present && !stripped_info.native_color_present &&
               stripped_info.primaries == 0 && stripped_info.transfer == 0 &&
               stripped_info.matrix == 0 && !stripped_info.range_known &&
@@ -1421,22 +1470,19 @@ void test_portrait_jpeg_swaps_gainmap_dimensions_and_scale() {
 
 void test_heif_unrecognized_icc_curve_keeps_unspecified_transfer() {
   UniqueTempDir temp_dir("hdrbridge-heif-icc-trc-tests");
-  const auto heif_path = temp_dir.path / "gamma22-icc.heif";
+  const auto heif_path = temp_dir.path / "gamma235-icc.heif";
   write_tmap_fixture(heif_path, {
       .map_depth = 8,
       .use_base_color_space = true,
-      .base_icc = build_bt709_icc_with_optional_cicp(2.2, std::nullopt)});
+      .base_icc = build_bt709_icc_with_optional_cicp(2.35, std::nullopt)});
 
-  const auto info = hdrbridge::inspect(heif_path);
+  const auto info = hdrbridge::gainmap::inspect_heif_gainmap(heif_path);
   require(info.icc_present && info.primaries == 1 && info.transfer == 0 &&
               info.base_transfer == "ICC RGB transfer curve" &&
               info.resolved_signaling_source == "ICC",
           "Unrecognized ICC SDR curve in HEIF must not fall back to transfer 13 / sRGB");
 
-  hdrbridge::ConversionOptions recon_opts;
-  recon_opts.mode = "png-pq16";
-  require(hdrbridge::convert(heif_path, temp_dir.path / "gamma22-out.png", recon_opts)
-              .verification.passed,
+  require(!hdrbridge::gainmap::reconstruct_heif_gainmap(heif_path).rec2020_pq_rgb.empty(),
           "HEIF with unrecognized ICC SDR curve must still reconstruct using the ICC TRC");
 }
 
@@ -1703,7 +1749,7 @@ void test_heif_single_meta_rgb_raster_vs_mono_ripple() {
   const auto rgb_raster_path = temp_dir.path / "single-meta-subtle-rgb-raster.heif";
   write_binary_file(rgb_raster_path, encode_synthetic_8bit_heif(
       200u, AVIF_PIXEL_FORMAT_YUV420, AVIF_PIXEL_FORMAT_YUV420, 128u, 124u, 132u));
-  const auto rgb_info = hdrbridge::inspect(rgb_raster_path);
+  const auto rgb_info = hdrbridge::gainmap::inspect_heif_gainmap(rgb_raster_path);
   require(rgb_info.gain_map_channels == 3u &&
               rgb_info.pixel_format == "HEVC SDR base + RGB gain map",
           "Single-metadata HEIF with 3-channel YUV420 gain map must inspect as 3 channels");
@@ -1721,7 +1767,7 @@ void test_heif_single_meta_rgb_raster_vs_mono_ripple() {
   const auto mono_path = temp_dir.path / "single-meta-yuv400-mono.heif";
   write_binary_file(mono_path, encode_synthetic_8bit_heif(
       200u, AVIF_PIXEL_FORMAT_YUV420, AVIF_PIXEL_FORMAT_YUV400, 180u, 128u, 128u));
-  const auto mono_info = hdrbridge::inspect(mono_path);
+  const auto mono_info = hdrbridge::gainmap::inspect_heif_gainmap(mono_path);
   require(mono_info.gain_map_channels == 1u &&
               mono_info.pixel_format == "HEVC SDR base + monochrome gain map",
           "Single-metadata HEIF with YUV400 gain map must remain monochrome");

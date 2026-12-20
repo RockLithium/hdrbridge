@@ -25,6 +25,7 @@ foreach ($resource in 'fonts','frame-logos') {
 }
 Copy-Item -LiteralPath (Join-Path $repo 'third_party/stb/LICENSE') -Destination (Join-Path $Destination 'licenses/stb.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'third_party/nanosvg/LICENSE.txt') -Destination (Join-Path $Destination 'licenses/nanosvg.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'third_party/licenses/lucide.txt') -Destination (Join-Path $Destination 'licenses/lucide.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'assets/fonts/Roboto-LICENSE.txt') -Destination (Join-Path $Destination 'licenses/Roboto.txt')
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -65,15 +66,15 @@ if ($uhdrRoot) {
 @"
 HDR Bridge v$Version - portable Windows x64
 
-Run hdrbridge.exe. Add or drop one or more supported HDR images, choose an
-output, add tasks to the queue, then select Start all. Processing is local and
-sequential. Output defaults
-to the source directory; a custom directory, base name, suffix, auto-numbering
-and explicit overwrite are available.
+Run hdrbridge.exe. Add or drop one or more supported HDR or SDR images, choose
+an output, add tasks to the queue, then select Start all. Processing is local
+and sequential. Output defaults to the source directory; a custom directory,
+base name, suffix, auto-numbering and explicit overwrite are available.
 
 The Source Inspector reports encoded source, metadata and gain-map details.
-Preview uses a verified Windows FP16 scRGB HDR swap-chain presentation path.
-It is off by default and performs no preview decode until opened.
+Preview uses an embedded Windows FP16 scRGB HDR swap-chain canvas with live
+luminance, histogram, tone-curve and Frame preview. It is off by default and
+performs no preview decode until opened.
 
 Primary outputs:
 - Ultra HDR JPEG
@@ -85,7 +86,10 @@ Primary outputs:
 - RGB gain-map AVIF
 - RGB16 PQ TIFF
 - Embedded Gain Map extraction (original, PNG, TIFF or JPEG)
-- Photo Frame (Ultra HDR JPEG with camera logo and caption)
+
+Optional Frame overlay (blurred border, camera logo and caption) and luminance
+adjustment (target peak/multiplier, midtone follow, color boost) apply to
+standard outputs.
 
 The application is unsigned. Windows may show a SmartScreen or unknown-
 publisher warning.
