@@ -18,6 +18,20 @@ final class RulerSliderView extends View {
   private final Paint limitPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint centerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private float lastX;
+  private double fineStep = 1.0;
+  private final Drag drag = new Drag();
+
+  // Keep sub-step motion across events. Only the edited value is rounded.
+  static final class Drag {
+    private double raw;
+
+    void begin(double value) { raw = value; }
+
+    double move(double delta, double min, double max, double fineStep) {
+      raw = Math.max(min, Math.min(max, raw + delta));
+      return Math.max(min, Math.min(max, Math.round(raw / fineStep) * fineStep));
+    }
+  }
 
   RulerSliderView(Context context) {
     super(context);
@@ -36,17 +50,14 @@ final class RulerSliderView extends View {
 
   void setListener(Listener l) { listener = l; }
 
-  void configure(double min, double max, double step, double majorStep, double value) {
+  void configure(double min, double max, double fineStep, double step, double majorStep, double value) {
     this.min = min;
     this.max = max;
+    this.fineStep = fineStep;
     this.step = Math.max(1e-4, step);
     this.majorStep = Math.max(1e-4, majorStep);
     this.value = Math.max(min, Math.min(max, value));
     invalidate();
-  }
-
-  void configure(double min, double max, double step, double value) {
-    configure(min, max, step, step * 4.0, value);
   }
 
   void setValue(double value) {
@@ -68,11 +79,14 @@ final class RulerSliderView extends View {
 
   void stepPrev() {
     double next = snapPrev(value, step, min);
+    if (next == value) return;
     setValue(next);
     if (listener != null) listener.onValueChanged(value);
   }
   void stepNext() {
     double next = snapNext(value, step, max);
+    // A typed target may be above the ruler. Do not replace it with the thumb's limit.
+    if (next == value) return;
     setValue(next);
     if (listener != null) listener.onValueChanged(value);
   }
@@ -127,6 +141,7 @@ final class RulerSliderView extends View {
       case MotionEvent.ACTION_DOWN:
         getParent().requestDisallowInterceptTouchEvent(true);
         lastX = event.getX();
+        drag.begin(value);
         return true;
       case MotionEvent.ACTION_MOVE: {
         float dx = event.getX() - lastX;
@@ -134,7 +149,8 @@ final class RulerSliderView extends View {
         double minorStep = majorStep / 4.0;
         double pxPerUnit = dp(10f) / minorStep;
         double delta = -dx / pxPerUnit;
-        double next = Math.max(min, Math.min(max, value + delta));
+        if (dx == 0f) return true;
+        double next = drag.move(delta, min, max, fineStep);
         if (Math.abs(next - value) > 1e-5) {
           value = next;
           invalidate();

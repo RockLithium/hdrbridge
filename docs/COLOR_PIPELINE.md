@@ -26,7 +26,7 @@ Direct outputs compose the frame on the canonical HDR raster, blending source al
 
 On Windows and Android, SDR inputs expand to Rec.2020/PQ at a 203-nit reference white. Optional luminance mapping adjusts peak luminance in the PQ domain with a Schlick-bias curve (inverse for dimming) and optional ICtCp color boost. Color boost applies only when raising luminance. For HDR input, preview and export use the full-resolution, alpha-weighted Rec.2020 luminance at the 99.95th percentile. If that percentile is zero, isolated highlights use the maximum visible luminance as the reference. An entirely black image bypasses mapping. For SDR input the reference is 203 nits.
 
-The multiplier scales the reference, with a maximum target of 10000 nits. At 1× the mapping is bypassed. Absolute targets map the reference to the selected luminance. For example, a 60-nit reference maps to 80 nits at an 80-nit target or 120 nits at 2×. Highlights above the reference can exceed the target. The desktop and Android sliders cover 0 to 4000 nits and the CLI accepts 0 to 10000 nits.
+The multiplier scales the reference, with a maximum target of 10000 nits. At 1× the mapping is bypassed. Absolute targets map the reference to the selected luminance. Highlights above the reference can exceed the target. At 0× or a target of 0 nits, the same curve maps the reference to black while retaining any excess PQ signal from brighter pixels.
 
 ## scRGB output
 

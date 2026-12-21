@@ -225,7 +225,7 @@ double resolve_target_peak_nits(const LuminanceParams& params, double ref_peak_n
   }
   if (params.mode == "mult") {
     const double mult = std::isfinite(params.multiplier)
-        ? std::clamp(params.multiplier, 0.05, 50.0) : 1.0;
+        ? std::clamp(params.multiplier, 0.0, 50.0) : 1.0;
     return std::clamp(ref_peak_nits * mult, 0.0, kPqMaxNits);
   }
   return ref_peak_nits;

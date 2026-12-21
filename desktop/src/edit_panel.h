@@ -4,6 +4,7 @@
 #include "hdr_preview_tiles.h"
 #include "lucide_icons.h"
 #include "ui_language.h"
+#include "slider_steps.h"
 
 #include <Windows.h>
 #include <windowsx.h>
@@ -28,15 +29,6 @@
 #include <vector>
 
 namespace hdrbridge::desktop {
-
-inline double grid_snap_prev(double v, double step, double min_v) {
-  const double idx = std::ceil((v / step) - 1.0 - 1e-6);
-  return std::max(min_v, idx * step);
-}
-inline double grid_snap_next(double v, double step, double max_v) {
-  const double idx = std::floor((v / step) + 1.0 + 1e-6);
-  return std::min(max_v, idx * step);
-}
 
 inline double ep_nits_to_pq(double nits) {
   const double y = std::clamp(nits / 10000.0, 0.0, 1.0);
@@ -73,8 +65,9 @@ inline std::wstring ep_widen(const std::string& s) {
   return out;
 }
 
-struct FlatSliderState {
-  double min_v = 0.0, max_v = 100.0, step = 5.0, major_step = 0.0, value = 50.0;
+struct FlatSliderState : SliderScale {
+  explicit FlatSliderState(SliderScale scale) : SliderScale(scale) {}
+  double value = 0.0;
   double neutral_v = 0.0;
   bool has_neutral = false;
   bool dragging = false;
@@ -170,40 +163,42 @@ class EditWorkbench {
     fullscreen_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdFullscreen);
     sliders_toggle_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdToggleSliders);
 
-    auto mk_slider = [&](FlatSliderState& st, double mn, double mx, double step, double major_step, double val,
-                         bool has_neutral = false, double neutral_v = 0.0) {
-      st.min_v = mn; st.max_v = mx; st.step = step; st.major_step = major_step; st.value = val;
+    auto mk_slider = [&](FlatSliderState& st, double val, bool has_neutral = false, double neutral_v = 0.0) {
+      st.value = val;
       st.has_neutral = has_neutral; st.neutral_v = neutral_v;
       return CreateWindowExW(0, L"HDRBridgeFlatSlider", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                              0, 0, 10, 10, root_, nullptr, GetModuleHandleW(nullptr), &st);
     };
 
     lbl_nits_ = mk(L"STATIC", HB_UI("Target peak"), SS_LEFT | SS_CENTERIMAGE, 0);
-    sl_nits_ = mk_slider(st_nits_, 0.0, 4000.0, 100.0, 400.0, 1000.0);
-    readout_nits_ = mk(L"STATIC", L"1000 nit", SS_LEFT | SS_CENTERIMAGE, 0);
+    sl_nits_ = mk_slider(st_nits_, 1000.0);
+    readout_nits_ = mk(L"STATIC", L"1000 nit", SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY, 0);
     eye_lift_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdEyeLift);
     SetWindowSubclass(eye_lift_, eye_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
 
     lbl_mult_ = mk(L"STATIC", HB_UI("Multiplier"), SS_LEFT | SS_CENTERIMAGE, 0);
-    sl_mult_ = mk_slider(st_mult_, 0.25, 8.0, 0.25, 1.0, 1.0, true, 1.0);
-    readout_mult_ = mk(L"STATIC", L"1.00×", SS_LEFT | SS_CENTERIMAGE, 0);
+    sl_mult_ = mk_slider(st_mult_, 1.0, true, 1.0);
+    readout_mult_ = mk(L"STATIC", L"1.00×", SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY, 0);
 
     lbl_bias_ = mk(L"STATIC", HB_UI("Midtone Follow"), SS_LEFT | SS_CENTERIMAGE, 0);
-    sl_bias_ = mk_slider(st_bias_, 0.05, 0.95, 0.05, 0.10, 0.50, true, 0.50);
-    readout_bias_ = mk(L"STATIC", L"0.50", SS_LEFT | SS_CENTERIMAGE, 0);
+    sl_bias_ = mk_slider(st_bias_, 0.50, true, 0.50);
+    readout_bias_ = mk(L"STATIC", L"0.50", SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY, 0);
     for (int i = 0; i < 5; ++i) {
       static const wchar_t* kLabels[5] = {L"0.05", L"0.20", L"0.50", L"0.80", L"0.95"};
       presets_[i] = mk(L"BUTTON", kLabels[i], BS_PUSHBUTTON, kIdPresetBase + i);
     }
 
     lbl_color_ = mk(L"STATIC", HB_UI("Color Boost"), SS_LEFT | SS_CENTERIMAGE, 0);
-    sl_color_ = mk_slider(st_color_, 0.0, 100.0, 5.0, 10.0, 0.0);
-    readout_color_ = mk(L"STATIC", L"0%", SS_LEFT | SS_CENTERIMAGE, 0);
+    sl_color_ = mk_slider(st_color_, 0.0);
+    readout_color_ = mk(L"STATIC", L"0%", SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY, 0);
+    value_edit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
+        0, 0, 0, 0, root_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowSubclass(value_edit_, value_edit_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
     eye_color_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdEyeColor);
     SetWindowSubclass(eye_color_, eye_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
 
     st_nits_.on_change = [this](double v) {
-      mode_ = "nits"; target_nits_ = v; mult_ = ref_peak() > 0.0 ? std::clamp(v / ref_peak(), 0.05, 50.0) : 1.0;
+      mode_ = "nits"; target_nits_ = v; mult_ = ref_peak() > 0.0 ? std::clamp(v / ref_peak(), 0.0, 50.0) : 1.0;
       sync_controls(); notify();
     };
     st_mult_.on_change = [this](double v) {
@@ -239,6 +234,7 @@ class EditWorkbench {
   }
 
   ~EditWorkbench() {
+    if (value_edit_) RemoveWindowSubclass(value_edit_, value_edit_subclass, 1);
     if (zoom_edit_) RemoveWindowSubclass(zoom_edit_, zoom_edit_subclass, 1);
     if (zoom_combo_) RemoveWindowSubclass(zoom_combo_, zoom_combo_subclass, 1);
     if (eye_lift_) RemoveWindowSubclass(eye_lift_, eye_subclass, 1);
@@ -255,7 +251,7 @@ class EditWorkbench {
     bg_brush_ = CreateSolidBrush(bg_);
     surface_brush_ = CreateSolidBrush(surf_);
     for (auto* st : {&st_nits_, &st_mult_, &st_bias_, &st_color_}) { st->dark = dark; st->bg = bg; }
-    for (HWND h : {header_label_, readout_top_, frame_btn_, zoom_combo_,
+    for (HWND h : {header_label_, readout_top_, frame_btn_, zoom_combo_, value_edit_,
                    lbl_nits_, readout_nits_, lbl_mult_, readout_mult_,
                    lbl_bias_, readout_bias_, lbl_color_, readout_color_,
                    presets_[0], presets_[1], presets_[2], presets_[3], presets_[4]}) {
@@ -281,7 +277,12 @@ class EditWorkbench {
     }
   }
 
+  void commit_value_if_outside(HWND target) {
+    if (editing_readout_ && target != value_edit_) finish_value_edit(true);
+  }
+
   void show(bool visible) {
+    if (!visible) finish_value_edit(true);
     if (root_) ShowWindow(root_, visible ? SW_SHOW : SW_HIDE);
     if (visible) render();
   }
@@ -331,6 +332,7 @@ class EditWorkbench {
 
   void set_image(const hdrbridge::PreviewImage& img,
                  std::vector<hdrbridge::preview::MipLevel> mips = {}) {
+    finish_value_edit(false);
     img_w_ = img.width;
     img_h_ = img.height;
     reference_nits_ = img.reference_nits;
@@ -355,6 +357,7 @@ class EditWorkbench {
   }
 
   void clear_image() {
+    finish_value_edit(false);
     if (ctx_) {
       ID3D11ShaderResourceView* nulls[5]{};
       ctx_->PSSetShaderResources(0, 5, nulls);
@@ -381,9 +384,10 @@ class EditWorkbench {
 
   void set_params(const std::string& mode, double target_nits, double mult,
                   double bias, double color_boost, bool frame_on) {
+    finish_value_edit(false);
     mode_ = extracting_ ? "identity" : mode;
     target_nits_ = std::clamp(target_nits, 0.0, 10000.0);
-    mult_ = std::clamp(mult, 0.05, 50.0);
+    mult_ = std::clamp(mult, 0.0, 50.0);
     bias_ = std::clamp(bias, 0.005, 0.995);
     color_boost_ = std::clamp(color_boost, 0.0, 1.0);
     frame_on_ = !extracting_ && frame_on;
@@ -461,6 +465,7 @@ class EditWorkbench {
   }
 
   void layout(int w, int h) {
+    if (fullscreen_ || sliders_collapsed_) finish_value_edit(true);
     const int d = dpi_;
     const int btn_s = MulDiv(26, d, 96);
     const int bar_h = MulDiv(30, d, 96);
@@ -531,7 +536,7 @@ class EditWorkbench {
       const int gap = MulDiv(4, d, 96);
       const int lbl_w = MulDiv(94, d, 96);
       const int eye_w = MulDiv(28, d, 96);
-      const int val_w = MulDiv(68, d, 96);
+      const int val_w = MulDiv(80, d, 96);
       const int eye_x = left_w - eye_w;
       const int val_x = eye_x - gap - val_w;
       const int sx = lbl_w + gap;
@@ -567,6 +572,7 @@ class EditWorkbench {
       MoveWindow(sl_color_, sx, y, sw, row_h, TRUE);
       MoveWindow(readout_color_, val_x, y, val_w, row_h, TRUE);
       MoveWindow(eye_color_, eye_x, y, eye_w, row_h, TRUE);
+      if (editing_readout_) position_value_edit();
     }
     resize_swapchain();
   }
@@ -588,9 +594,11 @@ class EditWorkbench {
                          reset_btn_, eye_lift_, eye_color_})
       if (control) EnableWindow(control, editable);
     for (HWND control : presets_) if (control) EnableWindow(control, editable);
-    const double ref = ref_peak(), tgt = eff_target(), m = ref > 0.0 ? tgt / ref : 1.0;
-    const double n_val = std::clamp(tgt, 0.0, 4000.0);
-    const double m_val = std::clamp(m, 0.25, 8.0);
+    const double ref = ref_peak(), tgt = eff_target();
+    // Keep the user's multiplier even when the resulting peak hits the PQ ceiling.
+    const double m = mode_ == "mult" ? mult_ : (ref > 0.0 ? tgt / ref : 1.0);
+    const double n_val = std::clamp(tgt, st_nits_.min_v, st_nits_.max_v);
+    const double m_val = std::clamp(m, st_mult_.min_v, st_mult_.max_v);
     const double b_val = std::clamp(bias_, 0.05, 0.95);  // slider thumb range; computation uses [0.005, 0.995]
     const double c_val = std::clamp(color_boost_ * 100.0, 0.0, 100.0);
     auto update_sl = [](HWND h, FlatSliderState& st, double nv) {
@@ -613,9 +621,9 @@ class EditWorkbench {
     swprintf_s(buf, L"%s %s → %s nit (%.2f×)", source, nit_text(ref).c_str(), nit_text(tgt).c_str(), m);
     set_text_if_changed(readout_top_, !img_w_ ? L"" : extracting_ ? L"Extract Gain Map" : buf);
     std::wstring nt = nit_text(tgt) + L" nit";
-    if (tgt > 4000.0) nt += L"↑";
+    if (tgt > st_nits_.max_v) nt += L"↑";
     set_text_if_changed(readout_nits_, nt.c_str());
-    swprintf_s(buf, L"%.2f×", m);
+    swprintf_s(buf, L"%.2f×%s", m, m > st_mult_.max_v ? L"↑" : L"");
     set_text_if_changed(readout_mult_, buf);
     swprintf_s(buf, L"%.2f", bias_);
     set_text_if_changed(readout_bias_, buf);
@@ -1567,9 +1575,9 @@ class EditWorkbench {
       RECT rc{}; float pad = 0.0f, span = 1.0f;
       track_metrics(rc, pad, span);
       const double u = std::clamp((static_cast<double>(x) - offset_x - pad) / span, 0.0, 1.0);
-      commit_value(st->min_v + u * (st->max_v - st->min_v));
+      commit_value(st->snap(st->min_v + u * (st->max_v - st->min_v)));
     };
-    const double major_step = st->major_step > 0.0 ? st->major_step : st->step * 4.0;
+    const double major_step = st->major_step;
     switch (msg) {
       case WM_ERASEBKGND: return 1;
       case WM_GETDLGCODE: return DLGC_WANTARROWS;
@@ -1589,9 +1597,7 @@ class EditWorkbench {
           st->drag_offset_x = cx - tx;
           SetCapture(hwnd);
         } else {
-          commit_value(cx < tx
-              ? grid_snap_prev(st->value, st->step, st->min_v)
-              : grid_snap_next(st->value, st->step, st->max_v));
+          commit_value(st->advance(st->value, cx > tx, st->step));
         }
         return 0;
       }
@@ -1609,33 +1615,14 @@ class EditWorkbench {
         }
         break;
       case WM_KEYDOWN:
-        switch (wp) {
-          case VK_LEFT:
-          case VK_DOWN:
-            commit_value(grid_snap_prev(st->value, st->step, st->min_v));
-            return 0;
-          case VK_RIGHT:
-          case VK_UP:
-            commit_value(grid_snap_next(st->value, st->step, st->max_v));
-            return 0;
-          case VK_NEXT:
-            commit_value(grid_snap_prev(st->value, major_step, st->min_v));
-            return 0;
-          case VK_PRIOR:
-            commit_value(grid_snap_next(st->value, major_step, st->max_v));
-            return 0;
-          case VK_HOME:
-            commit_value(st->min_v);
-            return 0;
-          case VK_END:
-            commit_value(st->max_v);
-            return 0;
+        if (const auto next = st->key_value(st->value, wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0)) {
+          commit_value(*next);
+          return 0;
         }
         break;
       case WM_MOUSEWHEEL: {
         const short delta = GET_WHEEL_DELTA_WPARAM(wp);
-        if (delta > 0) commit_value(grid_snap_next(st->value, st->step, st->max_v));
-        else if (delta < 0) commit_value(grid_snap_prev(st->value, st->step, st->min_v));
+        if (delta) commit_value(st->advance(st->value, delta > 0, st->step));
         return 0;
       }
       case WM_PAINT: {
@@ -1786,6 +1773,72 @@ class EditWorkbench {
     return true;
   }
 
+  FlatSliderState* readout_slider(HWND readout) {
+    if (!readout) return nullptr;
+    if (readout == readout_nits_) return &st_nits_;
+    if (readout == readout_mult_) return &st_mult_;
+    if (readout == readout_bias_) return &st_bias_;
+    if (readout == readout_color_) return &st_color_;
+    return nullptr;
+  }
+
+  void position_value_edit() {
+    RECT r{};
+    GetWindowRect(editing_readout_, &r);
+    MapWindowPoints(HWND_DESKTOP, root_, reinterpret_cast<POINT*>(&r), 2);
+    ShowWindow(editing_readout_, SW_HIDE);
+    SetWindowPos(value_edit_, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+
+  void begin_value_edit(HWND readout) {
+    if (!value_edit_ || !img_w_ || !img_h_ || extracting_) return;
+    finish_value_edit(true);
+    wchar_t text[96]{};
+    GetWindowTextW(readout, text, 96);
+    // Use the actual readout, including values beyond the slider travel.
+    text[std::wcscspn(text, L" ×%")] = 0;
+    editing_readout_ = readout;
+    SetWindowTextW(value_edit_, text);
+    SendMessageW(value_edit_, EM_SETMODIFY, FALSE, 0);
+    position_value_edit();
+    SetFocus(value_edit_);
+    SendMessageW(value_edit_, EM_SETSEL, 0, -1);
+  }
+
+  void finish_value_edit(bool commit) {
+    if (!editing_readout_) return;
+    HWND readout = editing_readout_;
+    editing_readout_ = nullptr;
+    std::wstring text;
+    if (commit && SendMessageW(value_edit_, EM_GETMODIFY, 0, 0)) {
+      const int size = GetWindowTextLengthW(value_edit_) + 1;
+      text.resize(size);
+      text.resize(GetWindowTextW(value_edit_, text.data(), size));
+    }
+    ShowWindow(value_edit_, SW_HIDE);
+    ShowWindow(readout, SW_SHOWNA);
+    // Opening a rounded, derived value must not change the original mode or precision.
+    if (text.empty() || !img_w_ || !img_h_ || extracting_) return;
+    auto* slider = readout_slider(readout);
+    if (const auto value = slider->parse_input(text)) slider->on_change(*value);
+  }
+
+  static LRESULT CALLBACK value_edit_subclass(HWND edit, UINT msg, WPARAM wp, LPARAM lp,
+                                               UINT_PTR, DWORD_PTR data) {
+    auto* self = reinterpret_cast<EditWorkbench*>(data);
+    if (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB) {
+      if (msg == WM_CHAR) return 0;
+      if (msg == WM_KEYDOWN) {
+        self->finish_value_edit(wp != VK_ESCAPE);
+        SetFocus(self->canvas_);
+        return 0;
+      }
+    }
+    if (msg == WM_KILLFOCUS) self->finish_value_edit(true);
+    return DefSubclassProc(edit, msg, wp, lp);
+  }
+
   void commit_zoom_edit() {
     if (!zoom_edit_dirty_) return;
     zoom_edit_dirty_ = false;
@@ -1882,6 +1935,12 @@ class EditWorkbench {
     }
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
+      case WM_SETCURSOR:
+        if (self->img_w_ && !self->extracting_ && self->readout_slider(reinterpret_cast<HWND>(wp))) {
+          SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+          return TRUE;
+        }
+        break;
       case WM_TIMER:
         if (wp == kTimerRender) {
           self->flush_notify();
@@ -1940,6 +1999,10 @@ class EditWorkbench {
       }
       case WM_COMMAND: {
         const int id = LOWORD(wp);
+        if (HIWORD(wp) == STN_CLICKED && self->readout_slider(reinterpret_cast<HWND>(lp))) {
+          self->begin_value_edit(reinterpret_cast<HWND>(lp));
+          return 0;
+        }
         if (id == kIdToggleLeft && self->on_toggle_left) { self->on_toggle_left(); return 0; }
         if (id == kIdToggleRight && self->on_toggle_right) { self->on_toggle_right(); return 0; }
         if (id == kIdToggleSliders) {
@@ -2113,11 +2176,13 @@ class EditWorkbench {
   HWND toggle_left_btn_ = nullptr, toggle_right_btn_ = nullptr, sliders_toggle_btn_ = nullptr;
   HWND header_label_ = nullptr, readout_top_ = nullptr, frame_btn_ = nullptr, hist_btn_ = nullptr, reset_btn_ = nullptr;
   HWND zoom_combo_ = nullptr, zoom_edit_ = nullptr, fullscreen_btn_ = nullptr;
+  HWND value_edit_ = nullptr, editing_readout_ = nullptr;
   HWND lbl_nits_ = nullptr, sl_nits_ = nullptr, readout_nits_ = nullptr, eye_lift_ = nullptr;
   HWND lbl_mult_ = nullptr, sl_mult_ = nullptr, readout_mult_ = nullptr;
   HWND lbl_bias_ = nullptr, sl_bias_ = nullptr, readout_bias_ = nullptr, presets_[5]{};
   HWND lbl_color_ = nullptr, sl_color_ = nullptr, readout_color_ = nullptr, eye_color_ = nullptr;
-  FlatSliderState st_nits_, st_mult_, st_bias_, st_color_;
+  FlatSliderState st_nits_{kNitsScale}, st_mult_{kMultiplierScale};
+  FlatSliderState st_bias_{kMidtoneScale}, st_color_{kBoostScale};
   HBRUSH bg_brush_ = nullptr, surface_brush_ = nullptr;
   HFONT font_ = nullptr;
   ULONG_PTR gdip_token_ = 0;

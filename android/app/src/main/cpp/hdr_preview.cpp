@@ -521,7 +521,7 @@ void Renderer::setLumaParams(int mode, float targetNits, float mult, float bias,
   std::lock_guard<std::mutex> lock(impl_->stateMu);
   impl_->lumaMode = mode;
   impl_->lumaTargetNits = std::isfinite(targetNits) ? std::clamp(targetNits, 0.0f, 10000.0f) : 1000.0f;
-  impl_->lumaMult = std::isfinite(mult) ? std::clamp(mult, 0.05f, 50.0f) : 1.0f;
+  impl_->lumaMult = std::isfinite(mult) ? std::clamp(mult, 0.0f, 50.0f) : 1.0f;
   impl_->lumaBias = std::isfinite(bias) ? std::clamp(bias, 0.005f, 0.995f) : 0.50f;
   impl_->lumaColorBoost = std::isfinite(colorBoost) ? std::clamp(colorBoost, 0.0f, 1.0f) : 0.0f;
   impl_->lumaBypass = bypass;

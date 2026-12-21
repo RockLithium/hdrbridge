@@ -124,6 +124,18 @@ if(BUILD_TESTING)
   target_include_directories(hdrbridge-output-naming-tests PRIVATE desktop/src)
   target_compile_options(hdrbridge-output-naming-tests PRIVATE /W4 /permissive- /utf-8)
   add_test(NAME output-naming COMMAND hdrbridge-output-naming-tests)
+  add_executable(hdrbridge-slider-steps-tests tests/slider-steps-tests.cpp)
+  target_include_directories(hdrbridge-slider-steps-tests PRIVATE desktop/src)
+  target_compile_definitions(hdrbridge-slider-steps-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(hdrbridge-slider-steps-tests PRIVATE /W4 /permissive- /utf-8)
+  add_test(NAME slider-steps COMMAND hdrbridge-slider-steps-tests)
+
+  add_executable(hdrbridge-value-edit-tests tests/value-edit-tests.cpp)
+  target_include_directories(hdrbridge-value-edit-tests PRIVATE desktop/src)
+  target_compile_definitions(hdrbridge-value-edit-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(hdrbridge-value-edit-tests PRIVATE /W4 /permissive- /utf-8)
+  target_link_libraries(hdrbridge-value-edit-tests PRIVATE hdrbridge_core comctl32 uxtheme d3d11 dxgi d3dcompiler)
+  add_test(NAME preview-value-edit COMMAND hdrbridge-value-edit-tests)
   add_executable(hdrbridge-transfer-tests
     tests/hdr-transfer-tests.cpp
     core/src/color/hdr_transfer.cpp)

@@ -2,6 +2,7 @@ package org.hdrbridge;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
@@ -15,9 +16,13 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Display;
 import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.Surface;
@@ -25,13 +30,16 @@ import android.view.SurfaceControl;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -90,6 +98,7 @@ public final class HdrPreviewActivity extends Activity {
   private HistogramOverlayView histogramView;
   private RulerSliderView ruler;
   private TextView valueReadout, titleView;
+  private ValueDialog valueDialog;
   private Button modeToggleBtn, histToggleBtn, frameTopBtn, backBtn, exportBtnTop;
   private LinearLayout resetAllBtn;
   private LinearLayout topTitlesBox, topRow1, topRow2;
@@ -513,7 +522,7 @@ public final class HdrPreviewActivity extends Activity {
     topTitlesBox.setOrientation(LinearLayout.VERTICAL);
     topTitlesBox.setPadding(dp(10), 0, dp(8), 0);
     TextView app = new TextView(this);
-    app.setText("HDR Bridge");
+    app.setText(R.string.app_name);
     app.setTextColor(Color.argb(165, 255, 255, 255));
     app.setTextSize(11);
     topTitlesBox.addView(app);
@@ -573,7 +582,13 @@ public final class HdrPreviewActivity extends Activity {
     valueReadout = new TextView(this);
     valueReadout.setTextColor(Color.WHITE);
     valueReadout.setTextSize(14);
-    valRow.addView(valueReadout);
+    valueReadout.setGravity(Gravity.CENTER);
+    valueReadout.setMinWidth(dp(64));
+    valueReadout.setMinHeight(dp(32));
+    valueReadout.setPadding(dp(9), 0, dp(9), 0);
+    valueReadout.setBackground(pill(Color.rgb(44, 42, 46), 16));
+    valueReadout.setOnClickListener(v -> editValue());
+    valRow.addView(valueReadout, new LinearLayout.LayoutParams(-2, -2));
 
     modeToggleBtn = new Button(this);
     modeToggleBtn.setAllCaps(false);
@@ -583,6 +598,8 @@ public final class HdrPreviewActivity extends Activity {
     modeToggleBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
     modeToggleBtn.setMinHeight(0);
     modeToggleBtn.setMinimumHeight(0);
+    modeToggleBtn.setMinWidth(0);
+    modeToggleBtn.setMinimumWidth(0);
     modeToggleBtn.setOnClickListener(v -> {
       sliderIsMult = !sliderIsMult;
       configureRulerForActiveTool();
@@ -1014,6 +1031,12 @@ public final class HdrPreviewActivity extends Activity {
     return ref;
   }
 
+  private double displayedMultiplier(double ref, double target) {
+    // A capped 10000-nit target must not move the multiplier thumb.
+    if ("mult".equals(lumaMode)) return lumaMult;
+    return ref > 0.0 ? target / ref : 1.0;
+  }
+
   private void configureRulerForActiveTool() {
     syncing = true;
     for (int i = 0; i < 3; i++) {
@@ -1025,23 +1048,141 @@ public final class HdrPreviewActivity extends Activity {
       if (toolLabels[i] != null) toolLabels[i].setTextColor(fg);
     }
     modeToggleBtn.setVisibility(activeTool == 0 ? View.VISIBLE : View.GONE);
+    valueReadout.setMaxWidth(activeTool == 0 ? dp(160) : Integer.MAX_VALUE);
     double ref = refPeakNits();
     double tgt = effectiveTargetNits();
     if (activeTool == 0) {
       if (sliderIsMult) {
-        ruler.configure(0.25, 8.00, 0.25, 1.00, ref > 0.0 ? tgt / ref : 1.0);
+        ruler.configure(0.0, 8.00, 0.01, 0.25, 1.00, displayedMultiplier(ref, tgt));
         modeToggleBtn.setText("× ⇄ nit");
       } else {
-        ruler.configure(0.0, 4000.0, 100.0, 400.0, tgt);
+        ruler.configure(0.0, 4000.0, 1.0, 100.0, 400.0, tgt);
         modeToggleBtn.setText("nit ⇄ ×");
       }
     } else if (activeTool == 1) {
-      ruler.configure(0.05, 0.95, 0.05, 0.10, lumaBias);
+      ruler.configure(0.05, 0.95, 0.01, 0.05, 0.10, lumaBias);
     } else {
-      ruler.configure(0.0, 100.0, 5.0, 10.0, lumaColorBoost * 100.0);
+      ruler.configure(0.0, 100.0, 1.0, 5.0, 10.0, lumaColorBoost * 100.0);
     }
     syncing = false;
     updateReadout();
+  }
+
+  private void editValue() {
+    if (closing || exportDraft.format == 6 || valueDialog != null) return;
+    AdjustmentInput input;
+    double value;
+    if (activeTool == 0 && sliderIsMult) {
+      input = AdjustmentInput.MULTIPLIER;
+      value = displayedMultiplier(refPeakNits(), effectiveTargetNits());
+    } else if (activeTool == 0) {
+      input = AdjustmentInput.NITS;
+      value = effectiveTargetNits();
+    } else if (activeTool == 1) {
+      input = AdjustmentInput.MIDTONE;
+      value = lumaBias;
+    } else {
+      input = AdjustmentInput.BOOST;
+      value = lumaColorBoost * 100.0;
+    }
+    valueDialog = new ValueDialog(input, value);
+    valueDialog.show();
+  }
+
+  // A separate, undimmed window keeps the HDR surface at its original size while typing.
+  private final class ValueDialog extends Dialog {
+    private final AdjustmentInput input;
+    private final EditText field;
+    private boolean changed;
+
+    ValueDialog(AdjustmentInput input, double value) {
+      super(HdrPreviewActivity.this, android.R.style.Theme_Material_Dialog_NoActionBar);
+      this.input = input;
+      Window window = getWindow();
+      window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+      window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+      window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE |
+          WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+      setCanceledOnTouchOutside(false);
+      setOnDismissListener(d -> valueDialog = null);
+
+      LinearLayout body = new LinearLayout(getContext());
+      body.setOrientation(LinearLayout.VERTICAL);
+      body.setBackground(pill(Color.rgb(34, 34, 38), 18));
+      body.setPadding(dp(16), dp(12), dp(16), dp(10));
+      TextView title = new TextView(getContext());
+      title.setTextColor(Color.rgb(235, 205, 195));
+      title.setText(String.format(Locale.ROOT, "%s   %s – %s%s",
+          UiStrings.get(HdrPreviewActivity.this, input.label),
+          input.format(input.min), input.format(input.max), input.unit));
+      body.addView(title);
+      LinearLayout row = new LinearLayout(getContext());
+      row.setGravity(Gravity.CENTER_VERTICAL);
+      body.addView(row);
+      field = new EditText(getContext()) {
+        @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+          if (keyCode != KeyEvent.KEYCODE_BACK) return super.onKeyPreIme(keyCode, event);
+          if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) ValueDialog.this.cancel();
+          return true;
+        }
+      };
+      field.setSingleLine();
+      // Validate the complete draft on commit. A digits filter could turn pasted "-5" into "5".
+      field.setRawInputType(InputType.TYPE_CLASS_NUMBER |
+          (input.decimal ? InputType.TYPE_NUMBER_FLAG_DECIMAL : 0));
+      field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+      field.setText(input.format(value));
+      field.addTextChangedListener(new TextWatcher() {
+        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+        @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+        @Override public void afterTextChanged(Editable s) { changed = true; }
+      });
+      field.setSelectAllOnFocus(true);
+      field.setOnEditorActionListener((v, action, event) -> {
+        if (action != EditorInfo.IME_ACTION_DONE &&
+            (event == null || event.getKeyCode() != KeyEvent.KEYCODE_ENTER)) return false;
+        if (event == null || event.getAction() == KeyEvent.ACTION_UP) commit();
+        return true;
+      });
+      field.setMinWidth(dp(88));
+      row.addView(field, new LinearLayout.LayoutParams(dp(100), -2, 1));
+      Button cancel = circleBtn(UiStrings.get(HdrPreviewActivity.this, "Cancel"), v -> cancel());
+      Button done = circleBtn(UiStrings.get(HdrPreviewActivity.this, "Done"), v -> commit());
+      done.setBackground(pill(Color.rgb(235, 200, 190), 20));
+      done.setTextColor(Color.rgb(25, 20, 18));
+      for (Button b : new Button[]{cancel, done}) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(40));
+        lp.setMarginStart(dp(8));
+        row.addView(b, lp);
+      }
+      setContentView(body);
+      field.requestFocus();
+      field.selectAll();
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+      View decor = getWindow().getDecorView();
+      if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE ||
+          (event.getActionMasked() == MotionEvent.ACTION_DOWN &&
+           (event.getX() < 0 || event.getY() < 0 || event.getX() >= decor.getWidth() ||
+            event.getY() >= decor.getHeight()))) {
+        commit();
+        return true;
+      }
+      return super.onTouchEvent(event);
+    }
+
+    private void commit() {
+      if (!isShowing()) return;
+      String draft = field.getText().toString();
+      dismiss();
+      // The displayed value may be a rounded conversion from the other unit.
+      if (closing || !changed || exportDraft.format == 6) return;
+      Double value = input.parse(draft);
+      if (value == null) return;
+      ruler.setValue(value);
+      onRulerChanged(value);
+    }
   }
 
   private void onRulerChanged(double v) {
@@ -1055,7 +1196,7 @@ public final class HdrPreviewActivity extends Activity {
       } else {
         lumaMode = "nits";
         lumaTargetNits = v;
-        lumaMult = ref > 0.0 ? Math.max(0.05, Math.min(50.0, v / ref)) : 1.0;
+        lumaMult = ref > 0.0 ? Math.max(0.0, Math.min(50.0, v / ref)) : 1.0;
       }
     } else if (activeTool == 1) {
       lumaBias = Math.max(0.05, Math.min(0.95, v));
@@ -1094,6 +1235,7 @@ public final class HdrPreviewActivity extends Activity {
   }
 
   private void updateReadout() {
+    valueReadout.setEnabled(exportDraft.format != 6);
     if (exportDraft.format == 6) {
       valueReadout.setText(UiStrings.get(this, "Extract Gain Map"));
       histogramView.setParams(refPeakNits(), refPeakNits(), lumaBias, true);
@@ -1101,12 +1243,12 @@ public final class HdrPreviewActivity extends Activity {
     }
     double ref = refPeakNits();
     double tgt = effectiveTargetNits();
-    double mult = ref > 0.0 ? tgt / ref : 1.0;
+    double mult = displayedMultiplier(ref, tgt);
     if (activeTool == 0) {
-      String nits = String.format(Locale.ROOT, tgt > 0.0 && tgt < 1.0 ? "%.3g" : "%.0f", tgt);
+      String nits = AdjustmentInput.NITS.format(tgt) + " nit" + (tgt > 4000 ? "↑" : "");
+      String ratio = AdjustmentInput.MULTIPLIER.format(mult) + "×" + (mult > 8 ? "↑" : "");
       valueReadout.setText(sliderIsMult
-          ? String.format(Locale.ROOT, "%.2f×  (%s nit)", mult, nits)
-          : String.format(Locale.ROOT, "%s nit  (%.2f×)", nits, mult));
+          ? ratio + "  (" + nits + ")" : nits + "  (" + ratio + ")");
     } else if (activeTool == 1) {
       valueReadout.setText(String.format(Locale.ROOT, "%.2f", lumaBias));
     } else {
@@ -1952,6 +2094,7 @@ public final class HdrPreviewActivity extends Activity {
   }
 
   @Override public void onDestroy() {
+    if (valueDialog != null) valueDialog.dismiss();
     if (hdrDisplay != null && Build.VERSION.SDK_INT >= 34) {
       hdrDisplay.unregisterHdrSdrRatioChangedListener(hdrRatioListener);
       hdrDisplay = null;

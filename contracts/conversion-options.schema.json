@@ -165,7 +165,7 @@
     },
     "lumaMultiplier": {
       "type": "number",
-      "minimum": 0.05,
+      "minimum": 0,
       "maximum": 50,
       "default": 1
     },

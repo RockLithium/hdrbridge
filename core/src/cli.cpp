@@ -31,7 +31,7 @@ void usage() {
             << "      [--single-channel-gainmap|--rgb-gainmap] [--no-icc] [--png-icc-name=<description>] [--png-compression=1..9]\n"
             << "      [--tiff-compression=1..9|--tiff-uncompressed] [--diagnostic-icc-only] [--lossy] [--overwrite]\n"
             << "      [--photo-frame --frame-font=<path> --frame-caption1=<text> --frame-caption2=<text>]\n"
-            << "      [--luma-mode=identity|nits|mult --luma-nits=<0..10000> --luma-mult=<0.05..50> --luma-midtone=<0.05..0.95> --luma-color-boost=<0..1>]\n"
+            << "      [--luma-mode=identity|nits|mult --luma-nits=<0..10000> --luma-mult=<0..50> --luma-midtone=<0.05..0.95> --luma-color-boost=<0..1>]\n"
             << "  hdrbridge-cli verify <output> <mode>\n"
             << "  hdrbridge-cli benchmark-cache <input> <output-a> <mode-a> <output-b> <mode-b>\n";
 }
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("--luma-mode expects identity, nits or mult");
         }
         else if (flag.rfind("--luma-nits=", 0) == 0) options.luma_target_nits = luma_value(flag, 0, 10000);
-        else if (flag.rfind("--luma-mult=", 0) == 0) options.luma_multiplier = luma_value(flag, 0.05, 50);
+        else if (flag.rfind("--luma-mult=", 0) == 0) options.luma_multiplier = luma_value(flag, 0, 50);
         else if (flag.rfind("--luma-midtone=", 0) == 0) options.luma_midtone_follow = luma_value(flag, 0.05, 0.95);
         else if (flag.rfind("--luma-color-boost=", 0) == 0) options.luma_color_boost = luma_value(flag, 0, 1);
         else if (flag.rfind("--gainmap-format=", 0) == 0) options.gainmap_export_format = flag.substr(17);

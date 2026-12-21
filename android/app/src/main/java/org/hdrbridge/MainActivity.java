@@ -234,9 +234,9 @@ public class MainActivity extends Activity {
     });
     setContentView(root);
     TextView title = new TextView(this);
-    title.setText("HDR Bridge");
+    title.setText(R.string.app_name);
     title.setTag("language_toggle");
-    title.setContentDescription("HDR Bridge");
+    title.setContentDescription(getString(R.string.app_name));
     title.setOnClickListener(this::showLanguageMenu);
     title.setFocusable(true);
     title.setTextSize(land ? 18 : 20);
@@ -379,7 +379,7 @@ public class MainActivity extends Activity {
       tasksPage.addView(tasksRight, new LinearLayout.LayoutParams(0, -1, 0.58f));
 
       TextView tasksTitle = new TextView(this);
-      tasksTitle.setText("HDR Bridge");
+      tasksTitle.setText(R.string.app_name);
       tasksTitle.setTextSize(16);
       tasksTitle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
       tasksTitle.setOnClickListener(this::showLanguageMenu);

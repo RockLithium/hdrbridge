@@ -260,7 +260,7 @@ int main(){try{
                 "dark reference must reach absolute target in both directions");
       }
       params.mode = "mult";
-      for (double mult : {.25, 1.0, 2.0}) {
+      for (double mult : {0.0, .01, .25, 1.0, 2.0}) {
         params.multiplier = mult;
         require(detail::resolve_target_peak_nits(params, input) == input * mult,
                 "dark reference must retain its requested multiplier");
@@ -275,6 +275,25 @@ int main(){try{
       require(detail::apply_luminance_mapping(image, params, ref) &&
               image.rgb[0] == std::llround(detail::forward_pq(2 * ref) * 65535),
               "2x maps the dark reference without a minimum target or dead band");
+    }
+    // A zero target maps the percentile to black, not the entire raster.
+    image.rgb.assign(30000, 32768);
+    std::fill_n(image.rgb.begin(), 3, 60000);
+    const auto stats = detail::measure_hdr_luminance(image);
+    require(stats.reference() == double(float(lut[32768])) && stats.maximum > stats.reference(),
+            "rare highlight must remain above P99.95");
+    const auto highlight = map_preview_rgb({lut[60000], lut[60000], lut[60000]},
+                                           stats.reference(), 0, .5, 0);
+    require(highlight[0] > 0 && highlight[0] < lut[60000], "preview must retain excess PQ above P99.95");
+    for (const auto* mode : {"mult", "nits"}) {
+      auto photo = image;
+      params.mode = mode;
+      params.multiplier = 0;
+      params.target_nits = 0;
+      require(detail::apply_luminance_mapping(photo, params, stats.reference()) &&
+              photo.rgb[0] == std::llround(detail::forward_pq(highlight[0]) * 65535) &&
+              photo.rgb[0] > 0 && photo.rgb[3] == 0,
+              "0x and 0 nits must map P99.95 to black and preserve the excess highlight");
     }
     image.rgb.assign(30000, 44000);
     require(detail::measure_hdr_luminance(image).p9995 == double(float(lut[44000])), "flat high-word bucket");

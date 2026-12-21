@@ -1205,47 +1205,37 @@ bool is_compression_slider(int format, const AppState::DesktopFormatOptions& /*o
   return format == 1 || format == 2;
 }
 
-int snap_quality_prev(int v, int step, int min_v) {
-  return std::max(min_v, static_cast<int>(std::ceil(static_cast<double>(v) / step - 1.0 - 1e-6)) * step);
-}
-
-int snap_quality_next(int v, int step, int max_v) {
-  return std::min(max_v, static_cast<int>(std::floor(static_cast<double>(v) / step + 1.0 + 1e-6)) * step);
-}
-
 LRESULT CALLBACK quality_slider_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                         UINT_PTR id, DWORD_PTR data) {
-  auto* state = reinterpret_cast<AppState*>(data);
+                                         UINT_PTR id, DWORD_PTR /*data*/) {
   if (msg == WM_NCDESTROY) {
     RemoveWindowSubclass(hwnd, quality_slider_subclass, id);
-    return DefSubclassProc(hwnd, msg, wp, lp);
-  }
-  if (state && (msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && (wp == VK_PRIOR || wp == VK_NEXT)))) {
-    const int format_index = std::clamp(
-        static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
-    const auto& opt = state->format_options[static_cast<size_t>(format_index)];
-    if (!is_compression_slider(format_index, opt)) {
-      const int cur = std::clamp(static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0)), 1, 100);
-      auto apply_pos = [&](int next, UINT code) {
-        SendMessageW(hwnd, TBM_SETPOS, TRUE, next);
-        SendMessageW(GetParent(hwnd), WM_HSCROLL,
-                     MAKEWPARAM(code, next), reinterpret_cast<LPARAM>(hwnd));
-      };
-      if (msg == WM_LBUTTONDOWN) {
-        RECT thumb{};
-        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
-        const int x = GET_X_LPARAM(lp);
-        if (x < thumb.left || x > thumb.right) {
-          SetFocus(hwnd);
-          apply_pos(x < thumb.left ? snap_quality_prev(cur, 5, 1) : snap_quality_next(cur, 5, 100),
-                    x < thumb.left ? TB_PAGEUP : TB_PAGEDOWN);
-          return 0;
-        }
-      } else {
-        apply_pos(wp == VK_PRIOR ? snap_quality_prev(cur, 5, 1) : snap_quality_next(cur, 5, 100),
-                  wp == VK_PRIOR ? TB_PAGEUP : TB_PAGEDOWN);
-        return 0;
+  } else if (msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL) {
+    const auto& scale = SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0) == 9
+        ? hdrbridge::desktop::kCompressionScale : hdrbridge::desktop::kQualityScale;
+    const int cur = static_cast<int>(SendMessageW(hwnd, TBM_GETPOS, 0, 0));
+    std::optional<double> next;
+    if (msg == WM_KEYDOWN) {
+      next = scale.key_value(cur, wp, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    } else if (msg == WM_MOUSEWHEEL) {
+      const short delta = GET_WHEEL_DELTA_WPARAM(wp);
+      if (delta) next = scale.advance(cur, delta > 0, scale.step);
+    } else {
+      RECT thumb{};
+      SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+      const int x = GET_X_LPARAM(lp);
+      if (x < thumb.left || x > thumb.right) {
+        SetFocus(hwnd);
+        next = scale.advance(cur, x > thumb.right, scale.step);
       }
+    }
+    if (next) {
+      const int value = static_cast<int>(*next);
+      if (value != cur) {
+        SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
+        SendMessageW(GetParent(hwnd), WM_HSCROLL, MAKEWPARAM(TB_THUMBPOSITION, value),
+                     reinterpret_cast<LPARAM>(hwnd));
+      }
+      return 0;
     }
   }
   return DefSubclassProc(hwnd, msg, wp, lp);
@@ -2621,7 +2611,7 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
       SendMessageW(state->quality, TBM_GETPOS, 0, 0) != value) {
     SendMessageW(state->quality, TBM_SETRANGE, TRUE,
                  compression ? MAKELPARAM(1, 9) : MAKELPARAM(1, 100));
-    SendMessageW(state->quality, TBM_SETPAGESIZE, 0, compression ? 1 : 5);
+    SendMessageW(state->quality, TBM_SETPAGESIZE, 0, compression ? 1 : 10);
     SendMessageW(state->quality, TBM_SETPOS, TRUE, value);
     ui::set_text(state->quality_value,
                    (std::to_wstring(value) + (compression ? L"" : L"%")).c_str());
@@ -3699,7 +3689,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->quality = add_control(window, TRACKBAR_CLASSW, L"", TBS_AUTOTICKS, IDC_QUALITY);
     SendMessageW(owned->quality, TBM_SETRANGE, TRUE, MAKELPARAM(1, 100));
     SendMessageW(owned->quality, TBM_SETPOS, TRUE, 95);
-    SetWindowSubclass(owned->quality, quality_slider_subclass, 1, reinterpret_cast<DWORD_PTR>(owned.get()));
+    SetWindowSubclass(owned->quality, quality_slider_subclass, 1, 0);
     owned->quality_value = add_control(window, L"STATIC", L"95%", SS_CENTER, IDC_QUALITY_VALUE);
     owned->source_folder = add_control(window, L"BUTTON", HB_UI("Source folder"), BS_AUTOCHECKBOX, IDC_SOURCE_FOLDER);
     SendMessageW(owned->source_folder, BM_SETCHECK, BST_CHECKED, 0);
@@ -5063,6 +5053,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
   if (arguments) LocalFree(arguments);
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    // Blank areas and owner-drawn controls need not take keyboard focus.
+    if (message.message == WM_LBUTTONDOWN || message.message == WM_RBUTTONDOWN ||
+        message.message == WM_MBUTTONDOWN || message.message == WM_MOUSEWHEEL) {
+      auto* main_state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+      if (main_state && main_state->edit_workbench)
+        main_state->edit_workbench->commit_value_if_outside(message.hwnd);
+    }
     if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
       auto* main_state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
       wchar_t focus_class[64]{};

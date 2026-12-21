@@ -26,6 +26,17 @@ android {
     ndkVersion '30.0.16248370'
     buildFeatures { buildConfig true }
     signingConfigs {
+        beta {
+            def file = rootProject.file('.local-signing/beta.properties')
+            if (file.exists()) {
+                def keys = new Properties()
+                file.withInputStream { keys.load(it) }
+                storeFile rootProject.file('.local-signing/beta.p12')
+                storePassword keys.getProperty('storePassword')
+                keyAlias 'hdrbridge-beta'
+                keyPassword keys.getProperty('storePassword')
+            }
+        }
         debug {
             def localKey = rootProject.file('.local-signing/debug.keystore')
             if (localKey.exists()) storeFile = localKey
@@ -71,6 +82,11 @@ android {
             matchingFallbacks = ['release']
             debuggable false
             jniDebuggable false
+        }
+        beta {
+            initWith preview
+            applicationIdSuffix '.beta'
+            signingConfig signingConfigs.beta
         }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
