@@ -999,6 +999,7 @@ void apply_fonts(AppState* state) {
   state->small_cjk_font = next_small_cjk;
   state->title_font = next_title;
   state->version_font = next_version;
+  if (state->edit_workbench) state->edit_workbench->set_fonts(next, next_cjk);
   refresh_rich_mixed_style(state->inspector, state->font, state->surface_color, state->text_color);
   refresh_rich_mixed_style(state->log, state->font, state->surface_color, state->text_color);
   refresh_rich_mixed_style(state->base_name, state->font, state->surface_color, state->text_color);
@@ -1019,6 +1020,10 @@ void apply_theme(AppState* state) {
   if (state->surface_brush) DeleteObject(state->surface_brush);
   state->background_brush = CreateSolidBrush(state->background_color);
   state->surface_brush = CreateSolidBrush(state->surface_color);
+  if (state->edit_workbench) {
+    state->edit_workbench->set_theme(state->dark, state->background_color,
+        state->surface_color, state->text_color, state->muted_text_color);
+  }
   const BOOL dark_title = state->dark ? TRUE : FALSE;
   DwmSetWindowAttribute(state->window, 20, &dark_title, sizeof(dark_title));
   EnumChildWindows(state->window, [](HWND child, LPARAM parameter) -> BOOL {
@@ -2711,6 +2716,9 @@ void layout(AppState* s, int width, int height) {
   const int version_y = baseline - version_metrics.tmAscent;
   const int header = std::max(42, static_cast<int>(std::max(title_y + title_metrics.tmHeight, version_y + version_metrics.tmHeight) + pad));
   const int content_top = header + 8;
+  constexpr int section_height = 26;
+  constexpr int section_stride = section_height + 2;
+  constexpr int first_control_y = 3 + 32;
   const int max_activity_height = std::max(160, height - (content_top + 450));
   s->activity_panel_height = std::clamp(s->activity_panel_height, 160, max_activity_height);
   const int split_y = height - s->activity_panel_height;
@@ -2796,25 +2804,27 @@ void layout(AppState* s, int width, int height) {
     if (ctl) ShowWindow(ctl, left_vis);
   }
   if (show_left) {
-    defer_move(s->queue_label, margin, content_top + 3, std::min(120, std::max(40, left_width - 270)), 26);
+    constexpr int add_width = 86;
     constexpr int queue_button_width = 82;
     constexpr int queue_button_gap = 6;
-    const int queue_actions_width = queue_button_width * 3 + queue_button_gap * 2;
+    constexpr int queue_actions_width = add_width + 2 * (queue_button_width + queue_button_gap);
     const int queue_actions_x = margin + left_width - queue_actions_width;
-    defer_move(s->open, queue_actions_x, content_top, queue_button_width, 30);
-    defer_move(s->remove, queue_actions_x + queue_button_width + queue_button_gap,
-               content_top, queue_button_width, 30);
-    defer_move(s->clear, queue_actions_x + (queue_button_width + queue_button_gap) * 2,
+    const int remove_x = queue_actions_x + add_width + queue_button_gap;
+    defer_move(s->queue_label, margin, content_top + 3,
+               std::clamp(left_width - queue_actions_width - 12, 40, 120), section_height);
+    defer_move(s->open, queue_actions_x, content_top, add_width, 30);
+    defer_move(s->remove, remove_x, content_top, queue_button_width, 30);
+    defer_move(s->clear, remove_x + queue_button_width + queue_button_gap,
                content_top, queue_button_width, 30);
     const int available_left = std::max(300, content_bottom - content_top - 86);
     s->files_panel_height = std::clamp(s->files_panel_height, 150,
                                        std::max(150, available_left - 150));
     const int queue_height = s->files_panel_height;
-    defer_move(s->queue, margin, content_top + 38, left_width, queue_height);
+    defer_move(s->queue, margin, content_top + first_control_y, left_width, queue_height);
     defer_move(s->source_path, margin, content_top + 44 + queue_height, left_width, 26);
     defer_move(s->files_splitter, margin, content_top + 72 + queue_height, left_width, 6);
-    defer_move(s->inspector_label, margin, content_top + 84 + queue_height, left_width, 26);
-    const int inspector_y = content_top + 112 + queue_height;
+    defer_move(s->inspector_label, margin, content_top + 84 + queue_height, left_width, section_height);
+    const int inspector_y = content_top + 84 + queue_height + section_stride;
     defer_move(s->inspector, margin, inspector_y, left_width,
                std::max(110, content_bottom - inspector_y));
   }
@@ -2860,8 +2870,8 @@ void layout(AppState* s, int width, int height) {
     ShowWindow(s->gamut, (uhdr_out || sel_gamut) ? SW_SHOW : SW_HIDE);
 
     const int exp_top = content_top;
-    defer_move(s->output_label, right_x, exp_top + 3, right_width, 26);
-    defer_move(s->format, right_x, exp_top + 36, right_width, 220);
+    defer_move(s->output_label, right_x, exp_top + 3, right_width, section_height);
+    defer_move(s->format, right_x, exp_top + first_control_y, right_width, 220);
     defer_move(s->representation, right_x, exp_top + 72, right_width, 150);
     const bool non_jpeg_gainmap = (format_index == 3 || format_index == 5) &&
         SendMessageW(s->transfer, CB_GETCURSEL, 0, 0) == 2;
@@ -2908,25 +2918,19 @@ void layout(AppState* s, int width, int height) {
                exp_top + 316 + lower_offset, task_action_width, action_height);
     defer_move(s->cancel_button, right_x + (task_action_width + action_gap) * 2,
                exp_top + 316 + lower_offset, right_width - task_action_width * 2 - action_gap * 2, action_height);
-    defer_move(s->tasks_label, right_x, exp_top + 362 + lower_offset, right_width, 24);
-    defer_move(s->tasks, right_x, exp_top + 388 + lower_offset, right_width,
-               std::max(100, content_bottom - (exp_top + 388 + lower_offset)));
+    const int tasks_y = exp_top + 362 + lower_offset;
+    defer_move(s->tasks_label, right_x, tasks_y, right_width, section_height);
+    defer_move(s->tasks, right_x, tasks_y + section_stride, right_width,
+               std::max(100, content_bottom - tasks_y - section_stride));
   }
 
-  // Tighten gap above ACTIVITY to match SOURCE INSPECTOR spacing (collapse hidden progress bar).
   const bool progress_visible = IsWindowVisible(s->progress) != FALSE;
   const int status_y = split_y + 10;
-  if (progress_visible) {
-    defer_move(s->progress, margin, status_y, width - margin * 2, 8);
-    defer_move(s->activity_label, margin, status_y + 14, width - margin * 2, 24);
-    defer_move(s->log, margin, status_y + 40, width - margin * 2,
-               std::max(40, height - (status_y + 40) - margin));
-  } else {
-    defer_move(s->progress, margin, status_y, width - margin * 2, 0);
-    defer_move(s->activity_label, margin, status_y, width - margin * 2, 24);
-    defer_move(s->log, margin, status_y + 26, width - margin * 2,
-               std::max(40, height - (status_y + 26) - margin));
-  }
+  const int activity_y = status_y + (progress_visible ? 14 : 0);
+  defer_move(s->progress, margin, status_y, width - margin * 2, progress_visible ? 8 : 0);
+  defer_move(s->activity_label, margin, activity_y, width - margin * 2, section_height);
+  defer_move(s->log, margin, activity_y + section_stride, width - margin * 2,
+             std::max(40, height - activity_y - section_stride - margin));
   if (dwp) EndDeferWindowPos(dwp);
 
   if (s->edit_workbench) {
@@ -3766,8 +3770,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     apply_fonts(state);
     apply_theme(state);
     if (state->edit_workbench) {
-      state->edit_workbench->set_theme(state->dark, state->background_color,
-          state->surface_color, state->text_color, state->muted_text_color, state->font);
       if (state->preview_enabled) {
         state->edit_workbench->set_params(
             state->luma_mode, state->luma_target_nits, state->luma_multiplier,
@@ -4376,8 +4378,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           state->preview_enabled = !state->preview_enabled;
           if (state->preview_enabled) {
             if (state->edit_workbench) {
-              state->edit_workbench->set_theme(state->dark, state->background_color,
-                  state->surface_color, state->text_color, state->muted_text_color, state->font);
               state->edit_workbench->set_params(
                   state->luma_mode, state->luma_target_nits, state->luma_multiplier,
                   state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);

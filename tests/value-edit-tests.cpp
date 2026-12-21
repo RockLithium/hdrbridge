@@ -23,6 +23,66 @@ int main() {
   HWND root = FindWindowExW(parent, nullptr, L"HDRBridgeEditRoot", nullptr);
   HWND edit = FindWindowExW(root, nullptr, L"EDIT", nullptr);
   CHECK(root && edit);
+  namespace ui = hdrbridge::desktop::i18n;
+  const auto latin = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+  const auto cjk = static_cast<HFONT>(GetStockObject(SYSTEM_FONT));
+  auto language = [&](bool chinese) {
+    ui::chinese = chinese;
+    ui::refresh();
+    panel.set_fonts(latin, cjk);
+    panel.set_bounds(0, 0, 900, 600, 96);
+  };
+  HWND zoom = FindWindowExW(root, nullptr, WC_COMBOBOXW, nullptr);
+  CHECK(zoom);
+  language(true);
+  for (auto text : {L"预览", L"目标峰值", L"亮度倍数", L"中灰跟随", L"色彩增强", L"相框"}) {
+    HWND label = FindWindowExW(root, nullptr, nullptr, text);
+    CHECK(label && SendMessageW(label, WM_GETFONT, 0, 0) == reinterpret_cast<LRESULT>(cjk));
+  }
+  wchar_t fit[64]{};
+  CHECK(SendMessageW(zoom, CB_GETLBTEXT, 0, reinterpret_cast<LPARAM>(fit)) > 0);
+  CHECK(std::wstring(fit) == L"适应");
+  GetWindowTextW(zoom, fit, 64);
+  CHECK(std::wstring(fit).starts_with(L"适应"));
+  language(false);
+  CHECK(FindWindowExW(root, nullptr, L"BUTTON", L"Frame"));
+  CHECK(SendMessageW(zoom, CB_GETLBTEXT, 0, reinterpret_cast<LPARAM>(fit)) > 0);
+  CHECK(std::wstring(fit) == L"Fit" && updates == 0);
+  HWND frame = FindWindowExW(root, nullptr, L"BUTTON", L"Frame");
+  HWND number = FindWindowExW(root, nullptr, L"STATIC", L"358 nit");
+  CHECK(frame && number);
+  HDC dc = CreateCompatibleDC(nullptr);
+  HBITMAP bitmap = CreateBitmap(80, 26, 1, 32, nullptr);
+  HGDIOBJ previous = SelectObject(dc, bitmap);
+  auto face = [&](UINT state) {
+    DRAWITEMSTRUCT draw{ODT_BUTTON, static_cast<UINT>(GetDlgCtrlID(frame)), 0,
+                        ODA_DRAWENTIRE, state, frame, dc, {0, 0, 80, 26}, 0};
+    SendMessageW(root, WM_DRAWITEM, draw.CtlID, reinterpret_cast<LPARAM>(&draw));
+    return GetPixel(dc, 4, 4);
+  };
+  for (bool dark : {false, true}) {
+    panel.set_theme(dark, 0, dark ? RGB(35,39,45) : RGB(255,255,255), 0, 0);
+    const auto normal = face(0);
+    SendMessageW(frame, WM_MOUSEMOVE, 0, MAKELPARAM(4, 4));
+    const auto hover = face(0);
+    const auto pressed = face(ODS_SELECTED);
+    CHECK(hover != normal && pressed != hover && pressed != normal);
+    CHECK(face(ODS_DISABLED) == normal);
+    SendMessageW(frame, WM_MOUSELEAVE, 0, 0);
+    CHECK(face(0) == normal);
+    auto number_brush = [&] {
+      return SendMessageW(root, WM_CTLCOLORSTATIC, reinterpret_cast<WPARAM>(dc),
+                          reinterpret_cast<LPARAM>(number));
+    };
+    const auto idle = number_brush();
+    SendMessageW(number, WM_MOUSEMOVE, 0, MAKELPARAM(4, 4));
+    CHECK(number_brush() != idle);
+    SendMessageW(number, WM_MOUSELEAVE, 0, 0);
+    CHECK(number_brush() == idle);
+  }
+  SelectObject(dc, previous);
+  DeleteObject(bitmap);
+  DeleteDC(dc);
   auto open = [&](const wchar_t* text) {
     HWND label = FindWindowExW(root, nullptr, L"STATIC", text);
     if (!label) return false;
@@ -85,7 +145,17 @@ int main() {
   type(L"12000");
   key(VK_RETURN);
   CHECK(updates == 8 && panel.eff_target() == 10000);
+  for (auto text : {L"0.05", L"0.20", L"0.50", L"0.80", L"0.95"}) {
+    HWND preset = FindWindowExW(root, nullptr, L"BUTTON", text);
+    CHECK(preset && (GetWindowLongPtrW(preset, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW);
+    SendMessageW(preset, BM_CLICK, 0, 0);
+    CHECK(panel.midtone_follow() == std::stod(text));
+  }
+  panel.set_params("mult", 1000, .5, .5, .1, false);
+  language(true);
+  CHECK(FindWindowExW(root, nullptr, L"STATIC", L"增强仅限提亮"));
   panel.set_extraction(true, "identity", false);
+  CHECK(FindWindowExW(root, nullptr, L"STATIC", L"提取 Gain Map"));
   CHECK(!open(L"0.50"));
   DestroyWindow(parent);
   return 0;

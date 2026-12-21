@@ -13,6 +13,7 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <uxtheme.h>
+#include <vsstyle.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <wrl/client.h>
@@ -124,11 +125,12 @@ class EditWorkbench {
     if (!root_) return false;
 
     auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
-      const std::wstring rendered = text ? i18n::render(text) : std::wstring();
-      return CreateWindowExW(0, cls, rendered.c_str(), WS_CHILD | WS_VISIBLE | style,
+      HWND control = CreateWindowExW(0, cls, L"", WS_CHILD | WS_VISIBLE | style,
                              0, 0, 10, 10, root_,
                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
                              GetModuleHandleW(nullptr), nullptr);
+      i18n::set_text(control, text);
+      return control;
     };
 
     toggle_left_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdToggleLeft);
@@ -150,8 +152,7 @@ class EditWorkbench {
 
     zoom_combo_ = mk(WC_COMBOBOXW, L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, kIdZoomCombo);
     for (const wchar_t* item : {HB_UI("Fit"), L"25%", L"50%", L"100%", L"200%", L"400%"}) {
-      const std::wstring rendered = i18n::render(item);
-      SendMessageW(zoom_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(rendered.c_str()));
+      i18n::send(zoom_combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
     }
     SendMessageW(zoom_combo_, CB_SETCURSEL, 0, 0);
     SetWindowSubclass(zoom_combo_, zoom_combo_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
@@ -185,7 +186,7 @@ class EditWorkbench {
     readout_bias_ = mk(L"STATIC", L"0.50", SS_LEFT | SS_CENTERIMAGE | SS_NOTIFY, 0);
     for (int i = 0; i < 5; ++i) {
       static const wchar_t* kLabels[5] = {L"0.05", L"0.20", L"0.50", L"0.80", L"0.95"};
-      presets_[i] = mk(L"BUTTON", kLabels[i], BS_PUSHBUTTON, kIdPresetBase + i);
+      presets_[i] = mk(L"BUTTON", kLabels[i], BS_OWNERDRAW, kIdPresetBase + i);
     }
 
     lbl_color_ = mk(L"STATIC", HB_UI("Color Boost"), SS_LEFT | SS_CENTERIMAGE, 0);
@@ -196,6 +197,9 @@ class EditWorkbench {
     SetWindowSubclass(value_edit_, value_edit_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
     eye_color_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdEyeColor);
     SetWindowSubclass(eye_color_, eye_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
+
+    for (HWND control : feedback_controls())
+      SetWindowSubclass(control, feedback_subclass, 1, reinterpret_cast<DWORD_PTR>(this));
 
     st_nits_.on_change = [this](double v) {
       mode_ = "nits"; target_nits_ = v; mult_ = ref_peak() > 0.0 ? std::clamp(v / ref_peak(), 0.0, 50.0) : 1.0;
@@ -234,6 +238,8 @@ class EditWorkbench {
   }
 
   ~EditWorkbench() {
+    for (HWND control : feedback_controls())
+      if (control) RemoveWindowSubclass(control, feedback_subclass, 1);
     if (value_edit_) RemoveWindowSubclass(value_edit_, value_edit_subclass, 1);
     if (zoom_edit_) RemoveWindowSubclass(zoom_edit_, zoom_edit_subclass, 1);
     if (zoom_combo_) RemoveWindowSubclass(zoom_combo_, zoom_combo_subclass, 1);
@@ -244,19 +250,24 @@ class EditWorkbench {
     if (gdip_token_) Gdiplus::GdiplusShutdown(gdip_token_);
   }
 
-  void set_theme(bool dark, COLORREF bg, COLORREF surf, COLORREF fg, COLORREF muted, HFONT font) {
-    dark_ = dark; bg_ = bg; surf_ = surf; fg_ = fg; muted_ = muted; font_ = font;
+  void set_fonts(HFONT font, HFONT cjk) {
+    font_ = font;
+    label_font_ = i18n::chinese && cjk ? cjk : font;
+    for (HWND h : {header_label_, frame_btn_, zoom_combo_, zoom_edit_,
+                   lbl_nits_, lbl_mult_, lbl_bias_, lbl_color_}) {
+      if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(label_font_), TRUE);
+    }
+    sync_controls();
+    if (!zoom_edit_dirty_) sync_zoom_combo();
+  }
+
+  void set_theme(bool dark, COLORREF bg, COLORREF surf, COLORREF fg, COLORREF muted) {
+    dark_ = dark; bg_ = bg; surf_ = surf; fg_ = fg; muted_ = muted;
     if (bg_brush_) DeleteObject(bg_brush_);
     if (surface_brush_) DeleteObject(surface_brush_);
     bg_brush_ = CreateSolidBrush(bg_);
     surface_brush_ = CreateSolidBrush(surf_);
     for (auto* st : {&st_nits_, &st_mult_, &st_bias_, &st_color_}) { st->dark = dark; st->bg = bg; }
-    for (HWND h : {header_label_, readout_top_, frame_btn_, zoom_combo_, value_edit_,
-                   lbl_nits_, readout_nits_, lbl_mult_, readout_mult_,
-                   lbl_bias_, readout_bias_, lbl_color_, readout_color_,
-                   presets_[0], presets_[1], presets_[2], presets_[3], presets_[4]}) {
-      if (h && font_) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
-    }
     if (zoom_combo_) {
       SetWindowTheme(zoom_combo_, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
       InvalidateRect(zoom_combo_, nullptr, TRUE);
@@ -326,7 +337,7 @@ class EditWorkbench {
     layout(std::max(100, w), std::max(100, h));
     resize_swapchain();
     clamp_pan();
-    sync_zoom_combo();
+    if (!zoom_edit_dirty_) sync_zoom_combo();
     render();
   }
 
@@ -499,7 +510,9 @@ class EditWorkbench {
     const int canvas_h = std::max(MulDiv(120, d, 96), h - hdr_h - bar_h - panel_h - MulDiv(8, d, 96));
 
     MoveWindow(toggle_left_btn_, 0, 0, btn_s, btn_s, TRUE);
-    MoveWindow(header_label_, btn_s + MulDiv(6, d, 96), 0, MulDiv(68, d, 96), btn_s, TRUE);
+    constexpr int title_height = 26;
+    MoveWindow(header_label_, btn_s + MulDiv(6, d, 96), (btn_s - title_height) / 2,
+               MulDiv(68, d, 96), title_height, TRUE);
     MoveWindow(toggle_right_btn_, w - btn_s, 0, btn_s, btn_s, TRUE);
     MoveWindow(reset_btn_, w - btn_s * 2 - MulDiv(4, d, 96), 0, btn_s, btn_s, TRUE);
     MoveWindow(hist_btn_, w - btn_s * 3 - MulDiv(8, d, 96), 0, btn_s, btn_s, TRUE);
@@ -536,7 +549,7 @@ class EditWorkbench {
       const int gap = MulDiv(4, d, 96);
       const int lbl_w = MulDiv(94, d, 96);
       const int eye_w = MulDiv(28, d, 96);
-      const int val_w = MulDiv(80, d, 96);
+      const int val_w = MulDiv(64, d, 96);
       const int eye_x = left_w - eye_w;
       const int val_x = eye_x - gap - val_w;
       const int sx = lbl_w + gap;
@@ -590,6 +603,7 @@ class EditWorkbench {
 
   void sync_controls() {
     const bool editable = img_w_ && img_h_ && !extracting_;
+    if (!editable && readout_slider(hover_)) set_hover(nullptr);
     for (HWND control : {frame_btn_, sl_nits_, sl_mult_, sl_bias_, sl_color_,
                          reset_btn_, eye_lift_, eye_color_})
       if (control) EnableWindow(control, editable);
@@ -619,7 +633,12 @@ class EditWorkbench {
     };
     const auto source = is_sdr_ ? L"SDR" : sparse_highlights_ ? L"Max" : L"P99.95";
     swprintf_s(buf, L"%s %s → %s nit (%.2f×)", source, nit_text(ref).c_str(), nit_text(tgt).c_str(), m);
-    set_text_if_changed(readout_top_, !img_w_ ? L"" : extracting_ ? L"Extract Gain Map" : buf);
+    const bool extraction_label = img_w_ && extracting_;
+    const HFONT top_font = extraction_label ? label_font_ : font_;
+    if (top_font && SendMessageW(readout_top_, WM_GETFONT, 0, 0) != reinterpret_cast<LRESULT>(top_font))
+      SendMessageW(readout_top_, WM_SETFONT, reinterpret_cast<WPARAM>(top_font), TRUE);
+    set_text_if_changed(readout_top_, !img_w_ ? L"" : extracting_
+        ? i18n::render(HB_UI("Extract Gain Map")).c_str() : buf);
     std::wstring nt = nit_text(tgt) + L" nit";
     if (tgt > st_nits_.max_v) nt += L"↑";
     set_text_if_changed(readout_nits_, nt.c_str());
@@ -629,8 +648,9 @@ class EditWorkbench {
     set_text_if_changed(readout_bias_, buf);
     swprintf_s(buf, L"%d%%", static_cast<int>(std::llround(color_boost_ * 100.0)));
     set_text_if_changed(readout_color_, buf);
-    set_text_if_changed(lbl_color_, i18n::render(editable && color_boost_ > 0.0 && tgt <= ref
-        ? HB_UI("Boost (↑ only)") : HB_UI("Color Boost")).c_str());
+    const auto color_title = editable && color_boost_ > 0.0 && tgt <= ref
+        ? HB_UI("Boost (↑ only)") : HB_UI("Color Boost");
+    if (i18n::captions[lbl_color_] != color_title) i18n::set_text(lbl_color_, color_title);
   }
 
   void flush_notify(bool force = false) {
@@ -1904,6 +1924,44 @@ class EditWorkbench {
     return DefSubclassProc(ctl, msg, wp, lp);
   }
 
+  std::array<HWND, 18> feedback_controls() const {
+    return {toggle_left_btn_, toggle_right_btn_, sliders_toggle_btn_, fullscreen_btn_,
+            frame_btn_, hist_btn_, reset_btn_, eye_lift_, eye_color_,
+            presets_[0], presets_[1], presets_[2], presets_[3], presets_[4],
+            readout_nits_, readout_mult_, readout_bias_, readout_color_};
+  }
+
+  void set_hover(HWND control) {
+    if (hover_ == control) return;
+    if (hover_) InvalidateRect(hover_, nullptr, FALSE);
+    hover_ = control;
+    if (hover_) InvalidateRect(hover_, nullptr, FALSE);
+  }
+
+  static LRESULT CALLBACK feedback_subclass(HWND ctl, UINT msg, WPARAM wp, LPARAM lp,
+                                            UINT_PTR, DWORD_PTR data) {
+    auto* self = reinterpret_cast<EditWorkbench*>(data);
+    if (msg == WM_MOUSEMOVE && self->hover_ != ctl && IsWindowEnabled(ctl)) {
+      RECT rect{};
+      GetClientRect(ctl, &rect);
+      if (PtInRect(&rect, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}) &&
+          (!self->readout_slider(ctl) || (self->img_w_ && self->img_h_ && !self->extracting_))) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, ctl, 0};
+        if (TrackMouseEvent(&track)) self->set_hover(ctl);
+      }
+    } else if (self->hover_ == ctl && (msg == WM_MOUSELEAVE || msg == WM_CANCELMODE ||
+               (msg == WM_ENABLE && !wp) || (msg == WM_SHOWWINDOW && !wp))) {
+      self->set_hover(nullptr);
+    }
+    return DefSubclassProc(ctl, msg, wp, lp);
+  }
+
+  HBRUSH feedback_brush(HDC dc, bool pressed) const {
+    SetDCBrushColor(dc, dark_ ? (pressed ? RGB(65, 73, 84) : RGB(49, 55, 64))
+                              : (pressed ? RGB(211, 220, 230) : RGB(231, 236, 242)));
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+  }
+
   static LRESULT CALLBACK eye_subclass(HWND ctl, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto* self = reinterpret_cast<EditWorkbench*>(data);
     if (self) {
@@ -1955,6 +2013,9 @@ class EditWorkbench {
       case WM_CTLCOLORSTATIC: {
         HDC dc = reinterpret_cast<HDC>(wp);
         SetBkMode(dc, TRANSPARENT); SetTextColor(dc, self->fg_);
+        const HWND control = reinterpret_cast<HWND>(lp);
+        if (control == self->hover_ && self->readout_slider(control))
+          return reinterpret_cast<LRESULT>(self->feedback_brush(dc, false));
         return reinterpret_cast<LRESULT>(self->bg_brush_);
       }
       case WM_CTLCOLOREDIT:
@@ -1968,18 +2029,40 @@ class EditWorkbench {
         const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         if (!di) break;
         HDC dc = di->hDC;
-        FillRect(dc, &di->rcItem, self->surface_brush_ ? self->surface_brush_ : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+        const bool disabled = (di->itemState & ODS_DISABLED) != 0;
+        const bool hot = !disabled && self->hover_ == di->hwndItem;
+        // Eye buttons capture the mouse themselves for hold-to-compare.
+        const bool pressed = !disabled && ((di->itemState & ODS_SELECTED) ||
+            (di->CtlID == kIdEyeLift && self->bypass_lift_) ||
+            (di->CtlID == kIdEyeColor && self->bypass_color_));
+        HBRUSH face = self->surface_brush_ ? self->surface_brush_ : GetSysColorBrush(COLOR_BTNFACE);
+        if (hot || pressed) face = self->feedback_brush(dc, pressed);
+        FillRect(dc, &di->rcItem, face);
         HPEN bp = CreatePen(PS_SOLID, 1, self->dark_ ? RGB(70, 76, 86) : RGB(200, 206, 214));
         HGDIOBJ op = SelectObject(dc, bp), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
         Rectangle(dc, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom);
         SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(bp);
-        if (di->CtlID == kIdFrameBtn) {
-          const bool disabled = (di->itemState & ODS_DISABLED) != 0;
+        const bool preset = di->CtlID >= kIdPresetBase && di->CtlID < kIdPresetBase + 5;
+        if (preset || di->CtlID == kIdFrameBtn) {
+          if (preset) {
+            // Keep the native fill, clipping out the theme's bright outer rim.
+            if (HTHEME theme = OpenThemeData(di->hwndItem, L"BUTTON")) {
+              RECT inside = di->rcItem;
+              InflateRect(&inside, -1, -1);
+              RECT bounds = di->rcItem;
+              const int bleed = MulDiv(3, self->dpi_, 96);
+              InflateRect(&bounds, bleed, bleed);
+              const int state = disabled ? PBS_DISABLED : pressed ? PBS_PRESSED : hot ? PBS_HOT : PBS_NORMAL;
+              DrawThemeBackground(theme, dc, BP_PUSHBUTTON, state, &bounds, &inside);
+              CloseThemeData(theme);
+            }
+          }
           const COLORREF text_col = disabled ? self->muted_
-              : (self->frame_on_ ? RGB(100, 180, 250) : self->fg_);
+              : (!preset && self->frame_on_ ? RGB(100, 180, 250) : self->fg_);
           wchar_t text[64]{};
           GetWindowTextW(di->hwndItem, text, 64);
-          HGDIOBJ of = self->font_ ? SelectObject(dc, self->font_) : nullptr;
+          HFONT font = preset ? self->font_ : self->label_font_;
+          HGDIOBJ of = font ? SelectObject(dc, font) : nullptr;
           SetBkMode(dc, TRANSPARENT);
           SetTextColor(dc, text_col);
           RECT tr = di->rcItem;
@@ -2073,7 +2156,7 @@ class EditWorkbench {
       case WM_SIZE:
         self->resize_swapchain();
         self->clamp_pan();
-        self->sync_zoom_combo();
+        if (!self->zoom_edit_dirty_) self->sync_zoom_combo();
         self->render();
         return 0;
       case WM_MOUSEWHEEL: {
@@ -2176,6 +2259,7 @@ class EditWorkbench {
   HWND toggle_left_btn_ = nullptr, toggle_right_btn_ = nullptr, sliders_toggle_btn_ = nullptr;
   HWND header_label_ = nullptr, readout_top_ = nullptr, frame_btn_ = nullptr, hist_btn_ = nullptr, reset_btn_ = nullptr;
   HWND zoom_combo_ = nullptr, zoom_edit_ = nullptr, fullscreen_btn_ = nullptr;
+  HWND hover_ = nullptr;
   HWND value_edit_ = nullptr, editing_readout_ = nullptr;
   HWND lbl_nits_ = nullptr, sl_nits_ = nullptr, readout_nits_ = nullptr, eye_lift_ = nullptr;
   HWND lbl_mult_ = nullptr, sl_mult_ = nullptr, readout_mult_ = nullptr;
@@ -2184,7 +2268,7 @@ class EditWorkbench {
   FlatSliderState st_nits_{kNitsScale}, st_mult_{kMultiplierScale};
   FlatSliderState st_bias_{kMidtoneScale}, st_color_{kBoostScale};
   HBRUSH bg_brush_ = nullptr, surface_brush_ = nullptr;
-  HFONT font_ = nullptr;
+  HFONT font_ = nullptr, label_font_ = nullptr;
   ULONG_PTR gdip_token_ = 0;
   bool dark_ = false;
   COLORREF bg_ = RGB(244, 246, 248), surf_ = RGB(255, 255, 255), fg_ = RGB(28, 35, 43), muted_ = RGB(92, 104, 116);
