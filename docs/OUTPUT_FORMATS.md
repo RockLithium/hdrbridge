@@ -1,6 +1,6 @@
 # Output formats
 
-Compression controls affect encoding size and quality. Gamut and transfer settings determine the target color representation.
+Compression controls affect encoding size and quality. Gamut and transfer settings determine the target color representation. Without Photo Frame, only PNG and JPEG XR preserve alpha; other outputs composite straight alpha over black in linear light.
 
 ## Ultra HDR JPEG
 

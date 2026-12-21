@@ -1,3 +1,4 @@
+#include "test-directory.h"
 #include "../desktop/src/app_update.h"
 
 #include <filesystem>
@@ -100,7 +101,8 @@ int main(int argc, char** argv) {
   require(!parse_release_checksums(std::string(hash) + "  HDRBridge-v1.3.3-beta-Windows-x64-Setup.exe\n", &error),
           "reject prerelease fallback asset");
 
-  const auto temp = std::filesystem::temp_directory_path() / L"hdrbridge-update-test-installer.bin";
+  const UniqueTempDir dir("hdrbridge-update");
+  const auto temp = dir.path / "installer.bin";
   { std::ofstream f(temp, std::ios::binary | std::ios::trunc); f << "hello"; }
   constexpr std::string_view hello_sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
   require(verify_installer(temp, hello_sha, 5, &error), "verify correct staged-file SHA256 and size");
@@ -108,7 +110,6 @@ int main(int argc, char** argv) {
   require(!verify_installer(temp, std::string(64, '0'), 5, &error), "reject corrupted staged-file digest");
   { std::ofstream f(temp, std::ios::binary | std::ios::trunc); f << "hella"; }
   require(!verify_installer(temp, hello_sha, 5, &error), "detect staged-file corruption");
-  std::error_code ec; std::filesystem::remove(temp, ec);
 
   require(should_check_updates(1'000'000, 0, 0, false), "first launch checks immediately");
   require(!should_check_updates(1'030'000, 0, 1'000'000, true), "manual check enforces 1-minute cooldown");

@@ -43,7 +43,7 @@ Get-ChildItem -LiteralPath $crt -Filter "*.dll" | Copy-Item -Destination $Destin
 Copy-Item -LiteralPath (Join-Path $repo "LICENSE") -Destination (Join-Path $Destination "LICENSE.txt")
 Copy-Item -LiteralPath (Join-Path $repo "THIRD_PARTY_NOTICES.md") -Destination $Destination
 
-foreach ($package in "libheif", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
+foreach ($package in "libheif", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "giflib", "libwebp", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
     $copyright = Join-Path $repo "vcpkg_installed\x64-windows\share\$package\copyright"
     if (Test-Path -LiteralPath $copyright) {
         Copy-Item -LiteralPath $copyright -Destination (Join-Path $Destination "licenses\$package.txt")

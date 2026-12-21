@@ -1,3 +1,4 @@
+#include "test-directory.h"
 #include "codecs/hsp.h"
 #include "codecs/heif.h"
 #include "image/orientation.h"
@@ -285,7 +286,6 @@ bool contains_u16_le(const std::vector<uint8_t>& hay, uint16_t val) {
 
 int main() {
   try {
-    // 1. SPS VUI, cropping, orientation irot/imir, GPS, XMP, and MakerNote drop
     {
       SyntheticHspOptions opts;
       opts.coded_w = 6016;
@@ -345,7 +345,6 @@ int main() {
       heif_context_free(ctx);
     }
 
-    // 2. All orientations 1..8 roundtrip through irot/imir
     for (uint16_t orient = 1; orient <= 8; ++orient) {
       SyntheticHspOptions opts;
       opts.orientation = orient;
@@ -357,7 +356,6 @@ int main() {
               "orientation roundtrip mismatch for " + std::to_string(orient));
     }
 
-    // 2b. 4:2:2 and 4:4:4 chroma formats are accepted (with cropping)
     for (const auto& [chroma_idc, expected_chroma] :
          std::array<std::pair<uint8_t, std::string>, 2>{{{2, "4:2:2"}, {3, "4:4:4"}}}) {
       SyntheticHspOptions opts;
@@ -376,7 +374,6 @@ int main() {
               "cropped dimensions mismatch for " + expected_chroma);
     }
 
-    // 2c. Missing VUI falls back cleanly to HSP defaults in Inspector
     {
       SyntheticHspOptions opts;
       opts.primaries = 0;
@@ -396,7 +393,6 @@ int main() {
               "missing SPS VUI must report HSP default signaling rather than CICP / NCLX");
     }
 
-    // 2d. Corrupt EXIF directory pointer must mark Read error without failing inspection/build
     {
       auto bad_exif = make_synthetic_hsp({});
       bool corrupted = false;
@@ -422,7 +418,6 @@ int main() {
               "corrupt EXIF pointer must preserve image dimensions and pixel container build");
     }
 
-    // 3. Invalid XMP is ignored safely
     {
       SyntheticHspOptions opts;
       opts.xmp = "NOT_VALID_XML_PAYLOAD";
@@ -431,7 +426,6 @@ int main() {
       require(!info.xmp_present, "invalid XMP should be ignored");
     }
 
-    // 4. Security / bounds negative cases must throw
     auto expect_throw = [](const std::vector<uint8_t>& bad, const std::string& label) {
       bool threw = false;
       try {
@@ -485,9 +479,9 @@ int main() {
       require(threw_mono, "expected exception for monochrome 4:0:0 HSP stream");
     }
 
-    // Verify public hdrbridge::inspect() routes TIFF-headed HSP files to the HSP adapter (not TIFF).
     {
-      const auto tmp = std::filesystem::temp_directory_path() / "hdrbridge-hsp-sniff-test.hsp";
+      const UniqueTempDir temp("hdrbridge-hsp");
+      const auto tmp = temp.path / "sniff.hsp";
       const auto hsp_bytes = make_synthetic_hsp({});
       {
         std::ofstream out(tmp, std::ios::binary);
@@ -502,8 +496,6 @@ int main() {
         // Synthetic HSP has dummy HEVC bytes; passing the TIFF sniffer and failing in HSP/HEIF is expected.
         routed_to_hsp = std::string(e.what()).find("TIFF") == std::string::npos;
       }
-      std::error_code ignored;
-      std::filesystem::remove(tmp, ignored);
       require(routed_to_hsp, "public inspect() must route HSP (Compression=51176) away from TIFF");
     }
 

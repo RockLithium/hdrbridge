@@ -1,3 +1,4 @@
+#include "test-directory.h"
 #include "hdrbridge_core.h"
 #include "codecs/gainmap/heif.h"
 #include "codecs/gainmap/extract_support.h"
@@ -15,8 +16,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -30,11 +29,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -47,31 +41,6 @@ using hdrbridge::gainmap::detail::parse_iso_gain_map_metadata;
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
 }
-
-struct UniqueTempDir {
-  std::filesystem::path path;
-  explicit UniqueTempDir(const char* prefix) {
-    static std::atomic<uint64_t> seq{0};
-    const uint64_t tick = static_cast<uint64_t>(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    const uint64_t n = seq.fetch_add(1u, std::memory_order_relaxed);
-#ifdef _WIN32
-    const unsigned long pid = static_cast<unsigned long>(_getpid());
-#else
-    const unsigned long pid = static_cast<unsigned long>(getpid());
-#endif
-    path = std::filesystem::temp_directory_path() /
-        (std::string(prefix) + "-" + std::to_string(pid) + "-" +
-         std::to_string(tick) + "-" + std::to_string(n));
-    std::filesystem::create_directories(path);
-  }
-  ~UniqueTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-  UniqueTempDir(const UniqueTempDir&) = delete;
-  UniqueTempDir& operator=(const UniqueTempDir&) = delete;
-};
 
 void write_be16(std::vector<uint8_t>& out, size_t pos, uint16_t val) {
   out[pos] = static_cast<uint8_t>(val >> 8);
@@ -913,8 +882,8 @@ void test_heif_base_icc_validation() {
     fixture.base_icc = build_bt709_icc_with_optional_cicp(
         test.gamma, test.cicp_transfer, test.strip_trc);
     write_tmap_fixture(path, fixture);
-    const auto info = hdrbridge::gainmap::inspect_heif_gainmap(path);
-    require(info.asset_kind == "gain-map-hdr" && info.gain_map_present,
+    const auto inspected = hdrbridge::gainmap::inspect_heif_gainmap(path);
+    require(inspected.asset_kind == "gain-map-hdr" && inspected.gain_map_present,
             name + ": HEIF adapter rejected the gain map");
     std::string error;
     try {
@@ -1696,9 +1665,9 @@ std::vector<uint8_t> encode_synthetic_8bit_heif(
     require(gain != nullptr, "allocate gain map");
     gain->image = avifImageCreate(16, 12, 8, *gm_format);
     require(gain->image != nullptr, "allocate gain image");
-    gain->image->matrixCoefficients = *gm_format == AVIF_PIXEL_FORMAT_YUV400
-        ? AVIF_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL
-        : AVIF_MATRIX_COEFFICIENTS_BT601;
+    gain->image->matrixCoefficients = static_cast<avifMatrixCoefficients>(
+        *gm_format == AVIF_PIXEL_FORMAT_YUV400 ? AVIF_MATRIX_COEFFICIENTS_CHROMA_DERIVED_NCL
+                                               : AVIF_MATRIX_COEFFICIENTS_BT601);
     gain->image->yuvRange = AVIF_RANGE_FULL;
     require_avif(avifImageAllocatePlanes(gain->image, AVIF_PLANES_YUV), "allocate gain YUV");
     for (uint32_t r = 0; r < 12u; ++r) {

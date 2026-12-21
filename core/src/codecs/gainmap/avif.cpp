@@ -191,6 +191,14 @@ SourceInfo source_info(const std::filesystem::path& path,
   return info;
 }
 
+// Match libavif's continuous sRGB curve for the base only. The rounded
+// IEC constants amplify near-black differences after P3 red/blue cancellation.
+static double avif_base_linear(double value) {
+  constexpr double a = 0.0550107189475866;
+  return value < 12.92 * 0.0030412825601275209 ? value / 12.92
+      : std::pow((value + a) / (1.0 + a), 2.4);
+}
+
 std::optional<double> independent_formula_check(const avifImage* base_image,
                                  const avifGainMap* gain,
                                  const avifRGBImage& official) {
@@ -245,7 +253,7 @@ std::optional<double> independent_formula_check(const avifImage* base_image,
             (fraction(gain->gainMapMax[channel]) - fraction(gain->gainMapMin[channel])) *
             std::pow(map_encoded, gamma > 0.0 ? 1.0 / gamma : 1.0);
         p3_linear[channel] =
-            (inverse_srgb(base_encoded) + fraction(gain->baseOffset[channel])) *
+            (avif_base_linear(base_encoded) + fraction(gain->baseOffset[channel])) *
                 std::exp2(encoded_log2 * weight) -
             fraction(gain->alternateOffset[channel]);
       }

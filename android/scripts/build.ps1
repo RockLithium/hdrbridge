@@ -45,9 +45,17 @@ $installedAomVersion = if (Test-Path -LiteralPath $aomSbom -PathType Leaf) {
   $installedAom = Get-Content -LiteralPath $aomSbom -Raw | ConvertFrom-Json
   ($installedAom.packages | Where-Object { $_.name -eq 'aom' }).versionInfo
 }
-if ($RebuildDependencies -or $installedAomVersion -ne $aomVersion -or
-    -not (Test-Path -LiteralPath (Join-Path $nativePrefix 'lib/libavif.a')) -or
-    -not (Test-Path -LiteralPath (Join-Path $nativePrefix 'lib/libexpat.a'))) {
+$requiredNativeFiles = @(
+  'lib/libavif.a', 'lib/libexpat.a',
+  'lib/libwebp.a', 'lib/libwebpdemux.a', 'lib/libsharpyuv.a',
+  'include/webp/decode.h', 'include/webp/demux.h', 'share/WebP/WebPConfig.cmake',
+  'lib/libgif.a', 'include/gif_lib.h'
+)
+$missingNativeFiles = $requiredNativeFiles | Where-Object {
+  -not (Test-Path -LiteralPath (Join-Path $nativePrefix $_) -PathType Leaf)
+}
+if ($RebuildDependencies -or $installedAomVersion -ne $aomVersion -or $missingNativeFiles) {
+  if ($missingNativeFiles) { Write-Host "Missing Android dependencies: $($missingNativeFiles -join ', ')" }
   $vcpkg = Join-Path $repo '.tools/vcpkg/vcpkg.exe'
   if (-not (Test-Path -LiteralPath $vcpkg)) {
     & (Join-Path $repo 'scripts/bootstrap-vcpkg-local.ps1')

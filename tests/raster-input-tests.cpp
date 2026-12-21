@@ -1,3 +1,4 @@
+#include "test-directory.h"
 #include "hdrbridge_core.h"
 #include "hdr_preview_tiles.h"
 
@@ -5,12 +6,16 @@
 #include <png.h>
 #include <tiffio.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -183,21 +188,114 @@ double nits(const hdrbridge::PreviewImage& preview, size_t pixel) {
 }  // namespace
 
 int main() {
-  const auto prefix = std::filesystem::temp_directory_path() / "hdrbridge-sdr-signal-regression";
-  std::vector<std::filesystem::path> paths;
-  const auto path_for = [&](std::string extension) {
-    auto path = prefix;
-    path += "-" + std::to_string(paths.size()) + extension;
-    paths.push_back(path);
-    return path;
-  };
-  const auto cleanup = [&] {
-    for (const auto& path : paths) {
-      std::error_code ignored;
-      std::filesystem::remove(path, ignored);
-    }
-  };
   try {
+    const UniqueTempDir temp("hdrbridge-raster");
+    unsigned index = 0;
+    const auto path_for = [&](const std::string& extension) {
+      return temp.path / (std::to_string(++index) + extension);
+    };
+    const auto write = [&](const char* ext, const std::vector<uint8_t>& bytes) {
+      const auto path = path_for(ext);
+      std::ofstream file(path, std::ios::binary);
+      file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+      file.close();
+      if (!file) throw std::runtime_error("Cannot write raster fixture");
+      return path;
+    };
+    const auto reject = [](const std::filesystem::path& path) {
+      try {
+        (void)hdrbridge::decode_preview(path);
+      } catch (const std::runtime_error&) {
+        return;
+      }
+      throw std::runtime_error("Accepted malformed " + path.filename().string());
+    };
+    const auto check_pair = [&](const char* ext, const std::vector<uint8_t>& bytes,
+                                const std::string& format, bool alpha) {
+      const auto path = write(ext, bytes);
+      const auto info = hdrbridge::inspect(path);
+      const auto preview = hdrbridge::decode_preview(path);
+      const auto& rgba = preview.rgba_fp16;
+      if (info.format != format || info.width != 2 || info.height != 1 || info.has_alpha != alpha ||
+          !preview.is_sdr || preview.width != 2 || preview.height != 1 || rgba.size() != 8 ||
+          rgba[3] != 0x3c00 || rgba[7] != (alpha ? 0 : 0x3c00))
+        throw std::runtime_error(format + " canvas or alpha mismatch");
+      const auto& lut = hdrbridge::preview::detail::half_to_float_lut();
+      for (size_t c = 0; c < 3; ++c) {
+        if (!(std::abs(lut[rgba[c]] * 80.0 - 203.0) < .2) ||
+            (!alpha && !(std::abs(lut[rgba[4 + c]] * 80.0) < .01)))
+          throw std::runtime_error(format + " first frame RGB mismatch");
+      }
+    };
+
+    // JXL swaps white and black. GIF and WebP replace white and transparency with red.
+    const std::vector<uint8_t> jxl{
+        255, 10, 0, 112, 65, 19, 0, 136, 9, 8, 0, 1, 0, 52, 0, 75,
+        24, 139, 21, 194, 73, 97, 94, 32, 0, 128, 120, 238, 8, 0, 5, 0,
+        52, 0, 75, 24, 139, 21, 194, 65, 224, 5, 2, 0, 0, 224, 1,
+    };
+    const std::vector<uint8_t> gif{
+        71, 73, 70, 56, 57, 97, 2, 0, 1, 0, 129, 0, 0, 0, 0, 0,
+        255, 255, 255, 0, 0, 0, 0, 0, 0, 33, 249, 4, 1, 10, 0, 0,
+        0, 44, 0, 0, 0, 0, 2, 0, 1, 0, 0, 8, 5, 0, 3, 0,
+        8, 8, 0, 33, 249, 4, 1, 10, 0, 1, 0, 44, 0, 0, 0, 0,
+        2, 0, 1, 0, 129, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 8, 5, 0, 1, 0, 8, 8, 0, 59,
+    };
+    const std::vector<uint8_t> webp{
+        82, 73, 70, 70, 134, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88,
+        10, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 65, 78,
+        73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65, 78, 77, 70,
+        42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        100, 0, 0, 2, 86, 80, 56, 76, 17, 0, 0, 0, 47, 0, 0, 0,
+        0, 7, 208, 255, 254, 247, 191, 255, 129, 136, 232, 127, 0, 0, 65, 78,
+        77, 70, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 100, 0, 0, 0, 86, 80, 56, 76, 15, 0, 0, 0, 47, 1,
+        0, 0, 0, 7, 16, 253, 143, 254, 7, 34, 162, 255, 1, 0,
+    };
+    const std::vector<uint8_t> bmp{
+        66, 77, 62, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0,
+        0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 32, 0, 0, 0,
+        0, 0, 8, 0, 0, 0, 196, 14, 0, 0, 196, 14, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0,
+    };
+    check_pair(".jxl", jxl, "JPEG XL", false);
+    check_pair(".gif", gif, "GIF", true);
+    check_pair(".webp", webp, "WebP", true);
+    check_pair(".bmp", bmp, "BMP", false);
+    reject(write(".gif", {gif.begin(), gif.begin() + 43}));
+    reject(write(".webp", {webp.begin(), webp.begin() + 76}));
+    reject(write(".bmp", {bmp.begin(), bmp.end() - 1}));
+
+    // The fourth byte is reserved in BI_RGB and alpha with an explicit mask.
+    auto masked = bmp;
+    masked.insert(masked.begin() + 54, {0,0,255,0, 0,255,0,0, 255,0,0,0, 0,0,0,255});
+    masked[2] = 78;
+    masked[10] = 70;
+    masked[14] = 56;
+    masked[30] = 3;
+    check_pair(".bmp", masked, "BMP", true);
+    masked[69] = 0;
+    masked[68] = 255;
+    reject(write(".bmp", masked));
+
+    auto indexed = bmp;
+    indexed[2] = 66;
+    indexed[10] = 62;
+    indexed[34] = 4;
+    indexed[46] = 2;
+    indexed[57] = 0;
+    std::swap_ranges(indexed.begin() + 54, indexed.begin() + 58, indexed.begin() + 58);
+    indexed.resize(66);
+    for (uint8_t bits : std::array<uint8_t, 3>{1, 4, 8}) {
+      indexed[28] = bits;
+      indexed[62] = static_cast<uint8_t>(1u << (8 - bits));
+      check_pair(".bmp", indexed, "BMP", false);
+      indexed[46] = 1;
+      reject(write(".bmp", indexed));
+      indexed[46] = 2;
+    }
+
     constexpr std::array signals{Signal::untagged, Signal::gamma, Signal::icc,
                                  Signal::cicp_over_icc, Signal::narrow_cicp};
     for (const auto signal : signals) {
@@ -228,7 +326,6 @@ int main() {
         throw std::runtime_error("linear matrix/TRC ICC profile must be identified as transfer 8 (Linear)");
       }
     }
-    // Resized preview must preserve straight alpha & un-premultiplied RGB.
     {
       const auto alpha_png = path_for(".png");
       write_sdr_png(alpha_png, Signal::untagged);
@@ -238,7 +335,6 @@ int main() {
         throw std::runtime_error("resized preview must preserve straight alpha instead of flattening to 1.0");
       }
     }
-    // MinIsWhite + AssocAlpha transparent pixel (alpha=0) must remain 0 nits, not inverted to white.
     {
       const auto mw_tiff = path_for(".tif");
       write_miniswhite_assoc_alpha_tiff(mw_tiff);
@@ -266,13 +362,7 @@ int main() {
     }
     const auto bad_cicp = path_for(".png");
     write_sdr_png(bad_cicp, Signal::invalid_cicp_matrix);
-    bool rejected = false;
-    try {
-      (void)hdrbridge::decode_preview(bad_cicp, 3);
-    } catch (const std::exception&) {
-      rejected = true;
-    }
-    if (!rejected) throw std::runtime_error("PNG cICP with non-RGB matrix must be rejected");
+    reject(bad_cicp);
     const auto tiff = path_for(".tif");
     write_linear_tiff(tiff);
     const auto preview = hdrbridge::decode_preview(tiff, 2);
@@ -280,10 +370,8 @@ int main() {
         std::abs(nits(preview, 0) - 101.5) > .2 || std::abs(nits(preview, 1) - 203.0) > .2) {
       throw std::runtime_error("untagged FP16 TIFF must be interpreted as linear light");
     }
-    cleanup();
     return 0;
   } catch (const std::exception& error) {
-    cleanup();
     std::cerr << error.what() << '\n';
     return 1;
   }

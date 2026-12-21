@@ -652,6 +652,9 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
       decoded.rgb.resize((size + sizeof(uint16_t) - 1u) / sizeof(uint16_t));
       if (JxlDecoderSetImageOutBuffer(decoder.get(), &format, decoded.rgb.data(), size) != JXL_DEC_SUCCESS) throw std::runtime_error("cannot set JPEG XL input buffer");
 #endif
+    } else if (status == JXL_DEC_FULL_IMAGE) {
+      // Keep the first displayed frame while still reading trailing metadata boxes.
+      JxlDecoderSkipFrames(decoder.get(), UINT32_MAX);
     } else if (status == JXL_DEC_SUCCESS) {
       metadata.finish_box();
       break;

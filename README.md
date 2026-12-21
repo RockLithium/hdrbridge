@@ -15,6 +15,8 @@ All platforms share the C++ core and support these principal HDR input families:
 - gain-map JPEG XL (`jhgm`);
 - FP16 scRGB JPEG XR.
 
+Windows and Android also accept SDR still images, including JPEG/JFIF, WebP, BMP and GIF. Animated WebP and GIF inputs use the first frame.
+
 ## Windows application
 
 Available outputs:
@@ -29,7 +31,7 @@ Available outputs:
 - RGB gain-map AVIF;
 - embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images.
 
-Optional Frame overlay (blurred border, camera logo and caption) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs. SDR images are also accepted on Windows and Android.
+Optional Frame overlay (blurred border, camera logo and caption) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs.
 
 See [output formats](docs/OUTPUT_FORMATS.md) for controls and defaults.
 

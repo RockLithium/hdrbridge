@@ -11,6 +11,7 @@ The triplet builds static, position-independent libraries for Android API 26 and
 | libjxl | JPEG XL |
 | libultrahdr + libjpeg-turbo | Ultra HDR and JPEG |
 | libpng + zlib | PNG |
+| libwebp + giflib | WebP and GIF input |
 | libtiff + liblzma | TIFF |
 | Little CMS | ICC interpretation and generation |
 | Expat | XMP parsing |

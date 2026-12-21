@@ -563,7 +563,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
       })";
     const char* fs=R"(#version 300 es
       precision highp float;
-      uniform sampler2D image0; uniform sampler2D image1; uniform sampler2D bgTex; uniform sampler2D overlayTex;
+      uniform highp sampler2D image0; uniform highp sampler2D image1; uniform sampler2D bgTex; uniform sampler2D overlayTex;
       uniform float lodBlend; uniform int mode; uniform float headroom; uniform float peak;
       uniform vec4 map0; // x=ref_peak_nits, y=target_nits, z=bias, w=color_boost
       uniform vec4 fbox; // ox_norm, oy_norm, w_norm, h_norm
@@ -654,25 +654,16 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           delta_pq = y_pq - x;
           y_out = pq_to_nits(y_pq);
         }
-        vec3 mapped = c20_nits * (y_out / y);
+        vec3 mapped = clamp(c20_nits * (y_out / y), 0.0, 10000.0);
         if (color_boost > 0.0 && delta_pq > 0.0) {
           vec3 ic = rgb2020_to_ictcp(mapped);
           float gain = 1.0 + color_boost * 4.0 * delta_pq;
           ic.y *= gain; ic.z *= gain;
-          vec3 exp_rgb = ictcp_to_rgb2020(ic);
-          float exp_y = dot(exp_rgb, vec3(0.2627, 0.6780, 0.0593));
-          if (exp_y > 1e-5) {
-            exp_rgb *= y_out / exp_y;
-            float min_c = min(exp_rgb.r, min(exp_rgb.g, exp_rgb.b));
-            if (min_c < 0.0) {
-              float t = clamp(y_out / max(y_out - min_c, 1e-5), 0.0, 1.0);
-              exp_rgb = mix(vec3(y_out), exp_rgb, t);
-            }
-            mapped = max(exp_rgb, 0.0);
-          }
+          vec3 exp_rgb = max(ictcp_to_rgb2020(ic), 0.0);
+          vec3 weights = vec3(0.2627, 0.6780, 0.0593);
+          float exp_y = dot(exp_rgb, weights);
+          if (exp_y > 0.0) mapped = min(exp_rgb * (dot(mapped, weights) / exp_y), 10000.0);
         }
-        float max_c = max(mapped.r, max(mapped.g, mapped.b));
-        if (max_c > 10000.0) mapped *= 10000.0 / max_c;
         return mapped;
       }
       vec3 frame_background(vec2 frameUV) {
@@ -695,8 +686,26 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           }
           return c20_nits;
       }
+      // A half-footprint spans at most one texel. Encode its overlap
+      // across the nearest texel boundary in a single bilinear tap.
+      vec2 areaTap(vec2 mid, vec2 span) {
+        vec2 edge = floor(mid + 0.5);
+        return edge - 0.5 + clamp((mid - edge) / span + 0.5, 0.0, 1.0);
+      }
+      vec4 areaSample(vec2 uv) {
+        vec2 sizePx = vec2(textureSize(image0, 0));
+        vec2 footprint = fwidth(uv) * sizePx;
+        if (max(footprint.x, footprint.y) <= 1.00001)
+          return textureLod(image0, uv, 0.0);
+        vec2 span = clamp(footprint, 1.0, 2.0) * 0.5;
+        vec2 lo = areaTap(uv * sizePx - span * 0.5, span) / sizePx;
+        vec2 hi = areaTap(uv * sizePx + span * 0.5, span) / sizePx;
+        return 0.25 * (textureLod(image0, lo, 0.0) + textureLod(image0, hi, 0.0)
+                     + textureLod(image0, vec2(lo.x, hi.y), 0.0)
+                     + textureLod(image0, vec2(hi.x, lo.y), 0.0));
+      }
       void main(){
-        vec4 s=texture(image0,uv0);
+        vec4 s=areaSample(uv0);
         if(lodBlend>0.) {
           s=mix(s,texture(image1,uv1),lodBlend);
         }

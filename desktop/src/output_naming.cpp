@@ -37,7 +37,7 @@ std::wstring extension_for_mode(const std::wstring& mode,
     if (gainmap_export_format == L"jpeg") return L".jpg";
     std::wstring ext = source.extension().wstring();
     std::transform(ext.begin(), ext.end(), ext.begin(), std::towlower);
-    if (ext == L".jpg" || ext == L".jpeg" || ext == L".jpe") return L".jpg";
+    if (ext == L".jpg" || ext == L".jpeg" || ext == L".jpe" || ext == L".jfif") return L".jpg";
     if (ext == L".jxl") return L".jxl";
     if (ext == L".tif" || ext == L".tiff") return L".tif";
     // HEIF/AVIF auxiliary payloads are not standalone files; preserve their

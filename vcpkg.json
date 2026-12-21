@@ -19,6 +19,8 @@
       ]
     },
     "libpng",
+    "libwebp",
+    "giflib",
     "expat",
     "tiff",
     "lcms",

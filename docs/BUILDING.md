@@ -73,6 +73,7 @@ The root `VERSION` supplies the CMake project versions, desktop label and file r
 | libjxl | JPEG XL |
 | libultrahdr + libjpeg-turbo | Ultra HDR and JPEG |
 | libpng + zlib | PNG |
+| libwebp + giflib | WebP and GIF input on Windows and Android |
 | libtiff + liblzma | TIFF |
 | Little CMS | ICC handling |
 | Expat | XMP parsing across Windows, Android and Web |

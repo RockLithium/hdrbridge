@@ -1,12 +1,11 @@
+#include "test-directory.h"
 #include "hdrbridge_core.h"
-#include "hdr_preview_tiles.h"
 #include "../core/src/codecs/gainmap/raster.h"
-#include <png.h>
+#include "png-fixture.h"
 #include <tiffio.h>
 #include <jpeglib.h>
 #include <algorithm>
 #include <cmath>
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -22,46 +21,23 @@ constexpr unsigned width = 64, height = 48;
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
 }
-void fixture(const std::filesystem::path& path, bool rotated = false, bool with_xmp = false) {
-  FILE* file = nullptr;
-  if (_wfopen_s(&file, path.c_str(), L"wb") || !file) throw std::runtime_error("fixture open failed");
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-  png_infop info = png ? png_create_info_struct(png) : nullptr;
-  if (!png || !info) throw std::runtime_error("fixture writer failed");
-  if (setjmp(png_jmpbuf(png))) throw std::runtime_error("fixture PNG failed");
-  png_init_io(png, file);
-  png_set_IHDR(png, info, width, height, 16, PNG_COLOR_TYPE_RGB,
-               PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-  png_write_info(png, info);
-  const png_byte cicp[]{9, 16, 0, 1};
-  png_write_chunk(png, reinterpret_cast<png_const_bytep>("cICP"), cicp, sizeof(cicp));
-  if (rotated) {
-    const png_byte exif[]{'I','I',42,0,8,0,0,0,1,0,0x12,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0};
-    png_write_chunk(png, reinterpret_cast<png_const_bytep>("eXIf"), exif, sizeof(exif));
-  }
-  if (with_xmp) {
-    static constexpr char kXmpPayload[] =
-        "XML:com.adobe.xmp\0\0\0\0\0"
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"
-        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>"
-        "</x:xmpmeta>";
-    png_write_chunk(png, reinterpret_cast<png_const_bytep>("iTXt"),
-                    reinterpret_cast<const png_byte*>(kXmpPayload),
-                    sizeof(kXmpPayload) - 1u);
-  }
-  std::vector<png_byte> row(width * 6u);
-  for (unsigned y = 0; y < height; ++y) {
-    for (unsigned x = 0; x < width; ++x) for (unsigned c = 0; c < 3; ++c) {
-      // 0.55..0.65 PQ: smooth and distinct channels, safely within P3.
-      const unsigned value = 36000u + x * 50u + y * 30u + c * 1800u;
-      const size_t offset = (x * 3u + c) * 2u;
-      row[offset] = static_cast<png_byte>(value >> 8);
-      row[offset + 1] = static_cast<png_byte>(value);
-    }
-    png_write_row(png, row.data());
-  }
-  png_write_end(png, info); png_destroy_write_struct(&png, &info); std::fclose(file);
+void fixture(const std::filesystem::path& path, bool rotated = false, bool with_xmp = false, bool saturated = false) {
+  PngFixture options;
+  if (rotated) options.exif = rotated_exif;
+  options.xmp = with_xmp;
+  // Rec.2020 PQ16 patches spanning P3 red, gamut boundaries and neutrals.
+  static constexpr unsigned patches[25][3] = {
+      {45949, 30897, 22284}, {47255, 28302, 0}, {48337, 33071, 24175}, {48698, 31782, 0}, {49271, 0, 0},
+      {41403, 48672, 32461}, {37905, 48843, 22679}, {31635, 48451, 27926}, {29910, 48102, 27150}, {0, 49271, 0},
+      {27965, 20307, 48484}, {28544, 20803, 49153}, {28224, 20529, 48784}, {22799, 31135, 49011}, {0, 0, 49271},
+      {49271, 49271, 49271}, {49271, 49271, 49271}, {49271, 49271, 49271}, {49271, 49271, 49271}, {49271, 49271, 49271},
+      {37234, 37234, 37234}, {37234, 37234, 37234}, {37234, 37234, 37234}, {37234, 37234, 37234}, {37234, 37234, 37234}};
+  write_png16(path, width, height, [=](unsigned x, unsigned y, unsigned c) {
+    return saturated ? patches[(y * 5 / height) * 5 + x * 5 / width][c]
+                     : 36000u + x * 50u + y * 30u + c * 1800u;
+  }, options);
 }
+
 double half(uint16_t bits) {
   const int sign = (bits & 0x8000) ? -1 : 1;
   const int exponent = (bits >> 10) & 31;
@@ -73,29 +49,10 @@ double half(uint16_t bits) {
 // Exercise every PQ code through the public decoder and the production FP16 path.
 void precision_regression(const std::filesystem::path& path) {
   constexpr unsigned side = 256;
-  FILE* file = nullptr;
-  require(!_wfopen_s(&file, path.c_str(), L"wb") && file, "precision fixture open");
-  png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-  png_infop info = png ? png_create_info_struct(png) : nullptr;
-  require(png && info, "precision fixture writer");
-  if (setjmp(png_jmpbuf(png))) throw std::runtime_error("precision fixture PNG failed");
-  png_init_io(png, file);
-  png_set_IHDR(png, info, side, side, 16, PNG_COLOR_TYPE_RGB,
-               PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-  png_write_info(png, info);
-  const png_byte cicp[]{9, 16, 0, 1};
-  png_write_chunk(png, reinterpret_cast<png_const_bytep>("cICP"), cicp, sizeof(cicp));
   auto code = [](unsigned i, unsigned c) { return (i * (c == 0 ? 1u : c == 1 ? 251u : 997u) + c * 12345u) & 65535u; };
-  std::vector<png_byte> row(side * 6u);
-  for (unsigned y = 0; y < side; ++y) {
-    for (unsigned x = 0; x < side; ++x) for (unsigned c = 0; c < 3; ++c) {
-      const unsigned v = code(y * side + x, c);
-      row[(x * 3u + c) * 2u] = static_cast<png_byte>(v >> 8);
-      row[(x * 3u + c) * 2u + 1u] = static_cast<png_byte>(v);
-    }
-    png_write_row(png, row.data());
-  }
-  png_write_end(png, info); png_destroy_write_struct(&png, &info); std::fclose(file);
+  write_png16(path, side, side, [=](unsigned x, unsigned y, unsigned c) {
+    return code(y * side + x, c);
+  });
   const auto preview = hdrbridge::decode_preview(path, side);
   require(preview.width == side && preview.height == side && preview.rgba_fp16.size() == side * side * 4u,
           "precision preview dimensions");
@@ -136,19 +93,9 @@ void precision_regression(const std::filesystem::path& path) {
   }
 
   // Fully transparent highlights must remain black when the preview is resized.
-  require(!_wfopen_s(&file, path.c_str(), L"wb") && file, "alpha fixture open");
-  png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-  info = png ? png_create_info_struct(png) : nullptr;
-  require(png && info, "alpha fixture writer");
-  if (setjmp(png_jmpbuf(png))) throw std::runtime_error("alpha fixture PNG failed");
-  png_init_io(png, file);
-  png_set_IHDR(png, info, 2, 2, 16, PNG_COLOR_TYPE_RGBA,
-               PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-  png_write_info(png, info);
-  png_write_chunk(png, reinterpret_cast<png_const_bytep>("cICP"), cicp, sizeof(cicp));
-  png_byte alpha_row[]{255,255, 255,255, 255,255, 0,0, 255,255, 255,255, 255,255, 0,0};
-  png_write_row(png, alpha_row); png_write_row(png, alpha_row);
-  png_write_end(png, info); png_destroy_write_struct(&png, &info); std::fclose(file);
+  write_png16(path, 2, 2, [](unsigned, unsigned, unsigned c) {
+    return c == 3 ? 0 : 65535;
+  }, {.alpha = true});
   const auto transparent = hdrbridge::decode_preview(path, 1);
   require(transparent.width == 1 && transparent.height == 1 &&
           transparent.rgba_fp16.size() == 4 &&
@@ -174,25 +121,30 @@ void compare_export(const std::filesystem::path& path, const std::string& format
   if (format == "png") {
     FILE* file = nullptr; require(!_wfopen_s(&file, path.c_str(), L"rb") && file, "PNG open");
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-    png_infop info = png_create_info_struct(png);
-    if (setjmp(png_jmpbuf(png))) throw std::runtime_error("PNG read failed");
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    require(info != nullptr, "PNG reader allocation failed");
+    std::vector<uint16_t> row(expected.width * channels);
+    if (setjmp(png_jmpbuf(png))) {
+      png_destroy_read_struct(&png, &info, nullptr);
+      std::fclose(file);
+      throw std::runtime_error("PNG read failed");
+    }
     png_init_io(png, file); png_read_info(png, info);
     require(png_get_image_width(png, info) == expected.width && png_get_image_height(png, info) == expected.height &&
             png_get_bit_depth(png, info) == 16 && png_get_channels(png, info) == channels, "PNG header mismatch");
     png_set_swap(png); png_read_update_info(png, info);
-    std::vector<uint16_t> row(expected.width * channels);
     for (uint32_t y = 0; y < expected.height; ++y) {
       png_read_row(png, reinterpret_cast<png_bytep>(row.data()), nullptr); compare(row.data(), y);
     }
     png_read_end(png, info); png_destroy_read_struct(&png, &info, nullptr); std::fclose(file);
   } else if (format == "tiff") {
     TIFF* tif = TIFFOpenW(path.c_str(), "r"); require(tif != nullptr, "TIFF open");
-    uint32_t width = 0, height = 0; uint16_t count = 0, bits = 0;
-    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &width); TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &height);
+    uint32_t tiff_width = 0, tiff_height = 0; uint16_t count = 0, bits = 0;
+    TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &tiff_width); TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &tiff_height);
     TIFFGetField(tif, TIFFTAG_SAMPLESPERPIXEL, &count); TIFFGetField(tif, TIFFTAG_BITSPERSAMPLE, &bits);
-    require(width == expected.width && height == expected.height && count == channels && bits == 16, "TIFF header mismatch");
-    std::vector<uint16_t> row(width * channels);
-    for (uint32_t y = 0; y < height; ++y) { require(TIFFReadScanline(tif, row.data(), y, 0) >= 0, "TIFF row failed"); compare(row.data(), y); }
+    require(tiff_width == expected.width && tiff_height == expected.height && count == channels && bits == 16, "TIFF header mismatch");
+    std::vector<uint16_t> row(tiff_width * channels);
+    for (uint32_t y = 0; y < tiff_height; ++y) { require(TIFFReadScanline(tif, row.data(), y, 0) >= 0, "TIFF row failed"); compare(row.data(), y); }
     TIFFClose(tif);
   } else {
     FILE* file = nullptr; require(!_wfopen_s(&file, path.c_str(), L"rb") && file, "JPEG open");
@@ -226,36 +178,11 @@ void compare_preview(const hdrbridge::PreviewImage& a, const hdrbridge::PreviewI
   std::cout << label << " preview RMSE " << rmse << '\n';
   if (rmse > limit) throw std::runtime_error(label + " preview RMSE " + std::to_string(rmse));
 }
-void preview_tile_boundaries() {
-  using hdrbridge::preview::split_texture_axis;
-  constexpr uint32_t limit = 16384;
-  for (const auto& [length, sizes] : std::vector<std::pair<uint32_t, std::vector<uint32_t>>>{
-           {16384, {16384}}, {16390, {8195, 8195}}, {32766, {16383, 16383}},
-           {32769, {10923, 10923, 10923}}, {32770, {10924, 10923, 10923}}}) {
-    const auto spans = split_texture_axis(length, limit);
-    require(spans.size() == sizes.size(), "preview tile count");
-    uint32_t offset = 0;
-    for (size_t i = 0; i < spans.size(); ++i) {
-      const auto& span = spans[i];
-      const uint32_t left_border = i > 0;
-      const uint32_t right_border = i + 1 < spans.size();
-      require(span.offset == offset && span.length == sizes[i] &&
-              span.sample_offset == offset - left_border &&
-              span.sample_length == span.length + left_border + right_border &&
-              span.sample_length <= limit, "preview tile or filtering border");
-      offset += span.length;
-    }
-    require(offset == length, "preview tiles cover each pixel");
-  }
-  require(hdrbridge::preview::texture_tiles(16390, 32770, limit).size() == 6,
-          "preview tile grid");
-}
 }
 int main() {
-  const auto dir = std::filesystem::temp_directory_path() / ("hdrbridge-roundtrip-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   try {
-    preview_tile_boundaries();
-    std::filesystem::create_directories(dir);
+    const UniqueTempDir temp("hdrbridge-roundtrip");
+    const auto& dir = temp.path;
     precision_regression(dir / "precision.png");
     const auto src = dir / "source.png";
     fixture(src);
@@ -314,6 +241,17 @@ int main() {
       hdrbridge::clear_input_cache();
       compare_preview(reference, hdrbridge::decode_preview(path, width), c.rmse, c.name);
     }
+    // Saturated P3 red leaves very little blue after conversion to Rec.2020.
+    fixture(dir / "red.png", false, false, true);
+    hdrbridge::ConversionOptions red;
+    red.mode = "avif-pq10"; red.output_gamut = "p3"; red.output_representation = "gainmap";
+    red.multi_channel_gainmap = true; red.gainmap_scale = 1;
+    hdrbridge::convert(dir / "red.png", dir / "red.avif", red);
+    hdrbridge::ConversionOptions png_out;
+    png_out.mode = "png-pq16";
+    const auto check = hdrbridge::convert(dir / "red.avif", dir / "red-out.png", png_out);
+    require(check.verification.input_gain_map_formula_checked && check.verification.passed,
+            "P3 full-resolution AVIF independent gain-map check");
     fixture(dir / "oriented.png", true, true);
     const auto oriented = hdrbridge::inspect(dir / "oriented.png");
     require(oriented.width == height && oriented.height == width, "EXIF orientation dimensions");
@@ -401,8 +339,9 @@ int main() {
         });
     require(completed.success && completed.verification.passed &&
             std::filesystem::exists(completed.output_path), "committed result reported failure");
-    std::filesystem::remove_all(dir); return 0;
+    return 0;
   } catch (const std::exception& e) {
-    std::cerr << e.what() << '\n'; std::error_code ignored; std::filesystem::remove_all(dir, ignored); return 1;
+    std::cerr << e.what() << '\n';
+    return 1;
   }
 }

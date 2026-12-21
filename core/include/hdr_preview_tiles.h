@@ -419,7 +419,8 @@ inline std::vector<MipLevel> build_2x_mip_levels(uint32_t width, uint32_t height
   return levels;
 }
 
-// Select adjacent 2x mip levels and linear-light LOD blend factor for standard trilinear filtering.
+// Area filtering covers up to two texels on the finer level. Cross-fade
+// only near the next level to keep zoom continuous without broadening every footprint.
 inline TrilinearSelection select_trilinear_levels(uint32_t base_width, uint32_t base_height,
                                                   float base_scale,
                                                   const std::vector<LevelExtent>& levels) {
@@ -447,6 +448,8 @@ inline TrilinearSelection select_trilinear_levels(uint32_t base_width, uint32_t 
       float blend = span > 1e-6
           ? static_cast<float>(std::clamp((target_lod - lod0) / span, 0.0, 1.0))
           : 0.0f;
+      blend = std::clamp((blend - 0.75f) * 4.0f, 0.0f, 1.0f);
+      blend = blend * blend * (3.0f - 2.0f * blend);
       if (blend <= 1e-5f) return {k0, k0, 0.0f};
       if (blend >= 1.0f - 1e-5f) return {i, i, 0.0f};
       return {k0, i, blend};

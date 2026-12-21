@@ -10,12 +10,15 @@ Inspector data is read from the source container. The canonical HDR working rast
 | Panasonic HSP | HSP container, HEVC bit depth/chroma, HEVC SPS VUI or HSP BT.2020 HLG default fallback, Exif/GPS, XMP and IFD0 Orientation |
 | HEIF/HEIC gain map | SDR base, auxiliary/`tmap` or trailing `jxrs` gain-map relationships, actual map channels, Exif/XMP, base ICC/NCLX, `tmap` color profile, `HAGC`/`lumi` reference white and gain-map metadata |
 | AVIF gain map | Base, map and `tmap` item relationships, Exif/XMP, base and alternate color signaling and ISO gain-map metadata |
-| JPEG / Ultra HDR / Adobe XMP / Apple JPEG | base SOF and MPF/gain-map JPEG independently; APP1 Exif/XMP, APP2 ICC, Orientation, Adobe gain-map XMP and ISO gain-map metadata |
+| JPEG / JFIF / Ultra HDR / Adobe XMP / Apple JPEG | base SOF and MPF/gain-map JPEG independently; APP1 Exif/XMP, APP2 ICC, Orientation, Adobe gain-map XMP and ISO gain-map metadata |
 | JPEG XL | integer or floating-point representation, native structured color or actual embedded ICC, Exif and `xml ` boxes for direct and gain-map inputs, codestream Orientation; native color is labeled `CICP equivalent` |
 | PNG | RGB/RGBA/Gray/Indexed (incl. narrow range, `tRNS`), validated cICP and iCCP as separate signals, resolved color, eXIf and XMP iTXt |
 | TIFF | sample format/bit depth, ICC interpretation, Orientation, XMP and camera Exif from the primary IFD and Exif IFD |
 | Direct HDR AVIF | AV1 bit depth/chroma, native NCLX CICP/range and embedded ICC as separate signals, resolved color and Exif/XMP items |
 | JPEG XR | exact pixel format (incl. RGB555/565, BGR101010, FP16, Float32), color-context and metadata-query status |
+| WebP | 8-bit RGB/RGBA (first frame if animated), ICCP, Exif/Orientation and XMP |
+| GIF | GIF87a/89a indexed (first frame if animated), transparency and `ICCRGBG1012` ICC |
+| BMP | 1/4/8/16/24/32-bit uncompressed or bitfields DIB, optional alpha mask and V5 embedded ICC |
 
 Exif, XMP, ICC and Orientation report `Present`, `Absent`, `Unsupported` or `Read error`. JPEG range is `Unknown` when there is no authoritative signal.
 

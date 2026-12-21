@@ -191,7 +191,7 @@ final class UiStrings {
     add("Apple HEIC gain map reconstructed to canonical high-precision HDR master", "已将 Apple HEIC Gain Map 重建为高精度 HDR 母版");
     add("Parsing HEIF/HEIC base/gain-map/tmap item graph and ISO metadata", "正在解析 HEIF/HEIC Base/Gain Map/tmap 结构与 ISO 元数据");
     add("ISO tmap HEIF/HEIC gain map reconstructed to canonical high-precision HDR master", "已将 ISO tmap HEIF/HEIC Gain Map 重建为高精度 HDR 母版");
-    add("Inspecting high-dynamic-range input", "正在检查 HDR 输入");
+    add("Inspecting input image", "正在检查输入图像");
     add("Parsing JPEG XL jhgm base, gain-map codestream, and ISO metadata", "正在解析 JPEG XL jhgm Base、Gain Map 码流与 ISO 元数据");
     add("JPEG XL jhgm reconstructed to canonical high-precision HDR master", "已将 JPEG XL jhgm 重建为高精度 HDR 母版");
     add("Parsing Apple JPEG base/MPF gain map and ISO metadata", "正在解析 Apple JPEG Base/MPF Gain Map 与 ISO 元数据");

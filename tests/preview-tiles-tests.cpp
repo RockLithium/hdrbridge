@@ -16,11 +16,37 @@ bool approx(float a, float b, float eps = 1e-2f) {
   return std::abs(a - b) <= eps;
 }
 
+void preview_tile_boundaries() {
+  using hdrbridge::preview::split_texture_axis;
+  constexpr uint32_t limit = 16384;
+  for (const auto& [length, sizes] : std::vector<std::pair<uint32_t, std::vector<uint32_t>>>{
+           {16384, {16384}}, {16390, {8195, 8195}}, {32766, {16383, 16383}},
+           {32769, {10923, 10923, 10923}}, {32770, {10924, 10923, 10923}}}) {
+    const auto spans = split_texture_axis(length, limit);
+    require(spans.size() == sizes.size(), "preview tile count");
+    uint32_t offset = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+      const auto& span = spans[i];
+      const uint32_t left_border = i > 0;
+      const uint32_t right_border = i + 1 < spans.size();
+      require(span.offset == offset && span.length == sizes[i] &&
+              span.sample_offset == offset - left_border &&
+              span.sample_length == span.length + left_border + right_border &&
+              span.sample_length <= limit, "preview tile or filtering border");
+      offset += span.length;
+    }
+    require(offset == length, "preview tiles cover each pixel");
+  }
+  require(hdrbridge::preview::texture_tiles(16390, 32770, limit).size() == 6,
+          "preview tile grid");
+}
+
 }  // namespace
 
 int main() {
   try {
     using namespace hdrbridge::preview;
+    preview_tile_boundaries();
 
     {
       constexpr uint16_t one = 0x3c00;
@@ -35,7 +61,6 @@ int main() {
       require(even.rgba_fp16 == mip.rgba_fp16, "even mip matches odd mip");
     }
 
-    // 1. Trilinear axis subdivision across non-coincident level boundaries
     {
       const auto spans0 = split_texture_axis(20u, 8u);
       const auto spans1 = split_texture_axis(10u, 8u);
@@ -56,7 +81,6 @@ int main() {
       require(single.size() == spans0.size(), "blend == 0 must not subdivide level0 tiles");
     }
 
-    // 2. FP16 LUT subnormals/Inf and fast 2x2 downsample
     const auto& lut = detail::half_to_float_lut();
     require(approx(lut[0x0001u], std::ldexp(1.0f, -24), 1e-12f) &&
             approx(lut[0x0002u], std::ldexp(1.0f, -23), 1e-12f) &&
@@ -74,7 +98,6 @@ int main() {
             approx(lut[fast_down.rgba_fp16[2]], -65504.0f / 4.0f, 32.0f),
             "2x2 subnormal/Inf fast-path mismatch");
 
-    // 3. Odd-sized uniform area-box 2x downsampling with negative scRGB and NaN resilience
     std::vector<uint16_t> odd_src(5u * 5u * 4u, 0u);
     for (uint32_t y = 0; y < 5u; ++y) {
       for (uint32_t x = 0; x < 5u; ++x) {
@@ -95,7 +118,6 @@ int main() {
             approx(lut[odd_down.rgba_fp16[33]], 0.5f, 2e-2f),
             "Odd area-box 2x downsample mismatch");
 
-    // 4. Multi-level 2x mip chain, cancellation, and standard trilinear LOD selection
     std::vector<uint16_t> base(1024u * 512u * 4u, detail::float_to_half(1.0f));
     const auto mips = build_2x_mip_levels(1024u, 512u, base, 64u);
     require(mips.size() == 4u && mips[0].width == 512u && mips[3].width == 64u &&
@@ -112,9 +134,10 @@ int main() {
     for (const TrilinearCase tc : {
              TrilinearCase{1.5f, 0u, 0u, 0.0f},
              TrilinearCase{1.0f, 0u, 0u, 0.0f},
-             TrilinearCase{0.70710678f, 0u, 1u, 0.5f},
+             TrilinearCase{0.70710678f, 0u, 0u, 0.0f},
              TrilinearCase{0.50f, 1u, 1u, 0.0f},
-             TrilinearCase{0.35355339f, 1u, 2u, 0.5f},
+             TrilinearCase{0.35355339f, 1u, 1u, 0.0f},
+             TrilinearCase{0.27262693f, 1u, 2u, 0.5f},
              TrilinearCase{0.25f, 2u, 2u, 0.0f},
              TrilinearCase{0.01f, 4u, 4u, 0.0f},
          }) {
@@ -123,13 +146,11 @@ int main() {
               approx(sel.blend, tc.blend, 1e-4f), "Trilinear LOD selection mismatch");
     }
 
-    // Fallback clamping when fewer mip levels exist (e.g. OOM fallback)
     const auto fb = select_trilinear_levels(
         16320u, 12240u, 0.10f, {{16320u, 12240u}, {8160u, 6120u}});
     require(fb.level0 == 1u && fb.level1 == 1u && fb.blend == 0.0f,
             "Trilinear selection must clamp cleanly to deepest uploaded level");
 
-    // 5. Straight-alpha weighted downsampling prevents transparent-edge color bleed
     {
       const uint16_t h10 = detail::float_to_half(10.0f);
       const uint16_t h1 = detail::float_to_half(1.0f);
@@ -154,7 +175,7 @@ int main() {
 
     const auto non2 = select_trilinear_levels(
         12485u, 16648u, 0.70710678f, {{12485u, 16648u}, {6243u, 8324u}, {3122u, 4162u}});
-    require(non2.level0 == 0u && non2.level1 == 1u && approx(non2.blend, 0.5f, 1e-3f),
+    require(non2.level0 == 0u && non2.level1 == 0u && approx(non2.blend, 0.0f, 1e-3f),
             "Non-power-of-two trilinear blend mismatch");
 
     return 0;

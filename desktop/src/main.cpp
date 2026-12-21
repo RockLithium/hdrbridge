@@ -2451,7 +2451,7 @@ void restore_queue_add_ui(AppState* state) {
     state->input.clear();
     state->output.clear();
     clear_preview(state);
-    ui::set_text(state->source_path, HB_UI("Drop or add supported HDR still images"));
+    ui::set_text(state->source_path, HB_UI("Drop or add supported still images"));
     set_inspector_text(state, HB_UI("SOURCE INSPECTOR\r\n\r\nNo image selected"), true);
     ui::set_text(state->output_path, HB_UI("No output yet"));
     set_rich_editable_text(state, state->base_name, L"");
@@ -3030,7 +3030,7 @@ void layout(AppState* s, int width, int height) {
 
 bool supported_source(const std::filesystem::path& path) {
   const auto extension = path.extension().wstring();
-  constexpr const wchar_t* extensions[] = {L".hif", L".heic", L".heif", L".hsp", L".avif", L".jxl", L".jxr", L".wdp", L".hdp", L".png", L".tif", L".tiff", L".jpg", L".jpeg", L".jpe"};
+  constexpr const wchar_t* extensions[] = {L".hif", L".heic", L".heif", L".hsp", L".avif", L".jxl", L".jxr", L".wdp", L".hdp", L".png", L".tif", L".tiff", L".jpg", L".jpeg", L".jpe", L".jfif", L".webp", L".bmp", L".gif"};
   return std::any_of(std::begin(extensions), std::end(extensions),
                      [&](const wchar_t* value) { return _wcsicmp(extension.c_str(), value) == 0; });
 }
@@ -3058,7 +3058,7 @@ void load_source(AppState* state, const std::filesystem::path& path) {
   ui::set_text(state->convert, HB_UI("Add to queue"));
   try {
     if (!supported_source(path)) {
-      throw std::runtime_error("Select a supported HDR HIF/HEIF, UHDR, PNG, TIFF, AVIF, JXL, JXR, or HSP asset.");
+      throw std::runtime_error("Select a supported image (AVIF, BMP, GIF, HEIF, HSP, JPEG, JPEG XL, JPEG XR, PNG, TIFF, or WebP).");
     }
     ui::set_text(state->status, HB_UI("Inspecting source…"));
     hdrbridge::SourceInfo info;
@@ -3179,11 +3179,14 @@ void choose_source(AppState* state) {
     return;
   }
   const COMDLG_FILTERSPEC canonical_filters[] = {
-      {HB_UI("All supported HDR images"), L"*.avif;*.heif;*.heic;*.hif;*.hsp;*.jpg;*.jpeg;*.jpe;*.jxl;*.jxr;*.wdp;*.hdp;*.png;*.tif;*.tiff"},
+      {HB_UI("All supported images"), L"*.avif;*.bmp;*.gif;*.webp;*.heif;*.heic;*.hif;*.hsp;*.jpg;*.jpeg;*.jpe;*.jfif;*.jxl;*.jxr;*.wdp;*.hdp;*.png;*.tif;*.tiff"},
       {L"AVIF (*.avif)", L"*.avif"},
+      {L"BMP (*.bmp)", L"*.bmp"},
+      {L"GIF (*.gif)", L"*.gif"},
+      {L"WebP (*.webp)", L"*.webp"},
       {L"HEIF (*.heif;*.heic;*.hif)", L"*.heif;*.heic;*.hif"},
       {L"Panasonic HLG Photo (*.hsp)", L"*.hsp"},
-      {L"JPEG (*.jpg;*.jpeg;*.jpe)", L"*.jpg;*.jpeg;*.jpe"},
+      {L"JPEG (*.jpg;*.jpeg;*.jpe;*.jfif)", L"*.jpg;*.jpeg;*.jpe;*.jfif"},
       {L"JPEG XL (*.jxl)", L"*.jxl"},
       {L"JPEG XR (*.jxr;*.wdp;*.hdp)", L"*.jxr;*.wdp;*.hdp"},
       {L"PNG (*.png)", L"*.png"},
@@ -3201,7 +3204,7 @@ void choose_source(AppState* state) {
     filters.push_back({filter_names[index].c_str(), canonical_filters[index].pszSpec});
   dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data());
   dialog->SetFileTypeIndex(1);
-  dialog->SetTitle(ui::render(HB_UI("Add HDR images")).c_str());
+  dialog->SetTitle(ui::render(HB_UI("Add images")).c_str());
   dialog->SetOkButtonLabel(ui::render(HB_UI("Add")).c_str());
   set_dialog_initial_folder(dialog, state->input.empty()
       ? state->selected_folder : state->input.parent_path());
@@ -3299,7 +3302,7 @@ void remove_selected_source(AppState* state) {
     state->editing_task = -1;
     state->input.clear();
     state->output.clear();
-    ui::set_text(state->source_path, HB_UI("Drop or add supported HDR still images"));
+    ui::set_text(state->source_path, HB_UI("Drop or add supported still images"));
     set_inspector_text(state, HB_UI("SOURCE INSPECTOR\r\n\r\nNo image selected"), true);
     ui::set_text(state->output_path, HB_UI("No output yet"));
     ui::set_text(state->status, HB_UI("Ready"));
@@ -3329,7 +3332,7 @@ void clear_sources(AppState* state) {
   clear_preview(state);
   hdrbridge::clear_input_cache();
   state->files_view.set_count(0);
-  ui::set_text(state->source_path, HB_UI("Drop or add supported HDR still images"));
+  ui::set_text(state->source_path, HB_UI("Drop or add supported still images"));
   set_inspector_text(state, HB_UI("SOURCE INSPECTOR\r\n\r\nNo image selected"), true);
   ui::set_text(state->output_path, HB_UI("No output yet"));
   ui::set_text(state->status, HB_UI("Ready"));
@@ -3665,7 +3668,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                                          BS_PUSHBUTTON | WS_TABSTOP, IDC_ACTIVITY_TOGGLE);
     owned->tasks_label = add_control(window, L"STATIC", HB_UI("TASKS"), SS_LEFT, IDC_TASKS_LABEL);
     owned->open = add_control(window, L"BUTTON", HB_UI("Add files"), BS_PUSHBUTTON, IDC_OPEN);
-    owned->source_path = add_control(window, L"STATIC", HB_UI("Drop or add supported HDR still images"), SS_LEFT | SS_PATHELLIPSIS, IDC_SOURCE_PATH);
+    owned->source_path = add_control(window, L"STATIC", HB_UI("Drop or add supported still images"), SS_LEFT | SS_PATHELLIPSIS, IDC_SOURCE_PATH);
     owned->queue = owned->files_view.create(window, IDC_QUEUE, true);
     owned->remove = add_control(window, L"BUTTON", HB_UI("Remove"), BS_PUSHBUTTON, IDC_REMOVE);
     owned->clear = add_control(window, L"BUTTON", HB_UI("Clear"), BS_PUSHBUTTON, IDC_CLEAR);

@@ -23,8 +23,8 @@ double luma_value(const std::string& flag, double minimum, double maximum) {
 
 void usage() {
   std::cerr << "HDR Bridge CLI\n"
-            << "  hdrbridge-cli inspect <HDR input>\n"
-            << "  hdrbridge-cli convert <HDR input> <output> [--mode=jxl-pq16|jxr-scrgb-fp16|ultrahdr|png-pq16|tiff-pq16|avif-pq10|gainmap-extract]\n"
+            << "  hdrbridge-cli inspect <input>\n"
+            << "  hdrbridge-cli convert <input> <output> [--mode=jxl-pq16|jxr-scrgb-fp16|ultrahdr|png-pq16|tiff-pq16|avif-pq10|gainmap-extract]\n"
             << "      [--gamut=rec2020|p3] [--transfer=pq|hlg] [--quality=1..100]\n"
             << "      [--representation=direct|gainmap] [--effort=1..10 (JPEG XL)] [--avif-speed=0..9]\n"
             << "      [--base-quality=0..100] [--gainmap-quality=0..100] [--gainmap-scale=1|2|4]\n"

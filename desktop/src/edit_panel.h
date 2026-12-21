@@ -824,19 +824,14 @@ class EditWorkbench {
           } else y_pq = clamp(x - (P - T), 0.0, 1.0);
           dp = y_pq - x; y_out = pq_to_nits(y_pq);
         }
-        float3 m = c20 * (y_out / y);
+        float3 m = clamp(c20 * (y_out / y), 0.0, 10000.0);
         if (boost > 0.0 && dp > 0.0) {
           float3 ic = to_ictcp(m); float g = 1.0 + boost * 4.0 * dp; ic.yz *= g;
-          float3 er = from_ictcp(ic); float ey = dot(er, float3(0.2627,0.6780,0.0593));
-          if (ey > 1e-5) {
-            er *= y_out / ey;
-            float mc = min(er.r, min(er.g, er.b));
-            if (mc < 0.0) er = lerp(float3(y_out,y_out,y_out), er, clamp(y_out / max(y_out-mc,1e-5), 0.0, 1.0));
-            m = max(er, 0.0);
-          }
+          float3 er = max(from_ictcp(ic), 0.0);
+          float3 weights = float3(0.2627, 0.6780, 0.0593);
+          float ey = dot(er, weights);
+          if (ey > 0.0) m = min(er * (dot(m, weights) / ey), 10000.0);
         }
-        float mx = max(m.r, max(m.g, m.b));
-        if (mx > 10000.0) m *= 10000.0 / mx;
         return to709(m) / 80.0;
       }
       float rounded_sdf(float2 p, float2 half_sz, float r) {
@@ -854,10 +849,33 @@ class EditWorkbench {
                              hrgb.b > 0.0 ? pow(hrgb.b, 2.2) : 0.0) * (203.0 / 80.0);
         return float4(lerp(base_col, hlin, hc.a), 1.0);
       }
+      // A half-footprint spans at most one texel. Encode its overlap
+      // across the nearest texel boundary in a single bilinear tap.
+      float2 areaTap(float2 mid, float2 span) {
+        float2 edge = floor(mid + 0.5);
+        return edge - 0.5 + clamp((mid - edge) / span + 0.5, 0.0, 1.0);
+      }
+      float4 areaSample(float2 uv) {
+        uint tw, th; tex0.GetDimensions(tw, th);
+        float2 sizePx = float2(tw, th);
+        float2 footprint = fwidth(uv) * sizePx;
+        float4 result = 0;
+        if (max(footprint.x, footprint.y) <= 1.00001) {
+          result = tex0.SampleLevel(smp0, uv, 0.0);
+        } else {
+          float2 span = clamp(footprint, 1.0, 2.0) * 0.5;
+          float2 lo = areaTap(uv * sizePx - span * 0.5, span) / sizePx;
+          float2 hi = areaTap(uv * sizePx + span * 0.5, span) / sizePx;
+          result = 0.25 * (tex0.SampleLevel(smp0, lo, 0.0) + tex0.SampleLevel(smp0, hi, 0.0)
+                       + tex0.SampleLevel(smp0, float2(lo.x, hi.y), 0.0)
+                       + tex0.SampleLevel(smp0, float2(hi.x, lo.y), 0.0));
+        }
+        return result;
+      }
       struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
       float4 main(VSOut inp) : SV_TARGET {
         if (lod.y > 0.5) {
-          float4 c0 = tex0.Sample(smp0, inp.uv * uv0.xy + uv0.zw);
+          float4 c0 = areaSample(inp.uv * uv0.xy + uv0.zw);
           if (lod.x > 0.0) {
             float4 c1 = tex1.Sample(smp0, inp.uv * uv1.xy + uv1.zw);
             c0 = lerp(c0, c1, lod.x);

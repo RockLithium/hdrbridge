@@ -376,8 +376,14 @@ final class AppModel {
   }
   static String mime(String n) {
     String s = n.toLowerCase(Locale.ROOT);
-    if (s.endsWith(".jpg") || s.endsWith(".jpeg"))
+    if (s.endsWith(".jpg") || s.endsWith(".jpeg") || s.endsWith(".jpe") || s.endsWith(".jfif"))
       return "image/jpeg";
+    if (s.endsWith(".webp"))
+      return "image/webp";
+    if (s.endsWith(".bmp"))
+      return "image/bmp";
+    if (s.endsWith(".gif"))
+      return "image/gif";
     if (s.endsWith(".png"))
       return "image/png";
     if (s.endsWith(".tif") || s.endsWith(".tiff"))

@@ -104,8 +104,27 @@ std::array<double, 3> linear_nits_to_hlg(
   if (display_luminance <= 0.0) return {0.0, 0.0, 0.0};
   const double scene_luminance =
       std::pow(display_luminance, 1.0 / kHlgSystemGamma1000);
-  const double inverse_ootf =
-      1.0 / std::pow(scene_luminance, kHlgSystemGamma1000 - 1.0);
+  double ootf = std::pow(scene_luminance, kHlgSystemGamma1000 - 1.0);
+  static const double scene_max = inverse_hlg_oetf(1.0);
+  if (std::max({display[0], display[1], display[2]}) > ootf * scene_max) {
+    // Solve for the display gain after clipping. At gamma 1.2, gain^6
+    // equals display Y and a full-code channel displays gain * scene_max.
+    static_assert(kHlgSystemGamma1000 == 1.2);
+    double low = 0.0;
+    double high = ootf;
+    for (int i = 0; i < 40; ++i) {
+      const double gain = (low + high) * 0.5;
+      const double limit = gain * scene_max;
+      const double y = weighted_luminance(
+          {std::min(display[0], limit), std::min(display[1], limit),
+           std::min(display[2], limit)}, luma_weights);
+      const double cube = gain * gain * gain;
+      if (cube * cube < y) low = gain;
+      else high = gain;
+    }
+    ootf = high;
+  }
+  const double inverse_ootf = 1.0 / ootf;
   return {
       std::clamp(forward_hlg_oetf(display[0] * inverse_ootf), 0.0, 1.0),
       std::clamp(forward_hlg_oetf(display[1] * inverse_ootf), 0.0, 1.0),

@@ -8,7 +8,7 @@ HDR fidelity and lossless compression are different claims.
 
 ## Input reconstruction
 
-Accepted HDR inputs become an oriented Rec.2020/PQ RGB16 working image. Linear-light values are used during reconstruction and color conversion, then encoded to PQ16. Those conversions can introduce quantization even when the source and destination codecs are lossless.
+Accepted HDR inputs become an oriented Rec.2020/PQ RGB16 working image. Linear-light values are used during reconstruction and color conversion, then encoded to PQ16. Those conversions can introduce quantization even when the source and destination codecs are lossless. The Display P3 red primary lies slightly outside Rec.2020, so clipping the negative blue component in the working image can change saturated reds on a round trip to Display P3.
 
 | Input                            | Path to the working HDR image                                                                     | Characterization                                                                          |
 | -------------------------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -19,11 +19,11 @@ Accepted HDR inputs become an oriented Rec.2020/PQ RGB16 working image. Linear-l
 | Gain-map AVIF                    | `tmap` item graph plus ISO metadata                                                               | High-precision metadata-defined reconstruction; source encoding limits remain             |
 | Gain-map JPEG XL (`jhgm`)        | SDR base plus `jhgm` gain-map box and ISO metadata                                                | Metadata-defined HDR reconstruction; base/map codec loss and resampling remain            |
 | Gain-map TIFF                    | TIFF SubIFD plus ISO metadata                                                                     | High-precision metadata-defined reconstruction; source encoding limits remain             |
-| Direct PQ HEIF/AVIF/PNG/TIFF/JXL | Rec.2020/PQ samples retained where possible; other gamuts transformed in linear light to PQ16   | Mathematically defined and high-fidelity; source codec losses cannot be recovered         |
-| Direct HLG HEIF/HSP/PNG/AVIF/JXL | inverse HLG OETF and BT.2100 OOTF, then Rec.2020/PQ RGB16 using the reference display model       | High-fidelity for the same display model, not code-value lossless                         |
-| FP16 scRGB JXR                   | linear scRGB at 80 nit reference white, converted to Rec.2020/PQ RGB16                            | Negative or out-of-range Rec.2020 values are clipped; source FP16 is not retained         |
+| Direct PQ HEIF/HSP/AVIF/PNG/TIFF/JXL | Rec.2020/PQ samples retained where possible; other gamuts transformed in linear light to PQ16 | Mathematically defined and high-fidelity; source codec losses cannot be recovered |
+| Direct HLG HEIF/HSP/PNG/TIFF/AVIF/JXL | inverse HLG OETF and BT.2100 OOTF, then Rec.2020/PQ RGB16 using the reference display model | High-fidelity for the same display model, not code-value lossless |
+| FP16/FP32 scRGB JXR (FP32 on Windows/Android) | linear scRGB at 80 nit reference white, converted to Rec.2020/PQ RGB16 | Negative or out-of-range Rec.2020 values are clipped; source floating-point values are not retained |
 
-On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Windows and Android, SDR inputs decode to Rec.2020/PQ at a 203-nit reference white; CMYK requires a matching ICC profile and rejects conflicting PQ/HLG tags.
+On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Windows and Android, SDR inputs decode to Rec.2020/PQ at a 203-nit reference white; WebP/GIF/BMP with a valid PQ or HLG ICC use the direct-HDR path, and CMYK requires a matching ICC profile while rejecting conflicting PQ/HLG tags.
 
 ## Output characterization
 
@@ -39,5 +39,7 @@ On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Wi
 | RGB ISO gain-map AVIF       | Display-adaptive HDR with an SDR base and full-resolution RGB map by default                                   | Not lossless                                                                                                                                                        |
 | Gain-map extraction         | Exposes the encoded map rather than reconstructing an HDR image                                                | Original JXL is byte-exact; original JPEG and OPPO `jxrs` HEIC preserve embedded JPEG scan data; PNG/TIFF preserve decoded samples; JPEG re-encode is lossy |
 | Frame overlay (standard outputs) | Direct outputs preserve opaque interior samples before encoding; gain-map JPEG/AVIF/JXL preserve both unframed SDR/HDR interiors and recompute the gain map | Same codec scope as the underlying output format |
+
+Gain maps cannot recover colors clipped during conversion to the selected output gamut.
 
 Each encoder is followed by a format-appropriate readback check, except for portable jxrlib JPEG XR builds on Web and Android. Verification covers structure, color signaling, dimensions, numerical range and, where applicable, exact equality with the encoder input buffer.

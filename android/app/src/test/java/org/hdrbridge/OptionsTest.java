@@ -91,9 +91,18 @@ public class OptionsTest {
   }
 
   @Test
+  public void rasterMimeTypesIgnoreCase() {
+    assertEquals("image/jpeg", AppModel.mime("a.JFIF"));
+    assertEquals("image/webp", AppModel.mime("a.WebP"));
+    assertEquals("image/gif", AppModel.mime("a.GIF"));
+    assertEquals("image/bmp", AppModel.mime("a.BMP"));
+  }
+
+  @Test
   public void outputNamesFollowFormatAndTransfer() throws Exception {
     Options o = Options.defaults(6);
     assertEquals("frame_gainmap.jpg", o.filename("frame.JPEG"));
+    assertEquals("frame_gainmap.jpg", o.filename("frame.JFIF"));
     assertEquals("frame_gainmap.jxl", o.filename("frame.jxl"));
     assertEquals("frame_gainmap.png", o.filename("frame.avif"));
     o.extraction = 2;

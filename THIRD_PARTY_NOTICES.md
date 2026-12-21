@@ -11,6 +11,8 @@ Primary dependencies:
 | libde265 | HEVC decode | LGPL; Windows DLL, Android static library and Web WASM builds |
 | libaom | AV1 encode/decode backend for direct PQ AVIF | BSD-style permissive licenses and patent file; exact installed text bundled |
 | libpng / zlib | HDR PNG and DEFLATE/CRC support | libpng and zlib permissive licenses |
+| libwebp | WebP input on Windows and Android | BSD-3-Clause |
+| giflib | GIF input on Windows and Android | MIT |
 | libtiff / liblzma | direct HDR TIFF and optional TIFF runtime support | libtiff and public-domain/permissive upstream terms; exact installed texts bundled |
 | libjxl | JPEG XL encode/decode/verify | BSD-3-Clause plus upstream patent/IP grant |
 | libultrahdr | Ultra HDR encode/decode/verify | MIT and Apache-2.0 dual licensed upstream |

@@ -63,7 +63,7 @@ ConversionResult convert_gainmap_extract(const std::filesystem::path& input,
     if (request_original) {
       auto extension = output.extension().wstring();
       std::transform(extension.begin(), extension.end(), extension.begin(), std::towlower);
-      if (extension == L".jpeg" || extension == L".jpe") extension = L".jpg";
+      if (extension == L".jpeg" || extension == L".jpe" || extension == L".jfif") extension = L".jpg";
       if (extension == L".tiff") extension = L".tif";
       const auto& expected = raster.original_extension;
       if (exact_original) {

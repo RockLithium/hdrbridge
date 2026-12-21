@@ -1,6 +1,6 @@
+#include "test-directory.h"
 #include "output_naming.h"
 
-#include <chrono>
 #include <fstream>
 #include <iostream>
 
@@ -24,6 +24,7 @@ int main() {
       hdrbridge::desktop::extension_for_mode(L"jxr-scrgb-fp16") != L".jxr" ||
       hdrbridge::desktop::extension_for_mode(L"avif-pq10") != L".avif" ||
       hdrbridge::desktop::extension_for_mode(L"tiff-pq16") != L".tif" ||
+      hdrbridge::desktop::extension_for_mode(L"gainmap-extract", L"original", L"map.JFIF") != L".jpg" ||
       hdrbridge::desktop::extension_for_mode(L"gainmap-extract", L"original", L"map.jxl") != L".jxl" ||
       hdrbridge::desktop::extension_for_mode(L"gainmap-extract", L"original", L"map.heic") != L".png" ||
       hdrbridge::desktop::extension_for_mode(L"gainmap-extract", L"tiff", L"map.avif") != L".tif") {
@@ -44,7 +45,6 @@ int main() {
     return 1;
   }
 
-  // Path resolution uses the requested directory policy for each source.
   request.base_name.clear();
   request.suffix.clear();
   request.mode = L"png-pq16";
@@ -69,11 +69,8 @@ int main() {
     return 1;
   }
 
-  const auto unique = std::to_wstring(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  const auto temp_root = std::filesystem::temp_directory_path() /
-      (L"hdrbridge-naming-" + unique);
-  std::filesystem::create_directories(temp_root);
+  const UniqueTempDir temp("hdrbridge-naming");
+  const auto& temp_root = temp.path;
   request.source = temp_root / L"same.png";
   request.selected_folder = temp_root;
   request.use_source_folder = false;
@@ -85,25 +82,21 @@ int main() {
   const auto numbered_two = hdrbridge::desktop::resolve_output_path(request);
   if (numbered_two != temp_root / L"same (2).png") {
     std::cerr << "auto-number did not avoid the existing source/output name\n";
-    std::filesystem::remove_all(temp_root);
     return 1;
   }
   { std::ofstream(numbered_two, std::ios::binary).put('2'); }
   if (hdrbridge::desktop::resolve_output_path(request) !=
       temp_root / L"same (3).png") {
     std::cerr << "auto-number did not account for a prior queue output\n";
-    std::filesystem::remove_all(temp_root);
     return 1;
   }
   request.collision = CollisionPolicy::overwrite;
   try {
     (void)hdrbridge::desktop::resolve_output_path(request);
     std::cerr << "source overwrite was accepted\n";
-    std::filesystem::remove_all(temp_root);
     return 1;
   } catch (const std::exception&) {
   }
-  std::filesystem::remove_all(temp_root);
 
   try {
     request.base_name = L"invalid:name";

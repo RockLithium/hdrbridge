@@ -179,6 +179,8 @@ JxlRaster decode_jxl_raster(const uint8_t* bytes, size_t size, bool decode_pixel
       if (JxlDecoderSetImageOutBuffer(decoder.get(), &format, output.pixels.data(), byte_count) != JXL_DEC_SUCCESS) {
         throw std::runtime_error("cannot set embedded JPEG XL raster buffer");
       }
+    } else if (status == JXL_DEC_FULL_IMAGE) {
+      JxlDecoderSkipFrames(decoder.get(), UINT32_MAX);
     } else if (status == JXL_DEC_SUCCESS) {
       metadata.finish_box();
       break;

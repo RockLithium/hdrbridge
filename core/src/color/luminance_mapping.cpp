@@ -240,36 +240,23 @@ static std::array<double, 3> map_rgb(const std::array<double, 3>& c20,
   const double y_out = map_luminance_nits_precomputed(y, p_nits, t_nits, P, T, bias, delta_pq);
   const double scale = y_out / y;
   std::array<double, 3> mapped{c20[0] * scale, c20[1] * scale, c20[2] * scale};
+  for (double& c : mapped) c = std::clamp(c, 0.0, kPqMaxNits);
   if (color_boost > 0.0 && delta_pq > 0.0) {
+    const double base_y = luma2020(mapped);
     auto ic = rgb2020_to_ictcp(mapped);
     const double gain = 1.0 + color_boost * 4.0 * delta_pq;
     ic[1] *= gain;
     ic[2] *= gain;
-    auto exp_rgb = ictcp_to_rgb2020(ic);
-    const double exp_y = luma2020(exp_rgb);
-    if (exp_y > 1e-5) {
-      const double norm = y_out / exp_y;
-      exp_rgb[0] *= norm;
-      exp_rgb[1] *= norm;
-      exp_rgb[2] *= norm;
-      const double min_c = std::min({exp_rgb[0], exp_rgb[1], exp_rgb[2]});
-      if (min_c < 0.0) {
-        const double t = std::clamp(y_out / std::max(y_out - min_c, 1e-5), 0.0, 1.0);
-        exp_rgb[0] = y_out + (exp_rgb[0] - y_out) * t;
-        exp_rgb[1] = y_out + (exp_rgb[1] - y_out) * t;
-        exp_rgb[2] = y_out + (exp_rgb[2] - y_out) * t;
-      }
-      mapped[0] = std::max(exp_rgb[0], 0.0);
-      mapped[1] = std::max(exp_rgb[1], 0.0);
-      mapped[2] = std::max(exp_rgb[2], 0.0);
+    auto expanded = ictcp_to_rgb2020(ic);
+    // Negative RGB can cancel the entire luminance of saturated blues.
+    // Restore Y only from nonnegative channels, then clip overexposure.
+    for (double& c : expanded) c = std::max(c, 0.0);
+    const double expanded_y = luma2020(expanded);
+    if (expanded_y > 0.0) {
+      const double norm = base_y / expanded_y;
+      for (size_t c = 0; c < 3; ++c)
+        mapped[c] = std::min(expanded[c] * norm, kPqMaxNits);
     }
-  }
-  const double max_c = std::max({mapped[0], mapped[1], mapped[2]});
-  if (max_c > kPqMaxNits) {
-    const double clamp_scale = kPqMaxNits / max_c;
-    mapped[0] *= clamp_scale;
-    mapped[1] *= clamp_scale;
-    mapped[2] *= clamp_scale;
   }
   return mapped;
 }

@@ -1,3 +1,4 @@
+#include "test-directory.h"
 #include "hdrbridge_core.h"
 
 #include <png.h>
@@ -114,15 +115,13 @@ bool conversion_fails(const fs::path& input, const fs::path& output) {
 }  // namespace
 
 int main() {
-  const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto root = fs::temp_directory_path() /
-                    ("hdrbridge-cache-regression-" + std::to_string(nonce));
+  const UniqueTempDir temp("hdrbridge-cache");
+  const auto& root = temp.path;
   const auto source = root / "source.png";
   const auto other = root / "other.png";
   const auto sdr = root / "sdr.png";
   const auto corrupt = root / "corrupt.png";
   try {
-    fs::create_directories(root);
     const Pixels a{32768, 40000, 50000, 25000, 35000, 45000,
                    30000, 42000, 52000, 20000, 32000, 48000};
     const Pixels b{31000, 39000, 49000, 23000, 33000, 43000,
@@ -216,12 +215,9 @@ int main() {
     require(missing_failed, "missing input inspection returned successfully");
 
     hdrbridge::clear_input_cache();
-    fs::remove_all(root);
     std::cout << "PASS: canonical input cache regression\n";
     return 0;
   } catch (const std::exception& error) {
-    std::error_code ignored;
-    fs::remove_all(root, ignored);
     std::cerr << "FAIL: " << error.what() << '\n';
     return 1;
   }

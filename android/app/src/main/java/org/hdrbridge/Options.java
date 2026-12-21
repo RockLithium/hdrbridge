@@ -222,7 +222,7 @@ final class Options {
         ext = gainMapExtension;
       else {
         String x = d < 0 ? "" : source.substring(d).toLowerCase(java.util.Locale.ROOT);
-        ext = (x.equals(".jpg") || x.equals(".jpeg") || x.equals(".jpe")) ? ".jpg"
+        ext = (x.equals(".jpg") || x.equals(".jpeg") || x.equals(".jpe") || x.equals(".jfif")) ? ".jpg"
             : x.equals(".jxl")                                            ? ".jxl"
             : (x.equals(".tif") || x.equals(".tiff"))                     ? ".tif"
                                                                           : ".png";

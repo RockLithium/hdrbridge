@@ -31,6 +31,26 @@ int main() {
     }
   }
 
+  for (const auto& weights : {hdrbridge::transfer::kRec2020LumaWeights,
+                              hdrbridge::transfer::kP3D65LumaWeights,
+                              hdrbridge::transfer::kRec709LumaWeights}) {
+    for (const std::array<double, 3>& input : {
+             std::array<double, 3>{10000, 300, 80}, {300, 1000, 80},
+             {100, 50, 1000}, {2000, 100, 1500}, {0, 0, 1000},
+             {10000, 10000, 10000}}) {
+      const auto signal = linear_nits_to_hlg(input, weights);
+      const auto output = hlg_to_linear_nits(signal, weights);
+      for (size_t c = 0; c < 3; ++c) {
+        if (input[c] >= 1000 ? signal[c] != 1.0
+                             : !(std::abs(output[c] - input[c]) < 1e-8)) {
+          std::cerr << "HLG clipping error channel " << c << " input "
+                    << input[c] << " output " << output[c] << '\n';
+          return 1;
+        }
+      }
+    }
+  }
+
   const auto reference_white = hlg_to_linear_nits({0.75, 0.75, 0.75});
   const double white_error = std::abs(reference_white[1] - 203.0);
   std::cout << "maxHlgSignalRoundtripError=" << max_hlg_signal_error << '\n'

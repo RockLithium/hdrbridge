@@ -54,7 +54,12 @@ function(hdrbridge_add_core_sources target)
     "${core_src}/operations/verify.cpp"
   )
   if(WIN32 OR ANDROID)
+    find_package(WebP CONFIG REQUIRED)
+    find_package(GIF REQUIRED)
+    target_include_directories(${target} PRIVATE ${GIF_INCLUDE_DIRS})
+    target_link_libraries(${target} PRIVATE WebP::webpdemux WebP::webp ${GIF_LIBRARIES})
     target_sources(${target} PRIVATE
+      "${core_src}/codecs/raster_input.cpp"
       "${core_src}/color/sdr_input.cpp"
       "${core_src}/photo_frame/frame_exif.cpp"
       "${core_src}/photo_frame/frame_xmp.cpp"
