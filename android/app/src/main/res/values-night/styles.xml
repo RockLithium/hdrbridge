@@ -1,9 +1,22 @@
 <resources>
   <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
-    <item name="android:colorAccent">#80B8ED</item>
+    <item name="android:colorAccent">@color/primary</item>
     <item name="android:windowBackground">@color/app_background</item>
     <item name="android:statusBarColor">@color/app_background</item>
     <item name="android:navigationBarColor">@color/app_background</item>
+    <item name="android:popupMenuStyle">@style/AppPopup</item>
+    <item name="android:alertDialogTheme">@style/AppDialog</item>
+    <item name="android:colorControlActivated">@color/primary</item>
+    <item name="android:colorBackgroundFloating">@color/dialog_surface</item>
     <item name="android:buttonStyle">@style/FlatButton</item>
+  </style>
+  <style name="AppPopup" parent="android:style/Widget.Material.PopupMenu">
+    <item name="android:popupBackground">@drawable/menu_surface</item>
+  </style>
+  <style name="AppDialog" parent="android:style/Theme.Material.Dialog.Alert">
+    <item name="android:windowBackground">@drawable/dialog_surface</item>
+    <item name="android:colorAccent">@color/primary</item>
+    <item name="android:colorBackgroundFloating">@color/dialog_surface</item>
+    <item name="android:buttonBarButtonStyle">@style/DialogAction</item>
   </style>
 </resources>

@@ -1,0 +1,11 @@
+<resources>
+  <color name="preview_primary">#80B8ED</color>
+  <color name="preview_on_primary">#102F4B</color>
+  <color name="preview_primary_container">#254969</color>
+  <color name="preview_on_primary_container">#D4E8FF</color>
+  <color name="preview_surface">#121418</color>
+  <color name="preview_surface_container">#222226</color>
+  <color name="preview_surface_container_high">#2A2C32</color>
+  <color name="preview_surface_container_highest">#34363C</color>
+  <color name="preview_on_surface">#EDF0F3</color>
+</resources>

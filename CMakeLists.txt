@@ -130,6 +130,12 @@ if(BUILD_TESTING)
   target_compile_options(hdrbridge-slider-steps-tests PRIVATE /W4 /permissive- /utf-8)
   add_test(NAME slider-steps COMMAND hdrbridge-slider-steps-tests)
 
+  add_executable(hdrbridge-pixel-list-tests tests/pixel-list-tests.cpp)
+  target_include_directories(hdrbridge-pixel-list-tests PRIVATE desktop/src)
+  target_compile_definitions(hdrbridge-pixel-list-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_compile_options(hdrbridge-pixel-list-tests PRIVATE /W4 /permissive- /utf-8)
+  add_test(NAME pixel-list COMMAND hdrbridge-pixel-list-tests)
+
   add_executable(hdrbridge-value-edit-tests tests/value-edit-tests.cpp)
   target_include_directories(hdrbridge-value-edit-tests PRIVATE desktop/src)
   target_compile_definitions(hdrbridge-value-edit-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)

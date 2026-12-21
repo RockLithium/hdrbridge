@@ -39,9 +39,11 @@ final class RulerSliderView extends View {
     tickPaint.setStrokeWidth(dp(1.2f));
     majorPaint.setColor(Color.argb(225, 255, 255, 255));
     majorPaint.setStrokeWidth(dp(1.8f));
-    limitPaint.setColor(Color.argb(230, 255, 190, 165));
+    int accent = context.getColor(R.color.preview_primary);
+    limitPaint.setColor(accent);
+    limitPaint.setAlpha(230);
     limitPaint.setStrokeWidth(dp(2.2f));
-    centerPaint.setColor(Color.rgb(255, 200, 178));
+    centerPaint.setColor(accent);
     centerPaint.setStrokeWidth(dp(2.4f));
     centerPaint.setStrokeCap(Paint.Cap.ROUND);
   }
@@ -67,7 +69,7 @@ final class RulerSliderView extends View {
 
   double getValue() { return value; }
 
-  /** Strict grid-snapped stepping: e.g. 78 with step 5 -> prev 75, next 80. */
+  // Step to the adjacent grid point even when starting between ticks.
   static double snapPrev(double v, double step, double minV) {
     double idx = Math.ceil((v / step) - 1.0 - 1e-6);
     return Math.max(minV, idx * step);

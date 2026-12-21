@@ -4,6 +4,7 @@
 #include "hdrbridge_version.h"
 #include "app_update.h"
 #include "edit_panel.h"
+#include "pixel_list.h"
 #include "ui_language.h"
 
 #include <Windows.h>
@@ -66,6 +67,7 @@ constexpr UINT WM_APP_PREVIEW_ERROR = WM_APP + 22;
 constexpr UINT WM_APP_QUEUE_SELECT_ALL = WM_APP + 23;
 constexpr UINT_PTR kProgressResetTimer = 1;
 constexpr UINT_PTR kUpdateCheckTimer = 2;
+constexpr UINT_PTR kActivityTimer = 3;
 constexpr wchar_t kLayoutRegistryPath[] = L"Software\\HDR Bridge\\Desktop";
 constexpr UINT ID_CONTEXT_OPEN = 4001;
 constexpr UINT ID_CONTEXT_FOLDER = 4002;
@@ -129,7 +131,7 @@ enum ControlId {
   ,IDC_QUEUE_LABEL
   ,IDC_OUTPUT_LABEL
   ,IDC_INSPECTOR_LABEL
-  ,IDC_ACTIVITY_LABEL
+  ,IDC_ACTIVITY_TOGGLE
   ,IDC_TITLE
   ,IDC_VERSION
   ,IDC_RESET_LAYOUT
@@ -339,7 +341,10 @@ struct UpdateDownloadPayload {
   std::string error;
 };
 
+using hdrbridge::desktop::PixelList;
+
 struct AppState {
+  PixelList files_view, tasks_view;
   HWND window = nullptr;
   HWND open = nullptr;
   HWND source_path = nullptr;
@@ -379,7 +384,8 @@ struct AppState {
   HWND queue_label = nullptr;
   HWND output_label = nullptr;
   HWND inspector_label = nullptr;
-  HWND activity_label = nullptr;
+  HWND activity_toggle = nullptr;
+  int activity_angle = 90;
   HWND title = nullptr;
   HWND version = nullptr;
   bool update_busy = false;
@@ -435,9 +441,7 @@ struct AppState {
   COLORREF muted_text_color = RGB(92, 104, 116);
   std::filesystem::path input;
   std::filesystem::path output;
-  // Output policy is session state, independent of the current queue/source.
-  // selected_folder is the last explicitly chosen custom folder and must never
-  // be overwritten while inspecting a source.
+  // Inspecting a source must preserve the user's custom output folder.
   bool use_source_folder = true;
   std::filesystem::path selected_folder;
   std::vector<std::filesystem::path> inputs;
@@ -452,6 +456,9 @@ struct AppState {
   int right_panel_width = 620;
   int tri_left_width = 500;
   int tri_right_width = 500;
+  bool activity_collapsed = false;
+  bool prefer_left = false;
+  bool narrow_preview = false;
   int activity_panel_height = 210;
   int files_panel_height = 270;
   int active_format = 0;
@@ -505,8 +512,30 @@ bool font_available(const wchar_t* family) {
   return found;
 }
 
+struct EmbeddedUiFonts {
+  static HANDLE load(const wchar_t* name) {
+    HMODULE module = GetModuleHandleW(nullptr);
+    HRSRC resource = FindResourceW(module, name, RT_RCDATA);
+    if (!resource) return nullptr;
+    void* data = LockResource(LoadResource(module, resource));
+    DWORD count = 0;
+    return data ? AddFontMemResourceEx(data, SizeofResource(module, resource), nullptr, &count)
+                : nullptr;
+  }
+
+  HANDLE regular = load(L"UBUNTU_REGULAR");
+  HANDLE bold = load(L"UBUNTU_BOLD");
+
+  ~EmbeddedUiFonts() {
+    if (bold) RemoveFontMemResourceEx(bold);
+    if (regular) RemoveFontMemResourceEx(regular);
+  }
+};
+
 const wchar_t* ui_english_font_family() {
-  static const bool ubuntu = font_available(L"Ubuntu");
+  // Memory fonts are private to this process and cannot be enumerated.
+  static const EmbeddedUiFonts fonts;
+  static const bool ubuntu = fonts.regular || font_available(L"Ubuntu");
   return ubuntu ? L"Ubuntu" : L"Segoe UI";
 }
 
@@ -515,10 +544,6 @@ const wchar_t* ui_cjk_font_family() {
       ? L"Microsoft YaHei UI"
       : (font_available(L"Microsoft YaHei") ? L"Microsoft YaHei" : L"Segoe UI");
   return family;
-}
-
-const wchar_t* ui_font_family() {
-  return ui_english_font_family();
 }
 
 struct FontRun {
@@ -733,10 +758,30 @@ bool draw_combobox_item(const DRAWITEMSTRUCT* draw, HWND window, HFONT primary_f
                       DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
     }
   }
-  if (!in_edit && (draw->itemState & ODS_FOCUS) != 0) {
-    DrawFocusRect(draw->hDC, &draw->rcItem);
-  }
   return true;
+}
+
+COLORREF tint(COLORREF from, COLORREF to, int percent) {
+  const auto mix = [percent](int a, int b) { return a + MulDiv(b - a, percent, 100); };
+  return RGB(mix(GetRValue(from), GetRValue(to)), mix(GetGValue(from), GetGValue(to)),
+             mix(GetBValue(from), GetBValue(to)));
+}
+
+COLORREF outline(bool dark, bool focused = false) {
+  if (focused) return dark ? RGB(110, 182, 255) : RGB(0, 112, 214);
+  return dark ? RGB(68, 73, 81) : RGB(209, 215, 222);
+}
+
+void rounded_box(HDC dc, RECT rc, COLORREF fill, COLORREF border, int radius) {
+  HBRUSH brush = CreateSolidBrush(fill);
+  HPEN pen = CreatePen(PS_SOLID, 1, border);
+  const auto old_brush = SelectObject(dc, brush);
+  const auto old_pen = SelectObject(dc, pen);
+  RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
+  SelectObject(dc, old_pen);
+  SelectObject(dc, old_brush);
+  DeleteObject(pen);
+  DeleteObject(brush);
 }
 
 void draw_combo_chrome(HDC dc, HWND control, RECT rc, bool dark,
@@ -756,18 +801,9 @@ void draw_combo_chrome(HDC dc, HWND control, RECT rc, bool dark,
       : surface_color;
   const COLORREF border_color = disabled
       ? (dark ? RGB(58, 63, 70) : RGB(208, 214, 220))
-      : (dropped || hot) ? (dark ? RGB(105, 115, 128) : RGB(120, 140, 165))
-      : (dark ? RGB(75, 82, 91) : RGB(190, 199, 208));
-  HBRUSH fill_brush = CreateSolidBrush(fill_color);
-  HPEN border_pen = CreatePen(PS_SOLID, 1, border_color);
-  const HGDIOBJ old_brush = SelectObject(dc, fill_brush);
-  const HGDIOBJ old_pen = SelectObject(dc, border_pen);
-  const int radius = MulDiv(3, dpi, 96);
-  RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
-  SelectObject(dc, old_pen);
-  SelectObject(dc, old_brush);
-  DeleteObject(border_pen);
-  DeleteObject(fill_brush);
+      : dropped || GetFocus() == control ? outline(dark, true)
+      : hot ? tint(outline(dark), text_color, 25) : outline(dark);
+  rounded_box(dc, rc, fill_color, border_color, 4);
   const int cx = rc.right - btn_w / 2 - MulDiv(1, dpi, 96);
   const int cy = (rc.top + rc.bottom) / 2 + MulDiv(1, dpi, 96);
   const int arm = MulDiv(4, dpi, 96);
@@ -939,7 +975,7 @@ void apply_fonts(AppState* state) {
                                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                      CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
                                      cjk_family);
-  HFONT next_title = CreateFontW(-MulDiv(12, dpi, 72), 0, 0, 0, FW_SEMIBOLD,
+  HFONT next_title = CreateFontW(-MulDiv(12, dpi, 72), 0, 0, 0, FW_BOLD,
                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                  CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
@@ -981,12 +1017,8 @@ void apply_fonts(AppState* state) {
   }, reinterpret_cast<LPARAM>(&update));
   SendMessageW(state->title, WM_SETFONT, reinterpret_cast<WPARAM>(next_title), TRUE);
   SendMessageW(state->version, WM_SETFONT, reinterpret_cast<WPARAM>(next_version), TRUE);
-  if (state->queue) {
-    SendMessageW(state->queue, LB_SETITEMHEIGHT, 0, MulDiv(30, dpi, 96));
-  }
-  if (state->tasks) {
-    SendMessageW(state->tasks, LB_SETITEMHEIGHT, 0, MulDiv(52, dpi, 96));
-  }
+  state->files_view.set_height(MulDiv(30, dpi, 96));
+  state->tasks_view.set_height(MulDiv(52, dpi, 96));
   if (state->font) DeleteObject(state->font);
   if (state->cjk_font) DeleteObject(state->cjk_font);
   if (state->small_font) DeleteObject(state->small_font);
@@ -1012,8 +1044,8 @@ void apply_fonts(AppState* state) {
 
 void apply_theme(AppState* state) {
   state->dark = system_prefers_dark();
-  state->background_color = state->dark ? RGB(24, 27, 31) : RGB(244, 246, 248);
-  state->surface_color = state->dark ? RGB(35, 39, 45) : RGB(255, 255, 255);
+  state->background_color = state->dark ? RGB(25, 27, 30) : RGB(243, 245, 247);
+  state->surface_color = state->dark ? RGB(34, 37, 42) : RGB(255, 255, 255);
   state->text_color = state->dark ? RGB(235, 239, 243) : RGB(28, 35, 43);
   state->muted_text_color = state->dark ? RGB(166, 176, 186) : RGB(92, 104, 116);
   if (state->background_brush) DeleteObject(state->background_brush);
@@ -1023,6 +1055,10 @@ void apply_theme(AppState* state) {
   if (state->edit_workbench) {
     state->edit_workbench->set_theme(state->dark, state->background_color,
         state->surface_color, state->text_color, state->muted_text_color);
+  }
+  for (auto* view : {&state->files_view, &state->tasks_view}) {
+    view->theme(state->background_color, state->surface_color, outline(state->dark),
+                state->muted_text_color, outline(state->dark, true));
   }
   const BOOL dark_title = state->dark ? TRUE : FALSE;
   DwmSetWindowAttribute(state->window, 20, &dark_title, sizeof(dark_title));
@@ -1125,6 +1161,8 @@ void load_split_layout(AppState* state) {
   if (const auto value = read_layout_value(L"TriRightWidth")) {
     state->tri_right_width = static_cast<int>(*value);
   }
+  state->activity_collapsed = read_layout_value(L"ActivityCollapsed").value_or(0) != 0;
+  state->activity_angle = state->activity_collapsed ? 0 : 90;
   if (const auto value = read_layout_value(L"ActivityPanelHeight")) {
     state->activity_panel_height = static_cast<int>(*value);
   }
@@ -1424,6 +1462,7 @@ void save_layout(AppState* state) {
   write_layout_value(key, L"RightPanelWidth", static_cast<DWORD>(state->right_panel_width));
   write_layout_value(key, L"TriLeftWidth", static_cast<DWORD>(state->tri_left_width));
   write_layout_value(key, L"TriRightWidth", static_cast<DWORD>(state->tri_right_width));
+  write_layout_value(key, L"ActivityCollapsed", state->activity_collapsed);
   write_layout_value(key, L"ActivityPanelHeight", static_cast<DWORD>(state->activity_panel_height));
   write_layout_value(key, L"FilesPanelHeight", static_cast<DWORD>(state->files_panel_height));
   write_layout_value(key, L"PreviewEnabled", state->preview_enabled ? 1u : 0u);
@@ -1561,65 +1600,124 @@ std::wstring queue_summary(const std::filesystem::path& path,
   return out.str();
 }
 
-LRESULT CALLBACK queue_subclass(HWND control, UINT message, WPARAM wparam,
-                                LPARAM lparam, UINT_PTR subclass_id, DWORD_PTR) {
-  const bool select_all =
-      (message == WM_KEYDOWN && wparam == L'A' &&
-       (GetKeyState(VK_CONTROL) & 0x8000) != 0) ||
-      (message == WM_CHAR && wparam == 1);
-  if (select_all) {
-    if (subclass_id != 1) return 0;
-    if (message == WM_KEYDOWN) {
-      const int count = static_cast<int>(SendMessageW(control, LB_GETCOUNT, 0, 0));
-      for (int index = 0; index < count; ++index) {
-        SendMessageW(control, LB_SETSEL, TRUE, index);
-      }
-      if (count > 0) SendMessageW(control, LB_SETCARETINDEX, 0, FALSE);
-      InvalidateRect(control, nullptr, TRUE);
-      PostMessageW(GetParent(control), WM_APP_QUEUE_SELECT_ALL, 0, 0);
+LRESULT CALLBACK button_feedback(HWND control, UINT message, WPARAM wparam,
+                                 LPARAM lparam, UINT_PTR id, DWORD_PTR level) {
+  constexpr UINT_PTR timer = 0x4842;
+  const bool hot = GetPropW(control, L"HBHot") != nullptr;
+  if ((message == WM_MOUSEMOVE && !hot) || (message == WM_MOUSELEAVE && hot)) {
+    if (!hot) {
+      TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, control, 0};
+      if (TrackMouseEvent(&track)) SetPropW(control, L"HBHot", reinterpret_cast<HANDLE>(1));
+    } else RemovePropW(control, L"HBHot");
+    BOOL animate = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    if (!animate || !SetTimer(control, timer, 15, nullptr)) {
+      SetWindowSubclass(control, button_feedback, id, hot ? 0 : 100);
+      InvalidateRect(control, nullptr, FALSE);
     }
+  } else if (message == WM_TIMER && wparam == timer) {
+    const int next = std::clamp(static_cast<int>(level) + (hot ? 18 : -15), 0, 100);
+    SetWindowSubclass(control, button_feedback, id, next);
+    if (next == 0 || next == 100) KillTimer(control, timer);
+    InvalidateRect(control, nullptr, FALSE);
     return 0;
-  }
-  if (message == WM_KEYDOWN && wparam == VK_DELETE) {
-    SendMessageW(GetParent(control), WM_COMMAND,
-                 MAKEWPARAM(subclass_id == 2 ? ID_TASK_DELETE : IDC_REMOVE, BN_CLICKED),
-                 reinterpret_cast<LPARAM>(control));
-    return 0;
-  }
-  if (message == WM_CONTEXTMENU) {
-    SendMessageW(GetParent(control), WM_CONTEXTMENU,
-                 reinterpret_cast<WPARAM>(control), lparam);
-    return 0;
-  }
-  if (subclass_id == 2 && message == WM_LBUTTONDOWN) {
-    const int item = static_cast<int>(SendMessageW(control, LB_ITEMFROMPOINT, 0, lparam));
-    if (HIWORD(item) == 0) {
-      SendMessageW(control, LB_SETCURSEL, LOWORD(item), 0);
-      SetPropW(control, L"HDRBridgeDragTask", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(LOWORD(item) + 1)));
-      SetCapture(control);
-    }
-  }
-  if (subclass_id == 2 && message == WM_LBUTTONUP) {
-    const int selected = static_cast<int>(SendMessageW(control, LB_GETCURSEL, 0, 0));
-    const int width = [] (HWND hwnd) { RECT r{}; GetClientRect(hwnd, &r); return r.right; }(control);
-    const int action_width = MulDiv(96, GetDpiForWindow(control), 96);
-    const int x = GET_X_LPARAM(lparam);
-    const auto stored = reinterpret_cast<INT_PTR>(GetPropW(control, L"HDRBridgeDragTask"));
-    RemovePropW(control, L"HDRBridgeDragTask");
-    if (GetCapture() == control) ReleaseCapture();
-    if (x >= width - action_width && selected != LB_ERR) {
-      SendMessageW(GetParent(control), WM_COMMAND,
-                   x < width - action_width / 2 ? ID_TASK_EDIT : ID_TASK_DELETE, 0);
-      return 0;
-    }
-    const int target = static_cast<int>(SendMessageW(control, LB_ITEMFROMPOINT, 0, lparam));
-    if (stored > 0 && HIWORD(target) == 0 && LOWORD(target) != stored - 1) {
-      SendMessageW(GetParent(control), WM_APP_TASK_REORDER,
-                   static_cast<WPARAM>(stored - 1), LOWORD(target));
-      return 0;
-    }
+  } else if (message == WM_NCDESTROY) {
+    KillTimer(control, timer);
+    RemovePropW(control, L"HBHot");
+    RemoveWindowSubclass(control, button_feedback, id);
   }
   return DefSubclassProc(control, message, wparam, lparam);
+}
+
+void paint_button(AppState* s, const NMCUSTOMDRAW& nm) {
+  HWND button = nm.hdr.hwndFrom;
+  const bool dark = s->dark;
+  const bool disabled = (nm.uItemState & CDIS_DISABLED) || !IsWindowEnabled(button);
+  const bool pressed = !disabled && (nm.uItemState & CDIS_SELECTED);
+  DWORD_PTR level = 0;
+  GetWindowSubclass(button, button_feedback, 1, &level);
+  const int hover = disabled ? 0 : static_cast<int>(level);
+  const COLORREF red = dark ? RGB(255, 153, 148) : RGB(179, 38, 42);
+  COLORREF fg = s->text_color;
+  COLORREF fill = dark ? RGB(44, 48, 55) : s->surface_color;
+  COLORREF edge = outline(dark);
+  if (disabled) {
+    fill = tint(s->background_color, fill, 45);
+    fg = s->muted_text_color;
+    edge = tint(s->background_color, edge, 60);
+  } else {
+    if (button == s->cancel_button && s->running) {
+      fill = dark ? RGB(88, 47, 50) : RGB(255, 229, 227);
+      edge = dark ? RGB(113, 62, 64) : RGB(244, 200, 197);
+      fg = red;
+    } else if (button == s->cancel_button || (button == s->preview_toggle && s->preview_enabled)) {
+      fill = dark ? RGB(41, 67, 95) : RGB(218, 235, 254);
+      edge = dark ? RGB(55, 85, 117) : RGB(191, 216, 246);
+      fg = dark ? RGB(190, 222, 255) : RGB(11, 73, 137);
+    } else if (button == s->remove_all_tasks) {
+      const int amount = pressed ? 100 : hover;
+      fg = tint(fg, red, amount);
+      fill = tint(fill, dark ? RGB(88, 47, 50) : RGB(255, 229, 227), amount);
+      edge = tint(edge, red, amount / 3);
+    } else if (button == s->remove || button == s->clear) fg = tint(fg, red, hover);
+    else if (button == s->activity_toggle) {
+      fill = edge = s->background_color;
+    } else if (button == s->reset_layout || button == s->reset_settings || button == s->preview_toggle) {
+      edge = tint(edge, s->text_color, 13);
+      if (dark) fill = RGB(48, 53, 61);
+    }
+    const int strength = pressed ? 15 : button == s->remove_all_tasks ? 0
+        : MulDiv(hover, dark ? 9 : 6, 100);
+    fill = tint(fill, s->text_color, strength);
+    edge = tint(edge, s->text_color, strength);
+  }
+  FillRect(nm.hdc, &nm.rc, s->background_brush);
+  if ((nm.uItemState & CDIS_FOCUS) &&
+      !(SendMessageW(s->window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) edge = outline(dark, true);
+  rounded_box(nm.hdc, nm.rc, fill, edge, 4);
+  if (button == s->activity_toggle) {
+    RECT icon = nm.rc;
+    icon.right = icon.left + 26;
+    hdrbridge::desktop::icons::draw_lucide_chevron(nm.hdc, icon, fg, 1, 96,
+                                                   static_cast<float>(s->activity_angle));
+    RECT text = nm.rc;
+    text.left = icon.right;
+    SetTextColor(nm.hdc, fg);
+    draw_mixed_text(nm.hdc, s->font, s->cjk_font, control_text(button), text, DT_LEFT | DT_VCENTER);
+  } else {
+    SetTextColor(nm.hdc, fg);
+    draw_mixed_text(nm.hdc, s->font, s->cjk_font, control_text(button), nm.rc,
+                    DT_CENTER | DT_VCENTER);
+  }
+}
+
+int rich_frame_radius(HWND control) {
+  return (GetWindowLongPtrW(control, GWL_STYLE) & ES_MULTILINE) ? 6 : 5;
+}
+
+LRESULT CALLBACK panel_frame(HWND control, UINT message, WPARAM wparam,
+                             LPARAM lparam, UINT_PTR, DWORD_PTR data) {
+  const auto* s = reinterpret_cast<const AppState*>(data);
+  const LRESULT result = DefSubclassProc(control, message, wparam, lparam);
+  if (message == WM_NCDESTROY) {
+    RemoveWindowSubclass(control, panel_frame, 1);
+  } else if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+    RedrawWindow(control, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+  } else if (message == WM_NCPAINT) {
+    RECT bounds{};
+    GetWindowRect(control, &bounds);
+    OffsetRect(&bounds, -bounds.left, -bounds.top);
+    HDC dc = GetWindowDC(control);
+    if (dc) {
+      const int radius = rich_frame_radius(control);
+      // Leave the client and native scrollbar untouched during frame painting.
+      ExcludeClipRect(dc, radius, 1, bounds.right - radius, bounds.bottom - 1);
+      FillRect(dc, &bounds, s->background_brush);
+      rounded_box(dc, bounds, s->surface_color, outline(s->dark, GetFocus() == control), radius);
+      ReleaseDC(control, dc);
+    }
+  }
+  return result;
 }
 
 LRESULT CALLBACK splitter_subclass(HWND control, UINT message, WPARAM wparam,
@@ -1629,13 +1727,20 @@ LRESULT CALLBACK splitter_subclass(HWND control, UINT message, WPARAM wparam,
     return TRUE;
   }
   if (message == WM_LBUTTONDOWN) {
+    const bool vertical = kind == 1 || kind == 4;
+    const int offset = vertical ? GET_X_LPARAM(lparam) : GET_Y_LPARAM(lparam);
+    SetPropW(control, L"HBGrip", reinterpret_cast<HANDLE>(static_cast<INT_PTR>(offset + 1)));
     SetCapture(control);
     return 0;
   }
+  if (message == WM_CAPTURECHANGED) RemovePropW(control, L"HBGrip");
   if (message == WM_MOUSEMOVE && GetCapture() == control) {
     POINT point{};
     GetCursorPos(&point);
     ScreenToClient(GetParent(control), &point);
+    const int offset = static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(control, L"HBGrip"))) - 1;
+    if (kind == 1 || kind == 4) point.x -= offset;
+    else point.y -= offset;
     SendMessageW(GetParent(control), WM_APP_SPLITTER_MOVE,
                  static_cast<WPARAM>(kind), MAKELPARAM(point.x, point.y));
     return 0;
@@ -1676,7 +1781,7 @@ LRESULT CALLBACK mixed_static_subclass(HWND control, UINT message, WPARAM wparam
       text.resize(static_cast<size_t>(len));
       const LONG_PTR style = GetWindowLongPtrW(control, GWL_STYLE);
       const LONG_PTR align = style & SS_TYPEMASK;
-      UINT flags = DT_TOP | (align == SS_CENTER ? DT_CENTER :
+      UINT flags = (control == state->status ? DT_VCENTER : DT_TOP) | (align == SS_CENTER ? DT_CENTER :
                              align == SS_RIGHT ? DT_RIGHT : DT_LEFT);
       if ((style & SS_PATHELLIPSIS) == SS_PATHELLIPSIS) flags |= DT_PATH_ELLIPSIS;
       else if ((style & SS_ENDELLIPSIS) == SS_ENDELLIPSIS) flags |= DT_END_ELLIPSIS;
@@ -1734,12 +1839,6 @@ LRESULT CALLBACK combo_mixed_subclass(HWND control, UINT message, WPARAM wparam,
         }
       }
     }
-    if (GetFocus() == control &&
-        (SendMessageW(GetParent(control), WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
-      RECT focus = rc;
-      InflateRect(&focus, -MulDiv(3, dpi, 96), -MulDiv(3, dpi, 96));
-      DrawFocusRect(dc, &focus);
-    }
     EndPaint(control, &ps);
     return 0;
   } else if (message == WM_NCDESTROY) {
@@ -1755,11 +1854,11 @@ void update_rich_insets(HWND control) {
   if ((style & ES_MULTILINE) != 0) {
     RECT rc{};
     GetClientRect(control, &rc);
-    InflateRect(&rc, -MulDiv(8, dpi, 96), -MulDiv(6, dpi, 96));
+    InflateRect(&rc, rich_frame_radius(control) - 1 - MulDiv(8, dpi, 96), -MulDiv(6, dpi, 96));
     SendMessageW(control, EM_SETRECT, 0, reinterpret_cast<LPARAM>(&rc));
   } else {
     SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELPARAM(MulDiv(6, dpi, 96), MulDiv(6, dpi, 96)));
+                 MAKELPARAM(MulDiv(6, dpi, 96) - 4, MulDiv(6, dpi, 96) - 4));
   }
 }
 
@@ -1768,23 +1867,10 @@ LRESULT CALLBACK rich_edit_subclass(HWND control, UINT message, WPARAM wparam,
   auto* state = reinterpret_cast<AppState*>(data);
   if (message == WM_NCCALCSIZE) {
     const LRESULT res = DefSubclassProc(control, message, wparam, lparam);
-    if (wparam == TRUE && lparam) {
-      auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
-      InflateRect(&params->rgrc[0], -1, -1);
-    }
-    return res;
-  }
-  if (message == WM_NCPAINT && state) {
-    const LRESULT res = DefSubclassProc(control, message, wparam, lparam);
-    HDC dc = GetWindowDC(control);
-    if (dc) {
-      RECT wr{};
-      GetWindowRect(control, &wr);
-      RECT frame{0, 0, wr.right - wr.left, wr.bottom - wr.top};
-      HBRUSH br = CreateSolidBrush(state->dark ? RGB(75, 82, 91) : RGB(190, 199, 208));
-      FrameRect(dc, &frame, br);
-      DeleteObject(br);
-      ReleaseDC(control, dc);
+    if (lparam) {
+      RECT* client = wparam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0]
+                            : reinterpret_cast<RECT*>(lparam);
+      InflateRect(client, -rich_frame_radius(control), -1);
     }
     return res;
   }
@@ -1800,8 +1886,8 @@ LRESULT CALLBACK rich_edit_subclass(HWND control, UINT message, WPARAM wparam,
     RECT rc{};
     GetClientRect(control, &rc);
     const UINT dpi = GetDpiForWindow(control);
-    rc.left += MulDiv(6, dpi, 96);
-    rc.right -= MulDiv(6, dpi, 96);
+    rc.left += MulDiv(6, dpi, 96) - 4;
+    rc.right -= MulDiv(6, dpi, 96) - 4;
     HDC dc = GetDC(control);
     if (dc) {
       SetTextColor(dc, state->muted_text_color);
@@ -2115,27 +2201,8 @@ std::wstring task_summary(const ConversionTask& task) {
       task.output.wstring();
 }
 
-void rebuild_task_list(AppState* state) {
-  const LRESULT previous_top = SendMessageW(state->tasks, LB_GETTOPINDEX, 0, 0);
-  const LRESULT previous_selection = SendMessageW(state->tasks, LB_GETCURSEL, 0, 0);
-  ui::send(state->tasks, LB_RESETCONTENT, 0, 0);
-  for (const auto& task : state->conversion_tasks) {
-    const auto text = task_summary(task);
-    ui::send(state->tasks, LB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(text.c_str()));
-  }
-  SendMessageW(state->tasks, LB_SETITEMHEIGHT, 0,
-               MulDiv(52, GetDpiForWindow(state->window), 96));
-  const LRESULT count = SendMessageW(state->tasks, LB_GETCOUNT, 0, 0);
-  if (count > 0) {
-    if (previous_selection != LB_ERR) {
-      SendMessageW(state->tasks, LB_SETCURSEL,
-                   std::min(previous_selection, count - 1), 0);
-    }
-    SendMessageW(state->tasks, LB_SETTOPINDEX,
-                 std::min(std::max<LRESULT>(previous_top, 0), count - 1), 0);
-  }
-  InvalidateRect(state->tasks, nullptr, TRUE);
+void sync_task_list(AppState* state) {
+  state->tasks_view.set_count(state->conversion_tasks.size());
 }
 
 std::wstring suffix_for_mode(const std::wstring& mode, bool hlg = false,
@@ -2343,20 +2410,11 @@ std::filesystem::path task_output_path(const std::filesystem::path& source,
 
 size_t selected_source_index(const AppState* state) {
   if (state->inputs.empty()) return 0;
-  const int caret = static_cast<int>(SendMessageW(state->queue, LB_GETCARETINDEX, 0, 0));
-  if (caret != LB_ERR && static_cast<size_t>(caret) < state->inputs.size() &&
-      SendMessageW(state->queue, LB_GETSEL, caret, 0) > 0) {
-    return static_cast<size_t>(caret);
-  }
-  const int selected_count = static_cast<int>(SendMessageW(state->queue, LB_GETSELCOUNT, 0, 0));
-  if (selected_count > 0) {
-    int first_selected = LB_ERR;
-    if (SendMessageW(state->queue, LB_GETSELITEMS, 1, reinterpret_cast<LPARAM>(&first_selected)) == 1 &&
-        first_selected >= 0 && static_cast<size_t>(first_selected) < state->inputs.size()) {
-      return static_cast<size_t>(first_selected);
-    }
-  }
-  if (caret != LB_ERR && static_cast<size_t>(caret) < state->inputs.size()) {
+  const int caret = state->files_view.caret();
+  if (state->files_view.selected(caret)) return static_cast<size_t>(caret);
+  const auto selected = state->files_view.selection();
+  if (!selected.empty()) return static_cast<size_t>(selected.front());
+  if (caret >= 0 && static_cast<size_t>(caret) < state->inputs.size()) {
     return static_cast<size_t>(caret);
   }
   return 0;
@@ -2371,20 +2429,14 @@ bool can_queue_or_update(const AppState* state) {
   if (state->running) return false;
   if (is_editing_task(state)) return true;
   if (state->inputs.empty()) return false;
-  const int selected_count = static_cast<int>(SendMessageW(state->queue, LB_GETSELCOUNT, 0, 0));
-  if (selected_count > 0) {
-    std::vector<int> selected(static_cast<size_t>(selected_count));
-    if (SendMessageW(state->queue, LB_GETSELITEMS, selected_count,
-                     reinterpret_cast<LPARAM>(selected.data())) != LB_ERR) {
-      for (const int index : selected) {
-        if (index < 0 || static_cast<size_t>(index) >= state->inputs.size()) continue;
-        if (static_cast<size_t>(index) >= state->input_statuses.size() ||
-            state->input_statuses[static_cast<size_t>(index)].status != QueueStatus::failed) {
-          return true;
-        }
-      }
-      return false;
+  const auto selected = state->files_view.selection();
+  if (!selected.empty()) {
+    for (const int index : selected) {
+      if (static_cast<size_t>(index) < state->inputs.size() &&
+          (static_cast<size_t>(index) >= state->input_statuses.size() ||
+           state->input_statuses[index].status != QueueStatus::failed)) return true;
     }
+    return false;
   }
   return !state->input.empty();
 }
@@ -2491,12 +2543,7 @@ void add_or_update_task(AppState* state) {
       restore_main_options_after_edit(state);
       restore_queue_add_ui(state);
     } else {
-      const int selected_count = static_cast<int>(SendMessageW(state->queue, LB_GETSELCOUNT, 0, 0));
-      std::vector<int> selected(static_cast<size_t>(std::max(selected_count, 0)));
-      if (selected_count > 0) {
-        SendMessageW(state->queue, LB_GETSELITEMS, selected_count,
-                     reinterpret_cast<LPARAM>(selected.data()));
-      }
+      auto selected = state->files_view.selection();
       if (selected.empty()) {
         const auto found = std::find(state->inputs.begin(), state->inputs.end(), state->input);
         if (found != state->inputs.end()) selected.push_back(static_cast<int>(found - state->inputs.begin()));
@@ -2512,7 +2559,7 @@ void add_or_update_task(AppState* state) {
         state->conversion_tasks.push_back(std::move(task));
       }
     }
-    rebuild_task_list(state);
+    sync_task_list(state);
     EnableWindow(state->cancel_button, !state->conversion_tasks.empty());
     EnableWindow(state->remove_all_tasks, !state->conversion_tasks.empty());
   } catch (const std::exception& error) {
@@ -2670,6 +2717,17 @@ void toggle_preview_fullscreen(AppState* s) {
   layout(s, cr.right, cr.bottom);
 }
 
+constexpr int min_export_width = 380;
+
+int min_files_width(UINT dpi) {
+  return 274 + std::max(54, MulDiv(48, dpi, 96));
+}
+
+int min_preview_width(UINT dpi) {
+  // 238 logical pixels of slider controls plus the gap and curve.
+  return MulDiv(396, dpi, 96);
+}
+
 void layout(AppState* s, int width, int height) {
   if (s->preview_fullscreen && s->edit_workbench) {
     const UINT dpi = GetDpiForWindow(s->window);
@@ -2684,7 +2742,7 @@ void layout(AppState* s, int width, int height) {
                      s->quality, s->quality_value, s->source_folder, s->choose_folder,
                      s->folder_path, s->base_name, s->name_suffix, s->collision,
                      s->use_suffix, s->convert, s->remove_all_tasks, s->cancel_button,
-                     s->tasks_label, s->tasks, s->progress, s->activity_label, s->log}) {
+                     s->tasks_label, s->tasks, s->progress, s->activity_toggle, s->status, s->log}) {
       if (ctl) ShowWindow(ctl, SW_HIDE);
     }
     s->edit_workbench->show(true);
@@ -2692,7 +2750,7 @@ void layout(AppState* s, int width, int height) {
     return;
   }
   for (HWND ctl : {s->title, s->version, s->reset_layout, s->reset_settings,
-                   s->preview_toggle, s->horizontal_splitter, s->activity_label, s->log}) {
+                   s->preview_toggle, s->activity_toggle}) {
     if (ctl) ShowWindow(ctl, SW_SHOW);
   }
   const int margin = 24, gap = 24;
@@ -2710,6 +2768,8 @@ void layout(AppState* s, int width, int height) {
   GetTextExtentPoint32W(dc, version_text, static_cast<int>(wcslen(version_text)), &version_size);
   GetTextMetricsW(dc, &version_metrics);
   SelectObject(dc, previous_font);
+  const int activity_width = 26 + measure_mixed_width(dc, s->font, s->cjk_font,
+      control_text(s->activity_toggle)) + 8;
   ReleaseDC(s->window, dc);
   const int title_y = MulDiv(7, dpi, 96);
   const int baseline = title_y + title_metrics.tmAscent;
@@ -2719,13 +2779,65 @@ void layout(AppState* s, int width, int height) {
   constexpr int section_height = 26;
   constexpr int section_stride = section_height + 2;
   constexpr int first_control_y = 3 + 32;
-  const int max_activity_height = std::max(160, height - (content_top + 450));
-  s->activity_panel_height = std::clamp(s->activity_panel_height, 160, max_activity_height);
-  const int split_y = height - s->activity_panel_height;
-  const int content_bottom = split_y - 10;
   const bool tri = s->preview_enabled;
-  const bool show_left = !tri || !s->left_collapsed;
-  const bool show_right = !tri || !s->right_collapsed;
+  const int min_left = min_files_width(dpi);
+  const int min_right = min_export_width;
+  const int min_center = min_preview_width(dpi);
+  s->narrow_preview = tri && width < 2 * (margin + gap) + min_left + min_center + min_right;
+  const bool single = s->narrow_preview && !s->left_collapsed && !s->right_collapsed;
+  const bool show_left = !tri || (!s->left_collapsed && (!single || s->prefer_left));
+  const bool show_right = !tri || (!s->right_collapsed && (!single || !s->prefer_left));
+
+  const int format_index = static_cast<int>(SendMessageW(s->format, CB_GETCURSEL, 0, 0));
+  const auto& opt = s->format_options[static_cast<size_t>(std::clamp(format_index, 0, 6))];
+  const bool rep_out = format_index == 3 || format_index == 5;
+  const int tr_idx = std::clamp(opt.transfer, 0, rep_out ? 2 : 1);
+  const bool uhdr_out = format_index == 0;
+  const bool gm_out = uhdr_out || (rep_out && tr_idx == 2);
+  const bool tr_out = (format_index == 1 || format_index == 3 || format_index == 5) && !gm_out;
+  const bool sel_gamut = has_selectable_gamut(format_index, opt);
+  const int exp_top = content_top;
+  // DeferWindowPos needs the closed combo height plus its drop-down list.
+  const auto combo_height = [](HWND combo) {
+    RECT bounds{};
+    GetWindowRect(combo, &bounds);
+    return std::max(1, static_cast<int>(bounds.bottom - bounds.top));
+  };
+  constexpr int row_gap = 4;
+  const int format_y = exp_top + first_control_y;
+  const int color_row_y = format_y + combo_height(s->format) + row_gap;
+  const int parameter_row_y = color_row_y +
+      combo_height(format_index == 6 ? s->gainmap_export_format : s->gamut) + row_gap;
+  const bool non_jpeg_gainmap = rep_out && gm_out;
+  const int parameter_height = gm_out
+      ? std::max(combo_height(s->gainmap_resolution), combo_height(s->gainmap_channels))
+      : combo_height(format_index == 2 ? s->tiff_compression : s->transfer);
+  const int after_parameters = parameter_row_y + parameter_height + row_gap;
+  const int transfer_row_y = non_jpeg_gainmap ? after_parameters : parameter_row_y;
+  const int options_y = non_jpeg_gainmap
+      ? transfer_row_y + combo_height(s->transfer) + row_gap : after_parameters;
+  constexpr int name_height = 30;
+  const int name_y = options_y + 62 + 32 + row_gap;
+  const int collision_y = name_y + name_height + row_gap;
+  const int collision_height = combo_height(s->collision);
+  const int action_y = collision_y + collision_height + row_gap;
+  constexpr int action_height = 34;
+  const int tasks_y = action_y + action_height + 8;
+
+  const int min_body = content_top + std::max(450, tri ? MulDiv(348, dpi, 96) : 0);
+  const int min_split = show_right
+      ? std::max(min_body, tasks_y + section_stride + MulDiv(52, dpi, 96) + 12)
+      : min_body;
+  const bool folded = s->activity_collapsed;
+  if (s->running) ShowWindow(s->progress, SW_SHOW);
+  const bool progress_visible = (GetWindowLongPtrW(s->progress, GWL_STYLE) & WS_VISIBLE) != 0;
+  const int max_activity_height = std::max(106, height - min_split);
+  const int split_y = height - (folded ? (progress_visible ? 58 : 44)
+      : std::clamp(s->activity_panel_height, std::min(160, max_activity_height), max_activity_height));
+  ShowWindow(s->horizontal_splitter, folded ? SW_HIDE : SW_SHOW);
+  ShowWindow(s->log, folded ? SW_HIDE : SW_SHOW);
+  ShowWindow(s->status, folded ? SW_SHOW : SW_HIDE);
+  const int content_bottom = split_y - 10;
 
   int left_width = 0, right_width = 0, center_x = margin, center_width = 0, right_x = width - margin;
   if (!tri) {
@@ -2735,32 +2847,20 @@ void layout(AppState* s, int width, int height) {
     right_x = width - margin - right_width;
   } else {
     const int usable = std::max(320, width - margin * 2);
-    const int min_center = std::min(300, usable);
-    const int gaps_w = (show_left ? gap : 0) + (show_right ? gap : 0);
-    int lw = show_left ? std::clamp(s->tri_left_width, 260, std::max(260, usable - min_center - gaps_w)) : 0;
-    int rw = show_right ? std::clamp(s->tri_right_width, 380, std::max(380, usable - min_center - gaps_w)) : 0;
-    const int max_side_sum = std::max(0, usable - min_center - gaps_w);
-    if (lw + rw > max_side_sum && (lw + rw) > 0) {
-      const int over = (lw + rw) - max_side_sum;
-      const int take_l = show_left ? std::min(std::max(0, lw - 240), over * lw / std::max(1, lw + rw)) : 0;
-      lw -= take_l;
-      rw -= std::min(std::max(0, rw - 320), over - take_l);
-      if (lw + rw > max_side_sum) {
-        const int rem = (lw + rw) - max_side_sum;
-        if (show_left) lw = std::max(200, lw - rem / 2);
-        if (show_right) rw = std::max(260, rw - (rem - rem / 2));
-      }
-    }
-    left_width = lw;
-    right_width = rw;
-    if (show_left) s->tri_left_width = left_width;
-    if (show_right) s->tri_right_width = right_width;
+    const int budget = usable - (show_left ? gap : 0) - (show_right ? gap : 0) - min_center;
+    const int left_min = show_left ? min_left : 0;
+    const int right_min = show_right ? min_right : 0;
+    const int spare = std::max(0, budget - left_min - right_min);
+    const int left_extra = show_left ? std::clamp(s->tri_left_width - left_min, 0, spare) : 0;
+    const int right_extra = show_right ? std::clamp(s->tri_right_width - right_min, 0, spare) : 0;
+    const int total = left_extra + right_extra;
+    left_width = left_min + (total > spare ? MulDiv(spare, left_extra, total) : left_extra);
+    right_width = right_min + (total > spare ? spare - (left_width - left_min) : right_extra);
     right_x = width - margin - right_width;
     center_x = margin + (show_left ? left_width + gap : 0);
     center_width = std::max(160, (show_right ? right_x - gap : width - margin) - center_x);
   }
 
-  // Batch positioning with DeferWindowPos to eliminate white/blue artifact squares during resize.
   HDWP dwp = BeginDeferWindowPos(52);
   auto defer_move = [&](HWND h, int x, int y, int w, int ht) {
     if (!h) return;
@@ -2833,7 +2933,6 @@ void layout(AppState* s, int width, int height) {
   ShowWindow(s->luma_summary, SW_HIDE);
   ShowWindow(s->luma_reset, SW_HIDE);
 
-  const int format_index = static_cast<int>(SendMessageW(s->format, CB_GETCURSEL, 0, 0));
   if (!show_right) {
     for (HWND ctl : {s->output_label, s->format, s->representation, s->gamut, s->transfer,
                      s->gainmap_resolution, s->gainmap_channels, s->tiff_compression,
@@ -2846,13 +2945,6 @@ void layout(AppState* s, int width, int height) {
       if (ctl) ShowWindow(ctl, SW_HIDE);
     }
   } else {
-    const auto& opt = s->format_options[static_cast<size_t>(std::clamp(format_index, 0, 6))];
-    const bool rep_out = format_index == 3 || format_index == 5;
-    const int tr_idx = std::clamp(opt.transfer, 0, rep_out ? 2 : 1);
-    const bool uhdr_out = format_index == 0;
-    const bool gm_out = uhdr_out || (rep_out && tr_idx == 2);
-    const bool tr_out = (format_index == 1 || format_index == 3 || format_index == 5) && !gm_out;
-    const bool sel_gamut = has_selectable_gamut(format_index, opt);
     for (HWND ctl : {s->output_label, s->format, s->lossless, s->copy_exif, s->copy_xmp,
                      s->photo_frame_check, s->quality, s->quality_value,
                      s->source_folder, s->choose_folder, s->folder_path,
@@ -2869,66 +2961,57 @@ void layout(AppState* s, int width, int height) {
     ShowWindow(s->gainmap_export_format, format_index == 6 ? SW_SHOW : SW_HIDE);
     ShowWindow(s->gamut, (uhdr_out || sel_gamut) ? SW_SHOW : SW_HIDE);
 
-    const int exp_top = content_top;
     defer_move(s->output_label, right_x, exp_top + 3, right_width, section_height);
-    defer_move(s->format, right_x, exp_top + first_control_y, right_width, 220);
-    defer_move(s->representation, right_x, exp_top + 72, right_width, 150);
-    const bool non_jpeg_gainmap = (format_index == 3 || format_index == 5) &&
-        SendMessageW(s->transfer, CB_GETCURSEL, 0, 0) == 2;
-    const int representation_offset = non_jpeg_gainmap ? 34 : 0;
-    const int color_row_y = exp_top + 72;
+    defer_move(s->format, right_x, format_y, right_width, 220);
+    defer_move(s->representation, right_x, color_row_y, right_width, 150);
     const int gainmap_option_gap = 8;
     const int gainmap_option_width = (right_width - gainmap_option_gap) / 2;
     defer_move(s->gamut, right_x, color_row_y, right_width, 150);
-    const int transfer_row_y = non_jpeg_gainmap ? exp_top + 140 : exp_top + 106;
-    const int parameter_row_y = exp_top + 106;
     defer_move(s->transfer, right_x, transfer_row_y, right_width, 170);
     defer_move(s->gainmap_resolution, right_x, parameter_row_y, gainmap_option_width, 150);
     defer_move(s->gainmap_channels, right_x + gainmap_option_width + gainmap_option_gap,
                parameter_row_y, right_width - gainmap_option_width - gainmap_option_gap, 150);
-    defer_move(s->tiff_compression, right_x, exp_top + 106, right_width, 150);
-    defer_move(s->gainmap_export_format, right_x, exp_top + 72, right_width, 150);
-    const int lower_offset = representation_offset;
+    defer_move(s->tiff_compression, right_x, parameter_row_y, right_width, 150);
+    defer_move(s->gainmap_export_format, right_x, color_row_y, right_width, 150);
     const int option_gap = 6;
     const int option_width = (right_width - option_gap * 3) / 4;
-    defer_move(s->lossless, right_x, exp_top + 142 + lower_offset, option_width, 28);
+    defer_move(s->lossless, right_x, options_y, option_width, 28);
     defer_move(s->copy_exif, right_x + option_width + option_gap,
-               exp_top + 142 + lower_offset, option_width, 28);
+               options_y, option_width, 28);
     defer_move(s->copy_xmp, right_x + (option_width + option_gap) * 2,
-               exp_top + 142 + lower_offset, option_width, 28);
+               options_y, option_width, 28);
     defer_move(s->photo_frame_check, right_x + (option_width + option_gap) * 3,
-               exp_top + 142 + lower_offset, right_width - (option_width + option_gap) * 3, 28);
-    defer_move(s->quality, right_x, exp_top + 174 + lower_offset, right_width - 62, 24);
-    defer_move(s->quality_value, right_x + right_width - 54, exp_top + 174 + lower_offset, 54, 24);
-    defer_move(s->source_folder, right_x, exp_top + 206 + lower_offset, 140, 28);
-    defer_move(s->choose_folder, right_x + 146, exp_top + 204 + lower_offset, 96, 32);
-    defer_move(s->folder_path, right_x + 250, exp_top + 208 + lower_offset, std::max(40, right_width - 250), 24);
-    defer_move(s->base_name, right_x, exp_top + 242 + lower_offset, right_width * 57 / 100, 30);
-    defer_move(s->name_suffix, right_x + right_width * 59 / 100, exp_top + 242 + lower_offset,
-               right_width * 41 / 100, 30);
+               options_y, right_width - (option_width + option_gap) * 3, 28);
+    defer_move(s->quality, right_x, options_y + 32, right_width - 62, 24);
+    defer_move(s->quality_value, right_x + right_width - 54, options_y + 32, 54, 24);
+    defer_move(s->source_folder, right_x, options_y + 64, 140, 28);
+    defer_move(s->choose_folder, right_x + 146, options_y + 62, 96, 32);
+    defer_move(s->folder_path, right_x + 250, options_y + 66, std::max(40, right_width - 250), 24);
+    defer_move(s->base_name, right_x, name_y, right_width * 57 / 100, name_height);
+    defer_move(s->name_suffix, right_x + right_width * 59 / 100, name_y,
+               right_width * 41 / 100, name_height);
     const int collision_width = right_width * 70 / 100;
-    defer_move(s->collision, right_x, exp_top + 278 + lower_offset, collision_width, 110);
-    defer_move(s->use_suffix, right_x + collision_width + 8, exp_top + 278 + lower_offset,
-               right_width - collision_width - 8, 30);
+    defer_move(s->collision, right_x, collision_y, collision_width, 110);
+    defer_move(s->use_suffix, right_x + collision_width + 8, collision_y,
+               right_width - collision_width - 8, collision_height);
     const int action_gap = 10;
-    constexpr int action_height = 38;
     const int task_action_width = (right_width - action_gap * 2) / 3;
-    defer_move(s->convert, right_x, exp_top + 316 + lower_offset, task_action_width, action_height);
+    defer_move(s->convert, right_x, action_y, task_action_width, action_height);
     defer_move(s->remove_all_tasks, right_x + task_action_width + action_gap,
-               exp_top + 316 + lower_offset, task_action_width, action_height);
+               action_y, task_action_width, action_height);
     defer_move(s->cancel_button, right_x + (task_action_width + action_gap) * 2,
-               exp_top + 316 + lower_offset, right_width - task_action_width * 2 - action_gap * 2, action_height);
-    const int tasks_y = exp_top + 362 + lower_offset;
+               action_y, right_width - task_action_width * 2 - action_gap * 2, action_height);
     defer_move(s->tasks_label, right_x, tasks_y, right_width, section_height);
     defer_move(s->tasks, right_x, tasks_y + section_stride, right_width,
-               std::max(100, content_bottom - tasks_y - section_stride));
+               std::max(0, content_bottom - tasks_y - section_stride));
   }
 
-  const bool progress_visible = IsWindowVisible(s->progress) != FALSE;
   const int status_y = split_y + 10;
   const int activity_y = status_y + (progress_visible ? 14 : 0);
   defer_move(s->progress, margin, status_y, width - margin * 2, progress_visible ? 8 : 0);
-  defer_move(s->activity_label, margin, activity_y, width - margin * 2, section_height);
+  defer_move(s->activity_toggle, margin, activity_y, activity_width, section_height);
+  defer_move(s->status, margin + activity_width + 8, activity_y,
+             width - margin * 2 - activity_width - 8, section_height);
   defer_move(s->log, margin, activity_y + section_stride, width - margin * 2,
              std::max(40, height - activity_y - section_stride - margin));
   if (dwp) EndDeferWindowPos(dwp);
@@ -2937,7 +3020,7 @@ void layout(AppState* s, int width, int height) {
     s->edit_workbench->show(tri);
     if (tri) {
       s->edit_workbench->set_collapsed_states(
-          s->left_collapsed, s->right_collapsed, s->edit_workbench->sliders_collapsed());
+          !show_left, !show_right, s->edit_workbench->sliders_collapsed());
       s->edit_workbench->set_bounds(center_x, content_top, center_width,
                                       std::max(180, content_bottom - content_top), dpi);
     }
@@ -2957,38 +3040,6 @@ std::wstring pending_queue_summary(const std::filesystem::path& path) {
   if (!extension.empty() && extension.front() == L'.') extension.erase(extension.begin());
   std::transform(extension.begin(), extension.end(), extension.begin(), towupper);
   return path.filename().wstring() + L"    " + extension + HB_UI(" • Metadata pending");
-}
-
-std::wstring queue_result_summary(const std::filesystem::path& path,
-                                  QueueStatus status) {
-  if (status == QueueStatus::success) {
-    return path.filename().wstring() + HB_UI("    Converted");
-  }
-  if (status == QueueStatus::skipped) {
-    return path.filename().wstring() + HB_UI("    Skipped \u2014 No gain map");
-  }
-  if (status == QueueStatus::failed) {
-    return path.filename().wstring() + HB_UI("    Failed \u2014 Decode error");
-  }
-  return pending_queue_summary(path);
-}
-
-void replace_queue_summary(HWND queue, int index, const std::wstring& text) {
-  const int count = static_cast<int>(SendMessageW(queue, LB_GETCOUNT, 0, 0));
-  if (index < 0 || index >= count) return;
-  std::vector<bool> selected(static_cast<size_t>(count));
-  for (int item = 0; item < count; ++item) {
-    selected[static_cast<size_t>(item)] = SendMessageW(queue, LB_GETSEL, item, 0) > 0;
-  }
-  const int caret = static_cast<int>(SendMessageW(queue, LB_GETCARETINDEX, 0, 0));
-  const int top = static_cast<int>(SendMessageW(queue, LB_GETTOPINDEX, 0, 0));
-  ui::send(queue, LB_DELETESTRING, index, 0);
-  ui::send(queue, LB_INSERTSTRING, index, reinterpret_cast<LPARAM>(text.c_str()));
-  for (int item = 0; item < count; ++item) {
-    if (selected[static_cast<size_t>(item)]) SendMessageW(queue, LB_SETSEL, TRUE, item);
-  }
-  if (caret != LB_ERR) SendMessageW(queue, LB_SETCARETINDEX, caret, FALSE);
-  if (top != LB_ERR) SendMessageW(queue, LB_SETTOPINDEX, top, 0);
 }
 
 void request_preview(AppState* state, const std::filesystem::path& path) {
@@ -3020,15 +3071,14 @@ void load_source(AppState* state, const std::filesystem::path& path) {
       info = hdrbridge::inspect(path);
       if (cached_index < state->input_infos.size()) {
         state->input_infos[cached_index] = info;
-        replace_queue_summary(state->queue, static_cast<int>(cached_index),
-                              queue_summary(path, info));
+        state->files_view.refresh(static_cast<int>(cached_index));
       }
     }
     state->input = path;
     if (cached_index < state->input_statuses.size() &&
         state->input_statuses[cached_index].status == QueueStatus::failed) {
       state->input_statuses[cached_index].status = QueueStatus::pending;
-      InvalidateRect(state->queue, nullptr, FALSE);
+      state->files_view.refresh(static_cast<int>(cached_index));
     }
     const std::wstring path_text = path.wstring();
     const std::wstring inspector_text = source_summary(info);
@@ -3059,7 +3109,7 @@ void load_source(AppState* state, const std::filesystem::path& path) {
       const size_t failed_index = static_cast<size_t>(found - state->inputs.begin());
       if (failed_index < state->input_statuses.size()) {
         state->input_statuses[failed_index].status = QueueStatus::failed;
-        InvalidateRect(state->queue, nullptr, FALSE);
+        state->files_view.refresh(static_cast<int>(failed_index));
       }
     }
     const std::wstring path_text = path.wstring();
@@ -3089,15 +3139,10 @@ void add_sources(AppState* state, const std::vector<std::filesystem::path>& path
     state->inputs.push_back(absolute);
     state->input_infos.emplace_back(std::nullopt);
     state->input_statuses.emplace_back();
-    const auto label = pending_queue_summary(absolute);
-    ui::send(state->queue, LB_ADDSTRING, 0,
-                 reinterpret_cast<LPARAM>(label.c_str()));
   }
-  if (state->inputs.empty()) return;
-  if (first_added >= state->inputs.size()) first_added = 0;
-  SendMessageW(state->queue, LB_SETSEL, FALSE, -1);
-  SendMessageW(state->queue, LB_SETSEL, TRUE, first_added);
-  SendMessageW(state->queue, LB_SETCARETINDEX, first_added, FALSE);
+  if (first_added >= state->inputs.size()) return;
+  state->files_view.set_count(state->inputs.size());
+  state->files_view.select(static_cast<int>(first_added), true);
   load_source(state, state->inputs[first_added]);
   EnableWindow(state->remove, TRUE);
   EnableWindow(state->clear, TRUE);
@@ -3226,13 +3271,8 @@ void choose_output_folder(AppState* state) {
 
 void remove_selected_source(AppState* state) {
   if (state->running) return;
-  const int selection_count = static_cast<int>(SendMessageW(state->queue, LB_GETSELCOUNT, 0, 0));
-  if (selection_count <= 0) return;
-  std::vector<int> selected(static_cast<size_t>(selection_count));
-  if (SendMessageW(state->queue, LB_GETSELITEMS, selection_count,
-                   reinterpret_cast<LPARAM>(selected.data())) == LB_ERR) {
-    return;
-  }
+  const auto selected = state->files_view.selection();
+  if (selected.empty()) return;
   const int first_removed = selected.front();
   bool removed_preview = false;
   for (auto it = selected.rbegin(); it != selected.rend(); ++it) {
@@ -3251,8 +3291,8 @@ void remove_selected_source(AppState* state) {
     if (static_cast<size_t>(index) < state->input_statuses.size()) {
       state->input_statuses.erase(state->input_statuses.begin() + index);
     }
-    ui::send(state->queue, LB_DELETESTRING, index, 0);
   }
+  state->files_view.set_count(state->inputs.size());
   if (removed_preview || state->inputs.empty()) clear_preview(state);
   if (state->inputs.empty()) {
     hdrbridge::clear_input_cache();
@@ -3274,8 +3314,7 @@ void remove_selected_source(AppState* state) {
   const int next = current == state->inputs.end()
       ? std::min(first_removed, static_cast<int>(state->inputs.size()) - 1)
       : static_cast<int>(current - state->inputs.begin());
-  SendMessageW(state->queue, LB_SETSEL, TRUE, next);
-  SendMessageW(state->queue, LB_SETCARETINDEX, next, FALSE);
+  state->files_view.select(next, true);
   load_source(state, state->inputs[static_cast<size_t>(next)]);
 }
 
@@ -3289,7 +3328,7 @@ void clear_sources(AppState* state) {
   state->output.clear();
   clear_preview(state);
   hdrbridge::clear_input_cache();
-  ui::send(state->queue, LB_RESETCONTENT, 0, 0);
+  state->files_view.set_count(0);
   ui::set_text(state->source_path, HB_UI("Drop or add supported HDR still images"));
   set_inspector_text(state, HB_UI("SOURCE INSPECTOR\r\n\r\nNo image selected"), true);
   ui::set_text(state->output_path, HB_UI("No output yet"));
@@ -3318,8 +3357,7 @@ void set_running(AppState* state, bool running) {
   EnableWindow(state->use_suffix, !running);
   EnableWindow(state->collision, !running);
   EnableWindow(state->reset_settings, !running);
-  // Keep the queue scrollable/selectable while work runs; mutation controls
-  // remain disabled, so Delete cannot alter worker indices.
+  // Allow scrolling and selection during conversion, but keep worker indices stable.
   EnableWindow(state->queue, TRUE);
   EnableWindow(state->remove, !running && !state->inputs.empty());
   EnableWindow(state->clear, !running && !state->inputs.empty());
@@ -3338,6 +3376,9 @@ void start_task_queue(AppState* state,
   ShowWindow(state->progress, SW_SHOW);
   SendMessageW(state->progress, PBM_SETPOS, 0, 0);
   set_running(state, true);
+  RECT client{};
+  GetClientRect(state->window, &client);
+  layout(state, client.right, client.bottom);
   const auto tasks = state->conversion_tasks;
   std::vector<size_t> runnable;
   if (selected_task && *selected_task < tasks.size()) {
@@ -3584,12 +3625,20 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       update_mode_ui(raw, false);
     };
     owned->edit_workbench->on_toggle_left = [raw = owned.get()] {
-      raw->left_collapsed = !raw->left_collapsed;
+      if (raw->narrow_preview) {
+        const bool showing = (GetWindowLongPtrW(raw->queue, GWL_STYLE) & WS_VISIBLE) != 0;
+        raw->left_collapsed = showing;
+        raw->prefer_left = true;
+      } else raw->left_collapsed = !raw->left_collapsed;
       RECT rc{}; GetClientRect(raw->window, &rc);
       layout(raw, rc.right, rc.bottom);
     };
     owned->edit_workbench->on_toggle_right = [raw = owned.get()] {
-      raw->right_collapsed = !raw->right_collapsed;
+      if (raw->narrow_preview) {
+        const bool showing = (GetWindowLongPtrW(raw->tasks, GWL_STYLE) & WS_VISIBLE) != 0;
+        raw->right_collapsed = showing;
+        raw->prefer_left = false;
+      } else raw->right_collapsed = !raw->right_collapsed;
       RECT rc{}; GetClientRect(raw->window, &rc);
       layout(raw, rc.right, rc.bottom);
     };
@@ -3612,15 +3661,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->luma_reset = add_control(window, L"BUTTON", HB_UI("Reset"), BS_PUSHBUTTON, IDC_LUMA_RESET);
     owned->output_label = add_control(window, L"STATIC", HB_UI("EXPORT"), SS_LEFT, IDC_OUTPUT_LABEL);
     owned->inspector_label = add_control(window, L"STATIC", HB_UI("SOURCE INSPECTOR"), SS_LEFT, IDC_INSPECTOR_LABEL);
-    owned->activity_label = add_control(window, L"STATIC", HB_UI("ACTIVITY"), SS_LEFT, IDC_ACTIVITY_LABEL);
+    owned->activity_toggle = add_control(window, L"BUTTON", HB_UI("ACTIVITY"),
+                                         BS_PUSHBUTTON | WS_TABSTOP, IDC_ACTIVITY_TOGGLE);
     owned->tasks_label = add_control(window, L"STATIC", HB_UI("TASKS"), SS_LEFT, IDC_TASKS_LABEL);
     owned->open = add_control(window, L"BUTTON", HB_UI("Add files"), BS_PUSHBUTTON, IDC_OPEN);
     owned->source_path = add_control(window, L"STATIC", HB_UI("Drop or add supported HDR still images"), SS_LEFT | SS_PATHELLIPSIS, IDC_SOURCE_PATH);
-    owned->queue = add_control(window, L"LISTBOX", L"", LBS_NOTIFY | LBS_EXTENDEDSEL |
-                               LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_BORDER |
-                               WS_VSCROLL | LBS_NOINTEGRALHEIGHT, IDC_QUEUE);
-    SendMessageW(owned->queue, LB_SETITEMHEIGHT, 0,
-                 MulDiv(26, GetDpiForWindow(window), 96));
+    owned->queue = owned->files_view.create(window, IDC_QUEUE, true);
     owned->remove = add_control(window, L"BUTTON", HB_UI("Remove"), BS_PUSHBUTTON, IDC_REMOVE);
     owned->clear = add_control(window, L"BUTTON", HB_UI("Clear"), BS_PUSHBUTTON, IDC_CLEAR);
     const auto configure_rich = [](HWND rich, bool editable) {
@@ -3715,14 +3761,24 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->remove_all_tasks = add_control(window, L"BUTTON", HB_UI("Remove all"), BS_PUSHBUTTON,
                                           IDC_REMOVE_ALL_TASKS);
     owned->cancel_button = add_control(window, L"BUTTON", HB_UI("Start all"), BS_PUSHBUTTON, IDC_CANCEL);
-    owned->tasks = add_control(window, L"LISTBOX", L"", LBS_NOTIFY | LBS_OWNERDRAWFIXED |
-                               LBS_HASSTRINGS | WS_BORDER | WS_VSCROLL |
-                               LBS_NOINTEGRALHEIGHT, IDC_TASKS);
-    SendMessageW(owned->tasks, LB_SETITEMHEIGHT, 0,
-                 MulDiv(52, GetDpiForWindow(window), 96));
+    owned->tasks = owned->tasks_view.create(window, IDC_TASKS, false);
+    if (!owned->queue || !owned->tasks) return -1;
+    using Event = PixelList::Event;
+    owned->files_view.on_event = [window](Event event, int, int) {
+      if (event == Event::remove) SendMessageW(window, WM_COMMAND, IDC_REMOVE, 0);
+      else if (event == Event::select_all) SendMessageW(window, WM_APP_QUEUE_SELECT_ALL, 0, 0);
+      else SendMessageW(window, WM_COMMAND,
+                        MAKEWPARAM(IDC_QUEUE, event == Event::open ? LBN_DBLCLK : LBN_SELCHANGE), 0);
+    };
+    owned->tasks_view.on_event = [window](Event event, int from, int to) {
+      if (event == Event::reorder) SendMessageW(window, WM_APP_TASK_REORDER, from, to);
+      else if (event == Event::open) SendMessageW(window, WM_COMMAND, MAKEWPARAM(IDC_TASKS, LBN_DBLCLK), 0);
+      else if (event == Event::edit || event == Event::remove)
+        SendMessageW(window, WM_COMMAND, event == Event::edit ? ID_TASK_EDIT : ID_TASK_DELETE, 0);
+    };
     owned->progress = add_control(window, PROGRESS_CLASSW, L"", PBS_SMOOTH, IDC_PROGRESS);
     SendMessageW(owned->progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-    owned->status = add_control(window, L"STATIC", HB_UI("Ready"), SS_LEFT, IDC_STATUS);
+    owned->status = add_control(window, L"STATIC", HB_UI("Ready"), SS_LEFT | SS_ENDELLIPSIS, IDC_STATUS);
     owned->output_path = add_control(window, L"STATIC", HB_UI("No output yet"), SS_LEFT | SS_PATHELLIPSIS, IDC_OUTPUT_PATH);
     owned->log = add_control(window, MSFTEDIT_CLASS, L"",
                              ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_NOHIDESEL, IDC_LOG);
@@ -3734,17 +3790,25 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     EnableWindow(owned->cancel_button, FALSE);
     EnableWindow(owned->remove_all_tasks, FALSE);
     ShowWindow(owned->progress, SW_HIDE);
-    SetWindowSubclass(owned->queue, queue_subclass, 1, 0);
-    SetWindowSubclass(owned->tasks, queue_subclass, 2, 0);
+    for (HWND button : {owned->reset_layout, owned->reset_settings, owned->preview_toggle,
+                        owned->activity_toggle, owned->open, owned->remove, owned->clear,
+                        owned->choose_folder, owned->convert, owned->remove_all_tasks,
+                        owned->cancel_button}) {
+      SetWindowSubclass(button, button_feedback, 1, 0);
+    }
     SetWindowSubclass(owned->vertical_splitter, splitter_subclass, 1, 1);
     SetWindowSubclass(owned->horizontal_splitter, splitter_subclass, 1, 2);
     SetWindowSubclass(owned->files_splitter, splitter_subclass, 1, 3);
     SetWindowSubclass(owned->right_splitter, splitter_subclass, 1, 4);
     const auto static_data = reinterpret_cast<DWORD_PTR>(owned.get());
+    for (HWND panel : {owned->inspector, owned->log,
+                       owned->base_name, owned->name_suffix}) {
+      SetWindowSubclass(panel, panel_frame, 1, static_data);
+    }
     for (HWND label : {owned->title, owned->version, owned->queue_label,
                        owned->look_label, owned->luma_summary,
                        owned->output_label, owned->inspector_label,
-                       owned->activity_label, owned->tasks_label,
+                       owned->tasks_label,
                        owned->source_path, owned->quality_value,
                        owned->folder_path, owned->status, owned->output_path}) {
       SetWindowSubclass(label, mixed_static_subclass, 1, static_data);
@@ -3833,29 +3897,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             const LONG_PTR type = style & BS_TYPEMASK;
             const UINT dpi = GetDpiForWindow(window);
             if (type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON) {
-              HTHEME theme = OpenThemeData(nm->hdr.hwndFrom, L"BUTTON");
-              if (!theme) return CDRF_DODEFAULT;
-              const bool disabled = (nm->uItemState & CDIS_DISABLED) != 0;
-              const bool pressed = (nm->uItemState & CDIS_SELECTED) != 0;
-              const bool hot = (nm->uItemState & CDIS_HOT) != 0;
-              const int part_state = disabled ? PBS_DISABLED :
-                  pressed ? PBS_PRESSED :
-                  hot ? PBS_HOT :
-                  (type == BS_DEFPUSHBUTTON ? PBS_DEFAULTED : PBS_NORMAL);
-              DrawThemeParentBackground(nm->hdr.hwndFrom, nm->hdc, &nm->rc);
-              DrawThemeBackground(theme, nm->hdc, BP_PUSHBUTTON, part_state, &nm->rc, nullptr);
-              RECT text_rc = nm->rc;
-              SetTextColor(nm->hdc, disabled ? state->muted_text_color : state->text_color);
-              draw_mixed_text(nm->hdc, state->font, state->cjk_font,
-                              control_text(nm->hdr.hwndFrom), text_rc,
-                              DT_CENTER | DT_VCENTER);
-              if ((nm->uItemState & CDIS_FOCUS) != 0 &&
-                  (SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
-                RECT focus_rc = nm->rc;
-                InflateRect(&focus_rc, -MulDiv(3, dpi, 96), -MulDiv(3, dpi, 96));
-                DrawFocusRect(nm->hdc, &focus_rc);
-              }
-              CloseThemeData(theme);
+              paint_button(state, *nm);
               return CDRF_SKIPDEFAULT;
             }
             if (type == BS_CHECKBOX || type == BS_AUTOCHECKBOX) {
@@ -3886,7 +3928,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                               DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
               if ((nm->uItemState & CDIS_FOCUS) != 0 &&
                   (SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0) {
-                DrawFocusRect(nm->hdc, &text_rc);
+                RECT line = text_rc;
+                line.top = line.bottom - 2;
+                SetDCBrushColor(nm->hdc, outline(state->dark, true));
+                FillRect(nm->hdc, &line, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
               }
               CloseThemeData(theme);
               return CDRF_SKIPDEFAULT;
@@ -4010,8 +4055,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           else if (from < editing && editing <= to) --state->editing_task;
           else if (to <= editing && editing < from) ++state->editing_task;
         }
-        rebuild_task_list(state);
-        SendMessageW(state->tasks, LB_SETCURSEL, to, 0);
+        sync_task_list(state);
+        state->tasks_view.select(static_cast<int>(to));
       }
       return 0;
     }
@@ -4022,19 +4067,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (target == state->queue) {
         POINT client_point = point;
         ScreenToClient(state->queue, &client_point);
-        const int hit = static_cast<int>(SendMessageW(
-            state->queue, LB_ITEMFROMPOINT, 0,
-            MAKELPARAM(client_point.x, client_point.y)));
-        if (HIWORD(hit) == 0) {
-          const int clicked = LOWORD(hit);
-          if (SendMessageW(state->queue, LB_GETSEL, clicked, 0) <= 0) {
-            SendMessageW(state->queue, LB_SETSEL, FALSE, -1);
-            SendMessageW(state->queue, LB_SETSEL, TRUE, clicked);
-          }
-          SendMessageW(state->queue, LB_SETCARETINDEX, clicked, FALSE);
-        }
-        const int selected = static_cast<int>(SendMessageW(state->queue, LB_GETCARETINDEX, 0, 0));
-        if (selected == LB_ERR || static_cast<size_t>(selected) >= state->inputs.size()) return 0;
+        const int selected = state->files_view.hit(client_point);
+        if (selected < 0) return 0;
+        state->files_view.select(selected, false, state->files_view.selected(selected));
+        if (static_cast<size_t>(selected) >= state->inputs.size()) return 0;
         HMENU menu = CreatePopupMenu();
         ui::append_menu(menu, MF_STRING, ID_CONTEXT_OPEN, HB_UI("Open file"));
         ui::append_menu(menu, MF_STRING, ID_CONTEXT_FOLDER, HB_UI("Open containing folder"));
@@ -4056,19 +4092,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (target == state->tasks) {
         POINT client_point = point;
         ScreenToClient(state->tasks, &client_point);
-        const DWORD hit = static_cast<DWORD>(SendMessageW(
-            state->tasks, LB_ITEMFROMPOINT, 0, MAKELPARAM(client_point.x, client_point.y)));
-        const int hit_index = static_cast<int>(LOWORD(hit));
-        const int task_count = static_cast<int>(SendMessageW(
-            state->tasks, LB_GETCOUNT, 0, 0));
-        RECT hit_rect{};
-        const bool valid_item = HIWORD(hit) == 0 && hit_index >= 0 &&
-            hit_index < task_count &&
-            SendMessageW(state->tasks, LB_GETITEMRECT, hit_index,
-                         reinterpret_cast<LPARAM>(&hit_rect)) != LB_ERR &&
-            PtInRect(&hit_rect, client_point);
-        const bool blank = !valid_item;
-        if (!blank) SendMessageW(state->tasks, LB_SETCURSEL, hit_index, 0);
+        const int hit_index = state->tasks_view.hit(client_point);
+        const bool blank = hit_index < 0;
+        if (!blank) state->tasks_view.select(hit_index);
         if (blank) {
           const bool has_completed = std::any_of(
               state->conversion_tasks.begin(), state->conversion_tasks.end(),
@@ -4100,7 +4126,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             std::erase_if(state->conversion_tasks, [](const ConversionTask& task) {
               return task.status == QueueStatus::success;
             });
-            rebuild_task_list(state);
+            sync_task_list(state);
             EnableWindow(state->cancel_button, !state->conversion_tasks.empty());
             EnableWindow(state->remove_all_tasks, !state->conversion_tasks.empty());
           } else if (command == ID_TASK_REMOVE_ALL) {
@@ -4110,8 +4136,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           }
           return 0;
         }
-        const int selected = static_cast<int>(SendMessageW(state->tasks, LB_GETCURSEL, 0, 0));
-        if (selected == LB_ERR || static_cast<size_t>(selected) >= state->conversion_tasks.size()) return 0;
+        const int selected = state->tasks_view.caret();
+        if (selected < 0 || static_cast<size_t>(selected) >= state->conversion_tasks.size()) return 0;
         const auto& task = state->conversion_tasks[static_cast<size_t>(selected)];
         const bool output_ready = task.status == QueueStatus::success && std::filesystem::exists(task.output);
         HMENU menu = CreatePopupMenu();
@@ -4133,7 +4159,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           state->conversion_tasks[static_cast<size_t>(selected)].status = QueueStatus::pending;
           state->conversion_tasks[static_cast<size_t>(selected)].progress = 0;
           state->conversion_tasks[static_cast<size_t>(selected)].reason.clear();
-          rebuild_task_list(state);
+          sync_task_list(state);
         } else if (command == ID_TASK_DELETE) {
           SendMessageW(window, WM_COMMAND, ID_TASK_DELETE, 0);
         } else if (command == ID_TASK_OPEN_SOURCE) {
@@ -4151,11 +4177,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     case WM_MEASUREITEM: {
       auto* measure = reinterpret_cast<MEASUREITEMSTRUCT*>(lparam);
-      if (measure && (measure->CtlID == IDC_QUEUE || measure->CtlID == IDC_TASKS)) {
-        measure->itemHeight = static_cast<UINT>(MulDiv(
-            measure->CtlID == IDC_TASKS ? 52 : 30, GetDpiForWindow(window), 96));
-        return TRUE;
-      }
       if (measure && measure->CtlType == ODT_COMBOBOX) {
         measure->itemHeight = static_cast<UINT>(MulDiv(
             20, GetDpiForWindow(window), 96));
@@ -4195,34 +4216,38 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         foreground = state->dark ? RGB(112, 181, 255) : RGB(20, 103, 184);
         if (!selected) background = state->dark ? RGB(31, 48, 66) : RGB(226, 240, 255);
       }
-      HBRUSH brush = CreateSolidBrush(background);
-      FillRect(draw->hDC, &draw->rcItem, brush);
-      DeleteObject(brush);
-      const int length = static_cast<int>(SendMessageW(draw->hwndItem, LB_GETTEXTLEN,
-                                                        draw->itemID, 0));
-      std::wstring text(static_cast<size_t>(std::max(length, 0)) + 1u, L'\0');
-      if (length >= 0) SendMessageW(draw->hwndItem, LB_GETTEXT, draw->itemID,
-                                    reinterpret_cast<LPARAM>(text.data()));
-      text.resize(static_cast<size_t>(std::max(length, 0)));
+      const bool hovered = (draw->itemState & ODS_HOTLIGHT) != 0;
+      const bool focused = (draw->itemState & ODS_FOCUS) != 0;
+      if (hovered) background = tint(background, state->text_color, state->dark ? 7 : 5);
+      FillRect(draw->hDC, &draw->rcItem, state->surface_brush);
+      RECT card = draw->rcItem;
+      const int inset = MulDiv(2, GetDpiForWindow(window), 96);
+      InflateRect(&card, -inset, draw->CtlID == IDC_TASKS ? -inset : -1);
+      if (draw->CtlID == IDC_TASKS || selected || hovered || processing || focused) {
+        const auto edge = focused ? outline(state->dark, true) : selected ? tint(background, outline(state->dark, true), 44)
+            : draw->CtlID == IDC_TASKS ? outline(state->dark) : background;
+        rounded_box(draw->hDC, card, background, edge, 5);
+      }
+      std::wstring text;
+      if (draw->CtlID == IDC_TASKS) {
+        if (index >= state->conversion_tasks.size()) return TRUE;
+        text = ui::render(task_summary(state->conversion_tasks[index]));
+      } else {
+        if (index >= state->inputs.size()) return TRUE;
+        text = ui::render(state->input_infos[index]
+            ? queue_summary(state->inputs[index], *state->input_infos[index])
+            : pending_queue_summary(state->inputs[index]));
+      }
       SetBkMode(draw->hDC, TRANSPARENT);
       SetTextColor(draw->hDC, foreground);
       HGDIOBJ original_font = state->font ? SelectObject(draw->hDC, state->font) : nullptr;
       RECT text_rect = draw->rcItem;
       text_rect.left += MulDiv(9, GetDpiForWindow(window), 96);
-      text_rect.right -= MulDiv(draw->CtlID == IDC_TASKS ? 104 : 7,
-                               GetDpiForWindow(window), 96);
+      const int action_width = state->tasks_view.action_width();
+      text_rect.right -= draw->CtlID == IDC_TASKS
+          ? 2 * action_width + MulDiv(8, GetDpiForWindow(window), 96)
+          : MulDiv(7, GetDpiForWindow(window), 96);
       if (draw->CtlID == IDC_TASKS) {
-        RECT card = draw->rcItem;
-        const int card_inset = MulDiv(2, GetDpiForWindow(window), 96);
-        InflateRect(&card, -card_inset, -card_inset);
-        HPEN border_pen = CreatePen(PS_SOLID, 1,
-            state->dark ? RGB(75, 82, 91) : RGB(190, 199, 208));
-        HGDIOBJ old_pen = SelectObject(draw->hDC, border_pen);
-        HGDIOBJ old_brush = SelectObject(draw->hDC, GetStockObject(HOLLOW_BRUSH));
-        Rectangle(draw->hDC, card.left, card.top, card.right, card.bottom);
-        SelectObject(draw->hDC, old_brush);
-        SelectObject(draw->hDC, old_pen);
-        DeleteObject(border_pen);
         const size_t split = text.find(L"\r\n");
         const std::wstring first = text.substr(0, split);
         const std::wstring second = split == std::wstring::npos ? L"" : text.substr(split + 2u);
@@ -4242,7 +4267,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                         DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
         RECT item_progress = card;
         item_progress.left += MulDiv(7, GetDpiForWindow(window), 96);
-        item_progress.right -= MulDiv(103, GetDpiForWindow(window), 96);
+        item_progress.right -= 2 * action_width + MulDiv(7, GetDpiForWindow(window), 96);
         item_progress.top = card.bottom - MulDiv(6, GetDpiForWindow(window), 96);
         item_progress.bottom = card.bottom - MulDiv(3, GetDpiForWindow(window), 96);
         HBRUSH track_brush = CreateSolidBrush(
@@ -4266,9 +4291,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                                         L"Segoe UI Symbol");
         HGDIOBJ prior_action_font = action_font ? SelectObject(draw->hDC, action_font) : nullptr;
         RECT icon_rect = draw->rcItem;
-        icon_rect.left = icon_rect.right - MulDiv(96, GetDpiForWindow(window), 96);
+        icon_rect.left = icon_rect.right - 2 * action_width;
         RECT edit_rect = icon_rect;
-        edit_rect.right = edit_rect.left + (edit_rect.right - edit_rect.left) / 2;
+        edit_rect.right = edit_rect.left + action_width;
         RECT delete_rect = icon_rect;
         delete_rect.left = edit_rect.right;
         ui::draw(draw->hDC, L"✎", -1, &edit_rect,
@@ -4282,7 +4307,6 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                         text_rect, DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS);
       }
       if (original_font) SelectObject(draw->hDC, original_font);
-      if (draw->itemState & ODS_FOCUS) DrawFocusRect(draw->hDC, &draw->rcItem);
       return TRUE;
     }
     case WM_SIZE:
@@ -4290,7 +4314,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       return 0;
     case WM_GETMINMAXINFO: {
       auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-      info->ptMinTrackSize = {980, 760};
+      const UINT dpi = GetDpiForWindow(window);
+      const int side = std::max(min_files_width(dpi), min_export_width);
+      RECT minimum{0, 0, 72 + side + min_preview_width(dpi), 164 + MulDiv(348, dpi, 96)};
+      AdjustWindowRectExForDpi(&minimum, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+      info->ptMinTrackSize = {std::max(980L, minimum.right - minimum.left),
+                              std::max(760L, minimum.bottom - minimum.top)};
       return 0;
     }
     case WM_DROPFILES: {
@@ -4374,6 +4403,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           if (state->edit_workbench) state->edit_workbench->set_frame_preview(state->photo_frame_enabled);
           update_mode_ui(state, false);
           break;
+        case IDC_ACTIVITY_TOGGLE: {
+          state->activity_collapsed = !state->activity_collapsed;
+          BOOL animate = TRUE;
+          SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+          if (!animate || !SetTimer(window, kActivityTimer, 15, nullptr)) {
+            KillTimer(window, kActivityTimer);
+            state->activity_angle = state->activity_collapsed ? 0 : 90;
+          }
+          RECT rc{};
+          GetClientRect(window, &rc);
+          layout(state, rc.right, rc.bottom);
+          InvalidateRect(state->activity_toggle, nullptr, TRUE);
+          save_layout(state);
+          break;
+        }
         case IDC_PREVIEW_TOGGLE: {
           state->preview_enabled = !state->preview_enabled;
           if (state->preview_enabled) {
@@ -4397,13 +4441,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case IDC_OPEN: choose_source(state); break;
         case IDC_QUEUE:
           if (HIWORD(wparam) == LBN_SELCHANGE) {
-            const int selected = static_cast<int>(SendMessageW(state->queue, LB_GETCARETINDEX, 0, 0));
-            if (selected != LB_ERR && static_cast<size_t>(selected) < state->inputs.size()) {
+            const int selected = state->files_view.caret();
+            if (selected >= 0 && static_cast<size_t>(selected) < state->inputs.size()) {
               load_source(state, state->inputs[static_cast<size_t>(selected)]);
             }
           } else if (HIWORD(wparam) == LBN_DBLCLK) {
-            const int selected = static_cast<int>(SendMessageW(state->queue, LB_GETCARETINDEX, 0, 0));
-            if (selected != LB_ERR && static_cast<size_t>(selected) < state->inputs.size()) {
+            const int selected = state->files_view.caret();
+            if (selected >= 0 && static_cast<size_t>(selected) < state->inputs.size()) {
               ShellExecuteW(window, L"open", state->inputs[static_cast<size_t>(selected)].c_str(),
                             nullptr, nullptr, SW_SHOWNORMAL);
             }
@@ -4411,8 +4455,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           break;
         case IDC_TASKS:
           if (HIWORD(wparam) == LBN_DBLCLK) {
-            const int selected = static_cast<int>(SendMessageW(state->tasks, LB_GETCURSEL, 0, 0));
-            if (selected != LB_ERR && static_cast<size_t>(selected) < state->conversion_tasks.size()) {
+            const int selected = state->tasks_view.caret();
+            if (selected >= 0 && static_cast<size_t>(selected) < state->conversion_tasks.size()) {
               const auto& task = state->conversion_tasks[static_cast<size_t>(selected)];
               if (task.status == QueueStatus::success && std::filesystem::exists(task.output)) {
                 ShellExecuteW(window, L"open", task.output.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -4422,12 +4466,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           break;
         case ID_TASK_DELETE: {
           if (state->running) break;
-          const int selected = static_cast<int>(SendMessageW(state->tasks, LB_GETCURSEL, 0, 0));
-          if (selected != LB_ERR && static_cast<size_t>(selected) < state->conversion_tasks.size()) {
+          const int selected = state->tasks_view.caret();
+          if (selected >= 0 && static_cast<size_t>(selected) < state->conversion_tasks.size()) {
             state->conversion_tasks.erase(state->conversion_tasks.begin() + selected);
             if (selected == state->editing_task) cancel_task_edit(state);
             else if (selected < state->editing_task) --state->editing_task;
-            rebuild_task_list(state);
+            sync_task_list(state);
             EnableWindow(state->cancel_button, !state->conversion_tasks.empty());
             EnableWindow(state->remove_all_tasks, !state->conversion_tasks.empty());
           }
@@ -4435,8 +4479,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         case ID_TASK_EDIT: {
           if (state->running) break;
-          const int selected = static_cast<int>(SendMessageW(state->tasks, LB_GETCURSEL, 0, 0));
-          if (selected != LB_ERR && static_cast<size_t>(selected) < state->conversion_tasks.size()) {
+          const int selected = state->tasks_view.caret();
+          if (selected >= 0 && static_cast<size_t>(selected) < state->conversion_tasks.size()) {
             if (!state->has_main_backup) {
               state->format_options[static_cast<size_t>(state->active_format)].suffix =
                   control_text(state->name_suffix);
@@ -4529,7 +4573,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           state->right_panel_width = 620;
           state->tri_left_width = 500;
           state->tri_right_width = 500;
+          KillTimer(window, kActivityTimer);
+          state->activity_angle = 90;
+          state->activity_collapsed = false;
+          state->prefer_left = false;
           state->activity_panel_height = 210;
+          InvalidateRect(state->activity_toggle, nullptr, TRUE);
           state->files_panel_height = 270;
           state->left_collapsed = false;
           state->right_collapsed = false;
@@ -4689,7 +4738,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           if (!state->running) {
             state->conversion_tasks.clear();
             cancel_task_edit(state);
-            rebuild_task_list(state);
+            sync_task_list(state);
             EnableWindow(state->cancel_button, FALSE);
             EnableWindow(state->remove_all_tasks, FALSE);
           }
@@ -4735,7 +4784,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (item->index < state->conversion_tasks.size()) {
         state->conversion_tasks[item->index].progress =
             std::clamp(item->item_progress, 0, 100);
-        InvalidateRect(state->tasks, nullptr, FALSE);
+        state->tasks_view.refresh(static_cast<int>(item->index));
       }
       ShowWindow(state->progress, SW_SHOW);
       SendMessageW(state->progress, PBM_SETPOS, item->overall_progress, 0);
@@ -4747,7 +4796,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           reinterpret_cast<TaskOutputPayload*>(lparam));
       if (item->index < state->conversion_tasks.size()) {
         state->conversion_tasks[item->index].output = std::move(item->output);
-        rebuild_task_list(state);
+        state->tasks_view.refresh(static_cast<int>(item->index));
       }
       return 0;
     }
@@ -4761,7 +4810,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             item->status == QueueStatus::running ? 0 :
             state->conversion_tasks[item->index].progress;
         state->conversion_tasks[item->index].reason = item->reason;
-        rebuild_task_list(state);
+        state->tasks_view.refresh(static_cast<int>(item->index));
       }
       if (item->status == QueueStatus::skipped) {
         append_log(state, HB_UI("SKIPPED  ") + state->conversion_tasks[item->index].source.filename().wstring() +
@@ -4843,17 +4892,27 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             task.reason = L"Interrupted";
           }
         }
-        rebuild_task_list(state);
+        sync_task_list(state);
       }
       KillTimer(window, kProgressResetTimer);
       SendMessageW(state->progress, PBM_SETPOS, 0, 0);
       ShowWindow(state->progress, SW_HIDE);
+      RECT client{};
+      GetClientRect(window, &client);
+      layout(state, client.right, client.bottom);
       ui::set_text(state->status, cancelled ? HB_UI("Cancelled") : HB_UI("Conversion failed"));
       append_log(state, (cancelled ? HB_UI("CANCELLED  ") : HB_UI("ERROR  ")) + *error);
       if (!cancelled) ui::message_box(window, error->c_str(), HB_UI("HDR Bridge conversion error"), MB_OK | MB_ICONERROR);
       return 0;
     }
     case WM_TIMER:
+      if (wparam == kActivityTimer) {
+        const int target = state->activity_collapsed ? 0 : 90;
+        state->activity_angle += std::clamp(target - state->activity_angle, -12, 12);
+        if (state->activity_angle == target) KillTimer(window, kActivityTimer);
+        InvalidateRect(state->activity_toggle, nullptr, FALSE);
+        return 0;
+      }
       if (wparam == kProgressResetTimer) {
         KillTimer(window, kProgressResetTimer);
         SendMessageW(state->progress, PBM_SETPOS, 0, 0);
@@ -4875,15 +4934,31 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
       RECT rect{};
       GetClientRect(window, &rect);
-      if (wparam == 1) {
-        if (state->preview_enabled) state->tri_left_width = point.x - 24 - 8;
-        else state->right_panel_width = rect.right - 24 - point.x - 12;
-      } else if (wparam == 4) {
-        if (state->preview_enabled) state->tri_right_width = rect.right - 24 - point.x - 12;
+      if (wparam == 1 && !state->preview_enabled) {
+        state->right_panel_width = rect.right - point.x - 40;
+      } else if (wparam == 1 || wparam == 4) {
+        const bool left = wparam == 1;
+        const UINT dpi = GetDpiForWindow(window);
+        const int minimum = left ? min_files_width(dpi) : min_export_width;
+        int available = rect.right - 72 - min_preview_width(dpi);
+        HWND opposite = left ? state->tasks : state->queue;
+        if (GetWindowLongPtrW(opposite, GWL_STYLE) & WS_VISIBLE) {
+          RECT bounds{};
+          GetWindowRect(opposite, &bounds);
+          int& other = left ? state->tri_right_width : state->tri_left_width;
+          other = bounds.right - bounds.left;
+          available -= other + 24;
+        }
+        int& requested = left ? state->tri_left_width : state->tri_right_width;
+        const int desired = left ? point.x - 32 : rect.right - point.x - 40;
+        requested = std::clamp(desired, minimum, std::max(minimum, available));
       } else if (wparam == 2) {
-        state->activity_panel_height = rect.bottom - point.y;
+        state->activity_panel_height = std::max(160L, rect.bottom - point.y);
       } else {
-        state->files_panel_height = point.y - 88;
+        RECT queue{};
+        GetWindowRect(state->queue, &queue);
+        MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&queue), 2);
+        state->files_panel_height = point.y - queue.top - 37;
       }
       layout(state, rect.right, rect.bottom);
       return 0;
@@ -4911,7 +4986,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           if (!candidate) candidate = index;
         }
         if (candidate) {
-          SendMessageW(state->queue, LB_SETCARETINDEX, *candidate, FALSE);
+          state->files_view.select(static_cast<int>(*candidate), false, true);
           load_source(state, state->inputs[*candidate]);
         }
       }
@@ -4931,8 +5006,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       save_layout(state);
       if (state->preview_cancel) state->preview_cancel->store(true);
       state->preview_worker.shutdown();
-      RemoveWindowSubclass(state->queue, queue_subclass, 1);
-      RemoveWindowSubclass(state->tasks, queue_subclass, 2);
+      state->files_view.detach();
+      state->tasks_view.detach();
+      for (HWND panel : {state->inspector, state->log,
+                         state->base_name, state->name_suffix}) {
+        RemoveWindowSubclass(panel, panel_frame, 1);
+      }
       RemoveWindowSubclass(state->vertical_splitter, splitter_subclass, 1);
       RemoveWindowSubclass(state->horizontal_splitter, splitter_subclass, 1);
       RemoveWindowSubclass(state->files_splitter, splitter_subclass, 1);
@@ -4940,7 +5019,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       for (HWND label : {state->title, state->version, state->queue_label,
                          state->look_label, state->luma_summary,
                          state->output_label, state->inspector_label,
-                         state->activity_label, state->tasks_label,
+                         state->tasks_label,
                          state->source_path, state->quality_value,
                          state->folder_path, state->status, state->output_path}) {
         RemoveWindowSubclass(label, mixed_static_subclass, 1);
@@ -4979,7 +5058,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                            control == state->look_label ||
                            control == state->output_label ||
                            control == state->inspector_label ||
-                           control == state->activity_label || control == state->status;
+                           control == state->status;
       SetTextColor(dc, primary ? state->text_color : state->muted_text_color);
       return reinterpret_cast<LRESULT>(state->background_brush);
     }

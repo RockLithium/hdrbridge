@@ -1,9 +1,16 @@
 <resources>
-  <color name="app_background">#181B1F</color>
-  <color name="button_surface">#2A2F35</color>
+  <color name="app_background">#121418</color>
+  <color name="list_surface">#191C20</color>
+  <color name="card_surface">#22262C</color>
+  <color name="dialog_surface">#2A2F35</color>
+  <color name="button_surface">#363C44</color>
   <color name="button_text">#EDF0F3</color>
-  <color name="tab_selected">#25394B</color>
-  <color name="button_ripple">#6680B8ED</color>
-  <color name="list_surface">#22272D</color>
-  <color name="list_border">#4D5761</color>
+  <color name="muted_text">#C1C7D0</color>
+  <color name="primary">#A2CBFA</color>
+  <color name="primary_container">#254969</color>
+  <color name="on_primary_container">#D4E8FF</color>
+  <color name="error">#FFB4AB</color>
+  <color name="success">#8CDBA5</color>
+  <color name="error_container">#93000A</color>
+  <color name="on_error_container">#FFDAD6</color>
 </resources>

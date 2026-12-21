@@ -233,15 +233,14 @@ public final class HdrPreviewActivity extends Activity {
     bottomPanel = buildBottomPanel();
     bottomPanel.setElevation(dp(8));
 
-    // Anchor the landscape right rail in a static slot with alpha=1/255 so HyperOS/Skia Vulkan
-    // SurfaceFlinger does not lock VRI's displayFrame crop to the off-screen start position.
+    // A nearly transparent fixed slot prevents HyperOS from clipping the rail to its initial bounds.
     rightSlot = new FrameLayout(this);
     rightSlot.setBackgroundColor(Color.argb(1, 0, 0, 0));
     rightSlot.setWillNotDraw(false);
     rightSlot.setClipChildren(true);
     rightPanel = new LinearLayout(this);
     rightPanel.setOrientation(LinearLayout.VERTICAL);
-    rightPanel.setBackgroundColor(Color.argb(196, 14, 16, 20));
+    rightPanel.setBackgroundColor(panelColor(196));
     rightPanel.setElevation(0f);
     rightPanel.forceHasOverlappingRendering(false);
     rightPanel.setClickable(true);
@@ -253,9 +252,13 @@ public final class HdrPreviewActivity extends Activity {
     landscapeUi = isLandscapeConfig(getResources().getConfiguration());
     applyChromeOrientation(landscapeUi);
 
-    exportOverlay = new FrameLayout(this);
+    exportOverlay = new FrameLayout(this) {
+      @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+        return leavingExport || super.onInterceptTouchEvent(event);
+      }
+    };
+    exportOverlay.setClickable(true);
     exportOverlay.setElevation(dp(16));
-    exportOverlay.setBackgroundColor(Color.rgb(18, 20, 24));
     exportOverlay.setVisibility(View.GONE);
     windowRoot.addView(exportOverlay, new FrameLayout.LayoutParams(-1, -1));
 
@@ -429,7 +432,7 @@ public final class HdrPreviewActivity extends Activity {
     } else {
       topBar.setOrientation(LinearLayout.HORIZONTAL);
       topBar.setGravity(Gravity.CENTER_VERTICAL);
-      topBar.setBackgroundColor(Color.argb(190, 14, 16, 20));
+      topBar.setBackgroundColor(panelColor(190));
       topBar.setElevation(dp(8));
       topBar.setPadding(dp(12), dp(28), dp(12), dp(10));
       topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
@@ -442,7 +445,7 @@ public final class HdrPreviewActivity extends Activity {
       topBar.addView(histToggleBtn, hlp);
       topBar.addView(exportBtnTop, new LinearLayout.LayoutParams(-2, dp(36)));
 
-      bottomPanel.setBackgroundColor(Color.argb(196, 14, 16, 20));
+      bottomPanel.setBackgroundColor(panelColor(196));
       bottomPanel.setElevation(dp(8));
       bottomPanel.setPadding(dp(14), dp(8), dp(14), dp(14));
       rightPanel.setTranslationX(0f);
@@ -506,7 +509,7 @@ public final class HdrPreviewActivity extends Activity {
     LinearLayout bar = new LinearLayout(this);
     bar.setOrientation(LinearLayout.HORIZONTAL);
     bar.setGravity(Gravity.CENTER_VERTICAL);
-    bar.setBackgroundColor(Color.argb(190, 14, 16, 20));
+    bar.setBackgroundColor(panelColor(190));
     bar.setPadding(dp(12), dp(28), dp(12), dp(10));
 
     topRow1 = new LinearLayout(this);
@@ -528,7 +531,7 @@ public final class HdrPreviewActivity extends Activity {
     topTitlesBox.addView(app);
     titleView = new TextView(this);
     titleView.setText(sourceName.isEmpty() ? UiStrings.get(this, "Edit") : sourceName);
-    titleView.setTextColor(Color.WHITE);
+    titleView.setTextColor(getColor(R.color.preview_on_surface));
     titleView.setTextSize(14);
     titleView.setSingleLine(true);
     titleView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -538,11 +541,8 @@ public final class HdrPreviewActivity extends Activity {
       if (exportDraft.format == 6) return;
       photoFrame = !photoFrame;
       exportDraft.photoFrame = photoFrame;
-      v.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
       pushLuma();
     });
-    frameTopBtn.setTag("frame_top_btn");
-    frameTopBtn.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
 
     histToggleBtn = circleBtn("ılı", v -> {
       showHistogram = !showHistogram;
@@ -556,15 +556,16 @@ public final class HdrPreviewActivity extends Activity {
       } else {
         histogramView.setVisibility(View.GONE);
       }
-      histToggleBtn.setBackground(pill(showHistogram ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+      styleToggle(histToggleBtn, showHistogram);
     });
+    styleToggle(frameTopBtn, photoFrame);
+    styleToggle(histToggleBtn, showHistogram);
 
     exportBtnTop = new Button(this);
     exportBtnTop.setText(UiStrings.get(this, "Export"));
     exportBtnTop.setAllCaps(false);
     exportBtnTop.setTextSize(13);
-    exportBtnTop.setTextColor(Color.rgb(25, 20, 18));
-    exportBtnTop.setBackground(pill(Color.rgb(235, 200, 190), 20));
+    UiStyle.button(exportBtnTop, R.color.preview_primary, R.color.preview_on_primary);
     exportBtnTop.setPadding(dp(16), 0, dp(16), 0);
     exportBtnTop.setOnClickListener(v -> openExportOverlay());
     return bar;
@@ -573,28 +574,28 @@ public final class HdrPreviewActivity extends Activity {
   private LinearLayout buildBottomPanel() {
     LinearLayout panel = new LinearLayout(this);
     panel.setOrientation(LinearLayout.VERTICAL);
-    panel.setBackgroundColor(Color.argb(196, 14, 16, 20));
+    panel.setBackgroundColor(panelColor(196));
     panel.setPadding(dp(14), dp(8), dp(14), dp(14));
 
     LinearLayout valRow = new LinearLayout(this);
     valRow.setOrientation(LinearLayout.HORIZONTAL);
     valRow.setGravity(Gravity.CENTER);
     valueReadout = new TextView(this);
-    valueReadout.setTextColor(Color.WHITE);
+    valueReadout.setTextColor(getColor(R.color.preview_on_surface));
     valueReadout.setTextSize(14);
     valueReadout.setGravity(Gravity.CENTER);
     valueReadout.setMinWidth(dp(64));
     valueReadout.setMinHeight(dp(32));
     valueReadout.setPadding(dp(9), 0, dp(9), 0);
-    valueReadout.setBackground(pill(Color.rgb(44, 42, 46), 16));
+    valueReadout.setBackground(UiStyle.ripple(valueReadout, getColor(R.color.preview_surface_container_high),
+        getColor(R.color.preview_primary), 16));
     valueReadout.setOnClickListener(v -> editValue());
     valRow.addView(valueReadout, new LinearLayout.LayoutParams(-2, -2));
 
     modeToggleBtn = new Button(this);
     modeToggleBtn.setAllCaps(false);
     modeToggleBtn.setTextSize(11);
-    modeToggleBtn.setTextColor(Color.rgb(235, 205, 195));
-    modeToggleBtn.setBackground(pill(Color.rgb(44, 42, 46), 12));
+    UiStyle.button(modeToggleBtn, R.color.preview_surface_container_high, R.color.preview_primary);
     modeToggleBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
     modeToggleBtn.setMinHeight(0);
     modeToggleBtn.setMinimumHeight(0);
@@ -618,7 +619,7 @@ public final class HdrPreviewActivity extends Activity {
     LinearLayout capsule = new LinearLayout(this);
     capsule.setOrientation(LinearLayout.HORIZONTAL);
     capsule.setGravity(Gravity.CENTER_VERTICAL);
-    capsule.setBackground(pill(Color.rgb(34, 34, 38), 23));
+    capsule.setBackground(pill(getColor(R.color.preview_surface_container), 23));
     capsule.setPadding(dp(6), 0, dp(6), 0);
 
     Button prevBtn = arrowBtn("‹", v -> ruler.stepPrev());
@@ -682,13 +683,22 @@ public final class HdrPreviewActivity extends Activity {
     return panel;
   }
 
+  private void styleToggle(Button button, boolean active) {
+    if (button == null) return;
+    UiStyle.button(button, active ? R.color.preview_primary_container : R.color.preview_surface_container_high,
+        active ? R.color.preview_on_primary_container : R.color.preview_on_surface);
+  }
+
+  private int panelColor(int alpha) {
+    return (getColor(R.color.preview_surface) & 0x00ffffff) | (alpha << 24);
+  }
+
   private Button circleBtn(String glyph, View.OnClickListener click) {
     Button b = new Button(this);
     b.setText(glyph);
-    b.setTextColor(Color.WHITE);
+    UiStyle.button(b, R.color.preview_surface_container_high, R.color.preview_on_surface);
     b.setTextSize(16);
     b.setAllCaps(false);
-    b.setBackground(pill(Color.rgb(42, 44, 50), 20));
     b.setPadding(0, 0, 0, 0);
     b.setMinWidth(0); b.setMinimumWidth(0);
     b.setMinHeight(0); b.setMinimumHeight(0);
@@ -699,10 +709,9 @@ public final class HdrPreviewActivity extends Activity {
   private Button arrowBtn(String glyph, View.OnClickListener click) {
     Button b = new Button(this);
     b.setText(glyph);
-    b.setTextColor(Color.rgb(235, 200, 190));
+    UiStyle.button(b, android.R.color.transparent, R.color.preview_primary);
     b.setTextSize(22);
     b.setAllCaps(false);
-    b.setBackgroundColor(Color.TRANSPARENT);
     b.setPadding(0, 0, 0, 0);
     b.setMinWidth(0); b.setMinimumWidth(0);
     b.setOnClickListener(click);
@@ -713,7 +722,6 @@ public final class HdrPreviewActivity extends Activity {
     LinearLayout box = new LinearLayout(this);
     box.setOrientation(LinearLayout.VERTICAL);
     box.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.TOP);
-    box.setBackground(pill(Color.TRANSPARENT, 16));
     box.setPadding(dp(4), dp(7), dp(4), dp(7));
     box.setClickable(true);
     box.setFocusable(true);
@@ -721,7 +729,7 @@ public final class HdrPreviewActivity extends Activity {
     TextView iv = new TextView(this);
     iv.setText(icon);
     iv.setTextSize(14);
-    iv.setTextColor(Color.WHITE);
+    iv.setTextColor(getColor(R.color.preview_on_surface));
     iv.setGravity(Gravity.CENTER);
     iv.setIncludeFontPadding(false);
     box.addView(iv, new LinearLayout.LayoutParams(-1, dp(20)));
@@ -729,7 +737,7 @@ public final class HdrPreviewActivity extends Activity {
     TextView lv = new TextView(this);
     lv.setText(label);
     lv.setTextSize(11);
-    lv.setTextColor(Color.WHITE);
+    lv.setTextColor(getColor(R.color.preview_on_surface));
     lv.setGravity(Gravity.CENTER);
     lv.setIncludeFontPadding(false);
     lv.setLineSpacing(dp(1), 1f);
@@ -832,7 +840,7 @@ public final class HdrPreviewActivity extends Activity {
     updateHistogramPlacement();
     histogramView.setVisibility(chromeVisible && showHistogram ? View.VISIBLE : View.GONE);
     histogramView.setAlpha(chromeVisible && showHistogram ? 1f : 0f);
-    if (frameTopBtn != null) frameTopBtn.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+
     if (chromeVisible) {
       if (landscapeUi) rightSlot.bringToFront();
       else { topBar.bringToFront(); bottomPanel.bringToFront(); }
@@ -946,10 +954,7 @@ public final class HdrPreviewActivity extends Activity {
     final float fs1 = s1, fx1 = x1, fy1 = y1;
     final boolean doMoveImg = moveImg && (Math.abs(fs1 - s0) > 1e-4f || Math.abs(fx1 - x0) > 0.5f || Math.abs(fy1 - y0) > 0.5f);
 
-    // NOTE: On HDR SurfaceView + Skia Vulkan (MIUI/HyperOS), animating translationX/alpha alone on
-    // rightPanel does NOT trigger a compositor frame until a View invalidates its canvas. Keep
-    // rightPanel INVISIBLE when hidden (zero layout stall) and force a full windowRoot invalidate
-    // on every ValueAnimator frame so the slide/fade runs smoothly at display refresh rate.
+    // On MIUI/HyperOS, translating the rail over HDR content can stall without a redraw.
     fitAnim = android.animation.ValueAnimator.ofFloat(0f, 1f);
     fitAnim.setDuration(220);
     fitAnim.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
@@ -1014,8 +1019,7 @@ public final class HdrPreviewActivity extends Activity {
     });
     fitAnim.start();
 
-    if (frameTopBtn != null) frameTopBtn.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
-    if (histToggleBtn != null) histToggleBtn.setBackground(pill(showHistogram ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    styleToggle(histToggleBtn, showHistogram);
     if (showing && showHistogram) {
       histogramView.bringToFront();
       pushLuma();
@@ -1042,8 +1046,8 @@ public final class HdrPreviewActivity extends Activity {
     for (int i = 0; i < 3; i++) {
       if (toolBtns[i] == null) continue;
       boolean sel = (i == activeTool);
-      toolBtns[i].setBackground(pill(sel ? Color.rgb(230, 195, 185) : Color.TRANSPARENT, 16));
-      int fg = sel ? Color.rgb(26, 20, 18) : Color.WHITE;
+      int fg = sel ? getColor(R.color.preview_on_primary) : getColor(R.color.preview_on_surface);
+      toolBtns[i].setBackground(UiStyle.ripple(toolBtns[i], sel ? getColor(R.color.preview_primary) : Color.TRANSPARENT, fg, 16));
       if (toolIcons[i] != null) toolIcons[i].setTextColor(fg);
       if (toolLabels[i] != null) toolLabels[i].setTextColor(fg);
     }
@@ -1096,7 +1100,7 @@ public final class HdrPreviewActivity extends Activity {
     private boolean changed;
 
     ValueDialog(AdjustmentInput input, double value) {
-      super(HdrPreviewActivity.this, android.R.style.Theme_Material_Dialog_NoActionBar);
+      super(HdrPreviewActivity.this, R.style.PreviewValueDialog);
       this.input = input;
       Window window = getWindow();
       window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -1108,10 +1112,10 @@ public final class HdrPreviewActivity extends Activity {
 
       LinearLayout body = new LinearLayout(getContext());
       body.setOrientation(LinearLayout.VERTICAL);
-      body.setBackground(pill(Color.rgb(34, 34, 38), 18));
+      body.setBackground(pill(getColor(R.color.preview_surface_container), 18));
       body.setPadding(dp(16), dp(12), dp(16), dp(10));
       TextView title = new TextView(getContext());
-      title.setTextColor(Color.rgb(235, 205, 195));
+      title.setTextColor(getColor(R.color.preview_primary));
       title.setText(String.format(Locale.ROOT, "%s   %s – %s%s",
           UiStrings.get(HdrPreviewActivity.this, input.label),
           input.format(input.min), input.format(input.max), input.unit));
@@ -1148,8 +1152,7 @@ public final class HdrPreviewActivity extends Activity {
       row.addView(field, new LinearLayout.LayoutParams(dp(100), -2, 1));
       Button cancel = circleBtn(UiStrings.get(HdrPreviewActivity.this, "Cancel"), v -> cancel());
       Button done = circleBtn(UiStrings.get(HdrPreviewActivity.this, "Done"), v -> commit());
-      done.setBackground(pill(Color.rgb(235, 200, 190), 20));
-      done.setTextColor(Color.rgb(25, 20, 18));
+      UiStyle.button(done, R.color.preview_primary, R.color.preview_on_primary);
       for (Button b : new Button[]{cancel, done}) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(72), dp(40));
         lp.setMarginStart(dp(8));
@@ -1324,8 +1327,7 @@ public final class HdrPreviewActivity extends Activity {
       }
       requestRender();
     }
-    View ft = topBar != null ? topBar.findViewWithTag("frame_top_btn") : null;
-    if (ft != null) ft.setBackground(pill(photoFrame ? Color.rgb(70, 120, 180) : Color.rgb(42, 44, 50), 20));
+    styleToggle(frameTopBtn, photoFrame);
     updateReadout();
   }
 
@@ -1381,7 +1383,77 @@ public final class HdrPreviewActivity extends Activity {
     }
   }
 
+  private boolean leavingExport;
+  private android.window.OnBackInvokedCallback exportBack;
+  private android.animation.ValueAnimator exportTransition;
+
+  private void cancelExportTransition() {
+    if (exportTransition == null) return;
+    exportTransition.removeAllListeners();
+    exportTransition.cancel();
+    exportTransition = null;
+  }
+
+  private void animateExport(View page, boolean entering) {
+    if (Build.VERSION.SDK_INT < 34) return;
+    cancelExportTransition();
+    // Keep the window covered so HDR compositors don't reuse the first frame's crop.
+    ColorDrawable backdrop = (ColorDrawable) exportOverlay.getBackground();
+    if (entering) {
+      backdrop.setAlpha(1);
+      page.setTranslationX(dp(96));
+      page.setAlpha(0f);
+    }
+    float fromX = page.getTranslationX(), toX = entering ? 0f : dp(96);
+    float fromAlpha = page.getAlpha(), toAlpha = entering ? 1f : 0f;
+    int fadeDelay = entering ? 50 : 35;
+    int fadeDuration = 83;
+    int slideDuration = 450;
+    int duration = entering ? slideDuration : fadeDelay + fadeDuration;
+    android.view.animation.Interpolator motion = android.view.animation.AnimationUtils.loadInterpolator(
+        this, android.R.interpolator.fast_out_extra_slow_in);
+    exportTransition = android.animation.ValueAnimator.ofFloat(0f, duration);
+    exportTransition.setDuration(duration);
+    exportTransition.setInterpolator(new android.view.animation.LinearInterpolator());
+    exportTransition.addUpdateListener(anim -> {
+      float elapsed = (float) anim.getAnimatedValue();
+      float slide = motion.getInterpolation(elapsed / slideDuration);
+      float fade = Math.max(0f, Math.min(1f, (elapsed - fadeDelay) / fadeDuration));
+      float alpha = fromAlpha + (toAlpha - fromAlpha) * fade;
+      backdrop.setAlpha(Math.max(1, Math.round(alpha * 255)));
+      page.setAlpha(alpha);
+      page.setTranslationX(fromX + (toX - fromX) * slide);
+      exportOverlay.invalidate();
+      windowRoot.invalidate();
+    });
+    exportTransition.addListener(new android.animation.AnimatorListenerAdapter() {
+      @Override public void onAnimationEnd(android.animation.Animator animation) {
+        exportTransition = null;
+        if (entering || isDestroyed()) return;
+        exportOverlay.setVisibility(View.GONE);
+        exportOverlay.removeAllViews();
+        detachExportBack();
+        leavingExport = false;
+        exportBtnTop.requestFocus();
+      }
+    });
+    exportTransition.start();
+  }
+
+  private void closeExport() {
+    if (leavingExport || exportOverlay.getVisibility() != View.VISIBLE) return;
+    leavingExport = true;
+    View page = exportOverlay.getChildAt(0);
+    page.requestFocus();
+    getSystemService(android.view.inputmethod.InputMethodManager.class)
+        .hideSoftInputFromWindow(page.getWindowToken(), 0);
+    animateExport(page, false);
+  }
+
   private void openExportOverlay() {
+    if (Build.VERSION.SDK_INT < 34 || leavingExport) return;
+    boolean entering = exportOverlay.getVisibility() != View.VISIBLE;
+    if (!entering) cancelExportTransition();
     final boolean land = landscapeUi;
     exportOverlay.removeAllViews();
     LinearLayout root = new LinearLayout(this);
@@ -1390,7 +1462,7 @@ public final class HdrPreviewActivity extends Activity {
 
     TextView heading = new TextView(this);
     heading.setText(UiStrings.get(this, "Export"));
-    heading.setTextColor(Color.WHITE);
+    heading.setTextColor(getColor(R.color.preview_on_surface));
     heading.setTextSize(land ? 18 : 20);
     root.addView(heading);
 
@@ -1404,9 +1476,8 @@ public final class HdrPreviewActivity extends Activity {
     Button backBtn = new Button(this);
     backBtn.setText(UiStrings.get(this, "Back"));
     backBtn.setAllCaps(false);
-    backBtn.setTextColor(Color.WHITE);
-    backBtn.setBackground(pill(Color.rgb(44, 46, 54), 20));
-    backBtn.setOnClickListener(v -> exportOverlay.setVisibility(View.GONE));
+    UiStyle.button(backBtn, R.color.preview_surface_container_highest, R.color.preview_on_surface);
+    backBtn.setOnClickListener(v -> closeExport());
     LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(land ? 38 : 42), 1);
     blp.setMarginEnd(dp(8));
     footer.addView(backBtn, blp);
@@ -1414,11 +1485,10 @@ public final class HdrPreviewActivity extends Activity {
     Button queueBtn = new Button(this);
     queueBtn.setText(UiStrings.get(this, editingTaskIndex >= 0 ? "Update" : "Queue"));
     queueBtn.setAllCaps(false);
-    queueBtn.setTextColor(Color.rgb(25, 20, 18));
-    queueBtn.setBackground(pill(Color.rgb(235, 200, 190), 20));
+    UiStyle.button(queueBtn, R.color.preview_primary, R.color.preview_on_primary);
     queueBtn.setOnClickListener(v -> {
       try {
-        queueEditor(null);
+        if (!leavingExport) queueEditor(null);
       } catch (Exception e) {
         android.widget.Toast.makeText(this, AppModel.message(e), android.widget.Toast.LENGTH_LONG).show();
       }
@@ -1586,20 +1656,22 @@ public final class HdrPreviewActivity extends Activity {
       boolean forcedLossless = f == 1 || f == 2;
       CheckBox losslessChk = darkCheck(UiStrings.get(this, "Lossless"), forcedLossless || exportDraft.lossless);
       losslessChk.setEnabled(f == 3 || f == 4);
-      losslessChk.setOnCheckedChangeListener((b, c) -> { exportDraft.lossless = c; renderForm[0].run(); });
       CheckBox exifChk = darkCheck("EXIF", !photoFrame && f != 6 && exportDraft.exif);
       exifChk.setEnabled(!photoFrame && f != 6);
-      exifChk.setOnCheckedChangeListener((b, c) -> exportDraft.exif = c);
+      exifChk.setOnCheckedChangeListener((b, c) -> { if (!photoFrame) exportDraft.exif = c; });
       CheckBox xmpChk = darkCheck("XMP", !photoFrame && f != 6 && exportDraft.xmp);
       xmpChk.setEnabled(!photoFrame && f != 6);
-      xmpChk.setOnCheckedChangeListener((b, c) -> exportDraft.xmp = c);
+      xmpChk.setOnCheckedChangeListener((b, c) -> { if (!photoFrame) exportDraft.xmp = c; });
       CheckBox frameChk = darkCheck(UiStrings.get(this, "Frame"), f != 6 && photoFrame);
       frameChk.setEnabled(f != 6);
       frameChk.setOnCheckedChangeListener((b, c) -> {
         exportDraft.setFrameFromControls(c, exifChk.isChecked(), xmpChk.isChecked());
         photoFrame = exportDraft.photoFrame;
+        exifChk.setChecked(!photoFrame && exportDraft.exif);
+        xmpChk.setChecked(!photoFrame && exportDraft.xmp);
+        exifChk.setEnabled(!photoFrame);
+        xmpChk.setEnabled(!photoFrame);
         pushLuma();
-        renderForm[0].run();
       });
       checks.addView(losslessChk, new LinearLayout.LayoutParams(0, dp(32), 1));
       checks.addView(exifChk, new LinearLayout.LayoutParams(0, dp(32), 1));
@@ -1614,6 +1686,10 @@ public final class HdrPreviewActivity extends Activity {
         TextView qLbl = darkLabel(UiStrings.format(this, comp ? "Compression: %s" : "Quality: %s", exportDraft.quality));
         formBottom.addView(qLbl);
         SeekBar qBar = new SeekBar(this);
+        losslessChk.setOnCheckedChangeListener((b, checked) -> {
+          exportDraft.lossless = checked;
+          qBar.setEnabled(!checked);
+        });
         qBar.setMax(maxQ - 1);
         qBar.setProgress(exportDraft.quality - 1);
         qBar.setEnabled(!((f == 3 || f == 4) && exportDraft.lossless) && !(f == 2 && !exportDraft.compressed));
@@ -1635,7 +1711,7 @@ public final class HdrPreviewActivity extends Activity {
       sufRow.addView(sufChk);
       android.widget.EditText sufEdit = new android.widget.EditText(this);
       sufEdit.setSingleLine();
-      sufEdit.setTextColor(Color.WHITE);
+      UiStyle.field(sufEdit);
       sufEdit.setText(exportDraft.suffix);
       sufEdit.setEnabled(exportDraft.useSuffix);
       sufChk.setOnCheckedChangeListener((b, c) -> {
@@ -1654,7 +1730,16 @@ public final class HdrPreviewActivity extends Activity {
     renderForm[0].run();
 
     exportOverlay.addView(root, new FrameLayout.LayoutParams(-1, -1));
+    exportOverlay.setBackground(new ColorDrawable(getColor(R.color.preview_surface)));
+    root.setFocusableInTouchMode(true);
     exportOverlay.setVisibility(View.VISIBLE);
+    root.requestFocus();
+    if (entering) {
+      exportBack = this::closeExport;
+      getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+          android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, exportBack);
+      animateExport(root, true);
+    }
     exportOverlay.bringToFront();
   }
 
@@ -1672,29 +1757,32 @@ public final class HdrPreviewActivity extends Activity {
     ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
       @Override public View getView(int pos, View cv, android.view.ViewGroup parent) {
         TextView tv = (TextView) super.getView(pos, cv, parent);
-        tv.setTextColor(Color.WHITE);
-        tv.setPadding(dp(10), dp(8), dp(10), dp(8));
+        tv.setTextColor(getColor(R.color.preview_on_surface));
+        UiStyle.selection(tv);
         return tv;
       }
     };
     ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
     s.setAdapter(ad);
     s.setSelection(Math.max(0, Math.min(items.length - 1, selection)));
-    s.setBackgroundColor(Color.rgb(36, 38, 44));
+    UiStyle.spinner(s);
     return s;
   }
 
   private CheckBox darkCheck(String text, boolean checked) {
     CheckBox c = new CheckBox(this);
     c.setText(text);
-    c.setTextColor(Color.WHITE);
+    c.setSingleLine();
+    c.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+    int ink = getColor(R.color.preview_on_surface);
+    c.setTextColor(UiStyle.enabledColors(ink, (ink & 0xffffff) | 0x66000000));
     c.setChecked(checked);
     return c;
   }
 
   @Override public void onBackPressed() {
     if (exportOverlay != null && exportOverlay.getVisibility() == View.VISIBLE) {
-      exportOverlay.setVisibility(View.GONE);
+      closeExport();
       return;
     }
     super.onBackPressed();
@@ -1767,8 +1855,7 @@ public final class HdrPreviewActivity extends Activity {
     GestureDetector gestures = new GestureDetector(this,
         new GestureDetector.SimpleOnGestureListener() {
           @Override public boolean onDown(MotionEvent e) {
-            // Only cancel rubber-band spring-back on touch-down; let a mid-chrome single tap
-            // reverse smoothly from the current animated position in applyChromeVisibility().
+            // Stop spring-back but let a second tap reverse the running panel animation.
             if (bounceAnim != null) { bounceAnim.cancel(); bounceAnim = null; }
             return true;
           }
@@ -1790,7 +1877,7 @@ public final class HdrPreviewActivity extends Activity {
               float ry = Math.abs(y - bounds[1]) > 0.5f ? 0.35f : 1.0f;
               x -= dx * rx;
               y -= dy * ry;
-              // Preserve isFit while rubber-banding from Fit so spring-back returns cleanly to Fit mode.
+              // Keep Fit active through spring-back.
             }
             requestRender();
             return true;
@@ -2093,7 +2180,17 @@ public final class HdrPreviewActivity extends Activity {
         .setOnCancelListener(d -> finish()).show();
   }
 
+  private void detachExportBack() {
+    if (Build.VERSION.SDK_INT >= 34 && exportBack != null) {
+      getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(exportBack);
+      exportBack = null;
+    }
+  }
+
   @Override public void onDestroy() {
+    leavingExport = false;
+    cancelExportTransition();
+    detachExportBack();
     if (valueDialog != null) valueDialog.dismiss();
     if (hdrDisplay != null && Build.VERSION.SDK_INT >= 34) {
       hdrDisplay.unregisterHdrSdrRatioChangedListener(hdrRatioListener);

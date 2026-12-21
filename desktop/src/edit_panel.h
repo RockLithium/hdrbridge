@@ -31,6 +31,21 @@
 
 namespace hdrbridge::desktop {
 
+// Paint each border pixel once to keep translucent edges and corners equally opaque.
+inline void draw_plot_border(Gdiplus::Graphics& g, int w, int h, Gdiplus::Color color) {
+  if (w < 2 || h < 2) return;
+  const auto smoothing = g.GetSmoothingMode();
+  g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+  Gdiplus::SolidBrush brush(color);
+  g.FillRectangle(&brush, 0, 0, w, 1);
+  g.FillRectangle(&brush, 0, h - 1, w, 1);
+  if (h > 2) {
+    g.FillRectangle(&brush, 0, 1, 1, h - 2);
+    g.FillRectangle(&brush, w - 1, 1, 1, h - 2);
+  }
+  g.SetSmoothingMode(smoothing);
+}
+
 inline double ep_nits_to_pq(double nits) {
   const double y = std::clamp(nits / 10000.0, 0.0, 1.0);
   const double ym = std::pow(y, 2610.0 / 16384.0);
@@ -475,6 +490,19 @@ class EditWorkbench {
                     static_cast<float>(rc.bottom) / img_h_);
   }
 
+  void place_zoom(int x, int y, int width, int height) {
+    MoveWindow(zoom_combo_, x, y, width, MulDiv(220, dpi_, 96), TRUE);
+    RECT bounds{};
+    GetWindowRect(zoom_combo_, &bounds);
+    const int delta = height - (bounds.bottom - bounds.top);
+    if (delta != 0) {
+      constexpr WPARAM selection = static_cast<WPARAM>(-1);
+      const int item = static_cast<int>(SendMessageW(zoom_combo_, CB_GETITEMHEIGHT, selection, 0));
+      if (item > 0 && item + delta > 0)
+        SendMessageW(zoom_combo_, CB_SETITEMHEIGHT, selection, item + delta);
+    }
+  }
+
   void layout(int w, int h) {
     if (fullscreen_ || sliders_collapsed_) finish_value_edit(true);
     const int d = dpi_;
@@ -495,7 +523,7 @@ class EditWorkbench {
       const int by = ch + MulDiv(4, d, 96);
       const int pad = MulDiv(10, d, 96);
       MoveWindow(fullscreen_btn_, w - btn_s - pad, by, btn_s, btn_s, TRUE);
-      MoveWindow(zoom_combo_, w - btn_s - pad - MulDiv(122, d, 96), by, MulDiv(116, d, 96), MulDiv(220, d, 96), TRUE);
+      place_zoom(w - btn_s - pad - MulDiv(122, d, 96), by, MulDiv(116, d, 96), btn_s);
       return;
     }
     for (HWND ctl : {toggle_left_btn_, header_label_, readout_top_, frame_btn_,
@@ -528,7 +556,7 @@ class EditWorkbench {
     const int by = hdr_h + canvas_h + MulDiv(4, d, 96);
     MoveWindow(sliders_toggle_btn_, 0, by, btn_s, btn_s, TRUE);
     MoveWindow(fullscreen_btn_, w - btn_s, by, btn_s, btn_s, TRUE);
-    MoveWindow(zoom_combo_, w - btn_s - MulDiv(118, d, 96), by, MulDiv(112, d, 96), MulDiv(220, d, 96), TRUE);
+    place_zoom(w - btn_s - MulDiv(118, d, 96), by, MulDiv(112, d, 96), btn_s);
 
     const int sw_vis = sliders_collapsed_ ? SW_HIDE : SW_SHOW;
     for (HWND ctl : {curve_, lbl_nits_, sl_nits_, readout_nits_, eye_lift_,
@@ -775,7 +803,7 @@ class EditWorkbench {
                       dot(lms,float3(-0.02594990,-0.09891371,1.12486361)));
       }
       float3 map_sc(float3 sc) {
-        // Preserve signed scRGB values (legal wide-gamut P3/Rec.2020 negative components) when bypassing!
+        // Wide-gamut colors can have negative scRGB components.
         if (map1.x > 0.5) return sc;
         float p_n = map0.x, t_n = map0.y;
         float bias = clamp(map0.z, 0.005, 0.995), boost = max(map0.w, 0.0);
@@ -837,7 +865,7 @@ class EditWorkbench {
           float a = saturate(c0.a);
           float3 mapped = map_sc(a > 0.0 ? c0.rgb / a : float3(0, 0, 0));
           if (lod.z > 0.5) {
-            // Rounded Frame foreground pass (blended over Pass 1 blurred bg+shadow with SRC_ALPHA, INV_SRC_ALPHA).
+            // Blend the rounded photo over the blurred background and shadow.
             float2 puv = inp.uv * rect.xy + rect.zw;
             float ia = max(map1.w, 0.1);
             float2 metric = float2(ia, 1.0);
@@ -847,7 +875,7 @@ class EditWorkbench {
             float mask = 1.0 - smoothstep(-0.0018, 0.0018, d);
             return float4(mapped, mask * a);
           }
-          // Normal preview: straight RGB lifted BEFORE compositing over black background.
+          // Lift straight RGB before compositing over black.
           return float4(mapped * a, 1.0);
         }
         float2 uv = inp.uv * rect.xy + rect.zw;
@@ -857,8 +885,7 @@ class EditWorkbench {
           float4 s = tex0.Sample(smp0, uv);
           return composite_hist(inp.uv, s.a > 0.0 ? map_sc(s.rgb / s.a) * saturate(s.a) : float3(0,0,0));
         }
-        // Frame Pass 1: blurred background + rounded-rect drop shadow only!
-        // Foreground photo is drawn in Pass 2 using tiled mipmaps; text/logo in Pass 3.
+        // Draw the background and shadow before the tiled photo and captions.
         float3 bg = tex_bg.Sample(smp0, uv).rgb;
         float2 bmin = fbox.xy;
         float2 bmax = fbox.xy + fbox.zw;
@@ -1003,7 +1030,6 @@ class EditWorkbench {
     Gdiplus::Bitmap bmp(hw, hh, hw * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(px.data()));
     {
       Gdiplus::Graphics g(&bmp);
-      g.Clear(Gdiplus::Color(0, 0, 0, 0));
       RECT rc{0, 0, hw, hh};
       draw_histogram_gp(g, rc);
     }
@@ -1444,8 +1470,9 @@ class EditWorkbench {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
     const float w = static_cast<float>(rc.right - rc.left), h = static_cast<float>(rc.bottom - rc.top);
-    Gdiplus::SolidBrush bg(Gdiplus::Color(255, 18, 20, 24));
-    g.FillRectangle(&bg, 0.0f, 0.0f, w, h);
+    using Gdiplus::Color;
+    // Clear fully so antialiasing leaves no stale pixels beneath the translucent border.
+    g.Clear(dark_ ? Color(255, 18, 20, 24) : Color(255, 250, 252, 254));
     const float pad_l = static_cast<float>(MulDiv(34, dpi_, 96));
     const float pad_b = static_cast<float>(MulDiv(22, dpi_, 96));
     const float pad_t = static_cast<float>(MulDiv(12, dpi_, 96));
@@ -1453,8 +1480,8 @@ class EditWorkbench {
     const float gx = pad_l, gy = pad_t, gw = std::max(10.0f, w - pad_l - pad_r), gh = std::max(10.0f, h - pad_t - pad_b);
 
     Gdiplus::Font font(L"Segoe UI", static_cast<Gdiplus::REAL>(MulDiv(10, dpi_, 96)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::SolidBrush txt_br(Gdiplus::Color(215, 205, 214, 228));
-    Gdiplus::Pen grid_pen(Gdiplus::Color(70, 160, 172, 192), 1.0f);
+    Gdiplus::SolidBrush txt_br(dark_ ? Color(215, 205, 214, 228) : Color(215, 35, 46, 62));
+    Gdiplus::Pen grid_pen(dark_ ? Color(70, 160, 172, 192) : Color(70, 72, 84, 104), 1.0f);
     grid_pen.SetDashStyle(Gdiplus::DashStyleDash);
     static constexpr double kTicks[4] = {0.0, 203.0, 1000.0, 10000.0};
     static const wchar_t* kTickLbls[4] = {L"0", L"203", L"1k", L"10k"};
@@ -1469,10 +1496,12 @@ class EditWorkbench {
       g.DrawString(kTickLbls[i], -1, &font, Gdiplus::RectF(tx - 18, gy + gh + 2, 36, pad_b), &sf_c, &txt_br);
       g.DrawString(kTickLbls[i], -1, &font, Gdiplus::RectF(2, ty - 8, pad_l - 4, 16), &sf_r, &txt_br);
     }
-    Gdiplus::Pen diag(Gdiplus::Color(110, 190, 198, 212), 1.0f); diag.SetDashStyle(Gdiplus::DashStyleDot);
+    Gdiplus::Pen diag(dark_ ? Color(110, 190, 198, 212) : Color(110, 43, 57, 74), 1.0f);
+    diag.SetDashStyle(Gdiplus::DashStyleDot);
     g.DrawLine(&diag, gx, gy + gh, gx + gw, gy);
     const double P = ep_nits_to_pq(ref_peak()), T = ep_nits_to_pq(eff_target());
-    Gdiplus::Pen guide(Gdiplus::Color(165, 110, 180, 245), 1.0f); guide.SetDashStyle(Gdiplus::DashStyleDash);
+    Gdiplus::Pen guide(dark_ ? Color(165, 110, 180, 245) : Color(165, 22, 96, 165), 1.0f);
+    guide.SetDashStyle(Gdiplus::DashStyleDash);
     const float px = gx + static_cast<float>(P) * gw, ty = gy + gh - static_cast<float>(T) * gh;
     g.DrawLine(&guide, px, gy, px, gy + gh); g.DrawLine(&guide, gx, ty, gx + gw, ty);
     std::vector<Gdiplus::PointF> pts(129);
@@ -1481,13 +1510,14 @@ class EditWorkbench {
       const double y = (mode_ == "identity" || bypass_lift_) ? x : ep_map_pq(x, P, T, bias_);
       pts[i] = {gx + static_cast<float>(x) * gw, gy + gh - static_cast<float>(y) * gh};
     }
-    Gdiplus::Pen cp(Gdiplus::Color(255, 110, 195, 255), static_cast<Gdiplus::REAL>(MulDiv(2, dpi_, 96)));
+    Gdiplus::Pen cp(dark_ ? Color(255, 110, 195, 255) : Color(255, 0, 94, 160),
+                    static_cast<Gdiplus::REAL>(MulDiv(2, dpi_, 96)));
     g.DrawLines(&cp, pts.data(), static_cast<INT>(pts.size()));
-    Gdiplus::SolidBrush dot(Gdiplus::Color(255, 255, 200, 175));
+    Gdiplus::SolidBrush dot(dark_ ? Color(255, 255, 200, 175) : Color(255, 145, 45, 0));
     const float dr = static_cast<float>(MulDiv(3, dpi_, 96));
     g.FillEllipse(&dot, px - dr, ty - dr, dr * 2, dr * 2);
-    Gdiplus::Pen border(Gdiplus::Color(140, 110, 120, 138), 1.0f);
-    g.DrawRectangle(&border, 0.5f, 0.5f, w - 1.0f, h - 1.0f);
+    draw_plot_border(g, rc.right - rc.left, rc.bottom - rc.top,
+                     dark_ ? Color(140, 110, 120, 138) : Color(140, 115, 128, 146));
   }
 
   void draw_histogram(HDC hdc, const RECT& rc) {
@@ -1499,8 +1529,7 @@ class EditWorkbench {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     const float w = static_cast<float>(rc.right - rc.left), h = static_cast<float>(rc.bottom - rc.top);
-    Gdiplus::SolidBrush bg(Gdiplus::Color(186, 18, 20, 24));
-    g.FillRectangle(&bg, 0.0f, 0.0f, w, h);
+    g.Clear(Gdiplus::Color(186, 18, 20, 24));
     const float foot = static_cast<float>(MulDiv(22, dpi_, 96));
     const float gh = std::max(10.0f, h - foot - 3.0f);
     const float sdr_x = static_cast<float>(ep_nits_to_pq(203.0)) * w;
@@ -1562,8 +1591,7 @@ class EditWorkbench {
     Gdiplus::StringFormat sf; sf.SetAlignment(Gdiplus::StringAlignmentCenter); sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     g.DrawString(L"SDR", -1, &font, Gdiplus::RectF(2, gh, sdr_x - 2, foot), &sf, &txt);
     g.DrawString(L"HDR", -1, &font, Gdiplus::RectF(sdr_x, gh, w - sdr_x - 2, foot), &sf, &txt);
-    Gdiplus::Pen border(Gdiplus::Color(140, 110, 120, 138), 1.0f);
-    g.DrawRectangle(&border, 0.5f, 0.5f, w - 1.0f, h - 1.0f);
+    draw_plot_border(g, rc.right - rc.left, rc.bottom - rc.top, Gdiplus::Color(140, 110, 120, 138));
   }
 
   static LRESULT CALLBACK slider_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1903,10 +1931,10 @@ class EditWorkbench {
                           : hot ? (self->dark_ ? RGB(42, 47, 55) : RGB(248, 250, 252))
                           : self->surf_;
       const COLORREF bdr = (dropped || hot) ? (self->dark_ ? RGB(105, 115, 128) : RGB(120, 140, 165))
-                         : (self->dark_ ? RGB(75, 82, 91) : RGB(190, 199, 208));
+                         : (self->dark_ ? RGB(68, 73, 81) : RGB(209, 215, 222));
       HBRUSH fb = CreateSolidBrush(fill); HPEN bp = CreatePen(PS_SOLID, 1, bdr);
       HGDIOBJ ob = SelectObject(dc, fb), op = SelectObject(dc, bp);
-      const int r = MulDiv(3, d, 96);
+      const int r = 10;
       RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, r, r);
       SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(bp); DeleteObject(fb);
       const int cx = rc.right - btn_w / 2 - MulDiv(1, d, 96);
@@ -2037,12 +2065,15 @@ class EditWorkbench {
             (di->CtlID == kIdEyeColor && self->bypass_color_));
         HBRUSH face = self->surface_brush_ ? self->surface_brush_ : GetSysColorBrush(COLOR_BTNFACE);
         if (hot || pressed) face = self->feedback_brush(dc, pressed);
-        FillRect(dc, &di->rcItem, face);
-        HPEN bp = CreatePen(PS_SOLID, 1, self->dark_ ? RGB(70, 76, 86) : RGB(200, 206, 214));
-        HGDIOBJ op = SelectObject(dc, bp), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, di->rcItem.left, di->rcItem.top, di->rcItem.right, di->rcItem.bottom);
+        FillRect(dc, &di->rcItem, self->bg_brush_ ? self->bg_brush_ : GetSysColorBrush(COLOR_WINDOW));
+        HPEN bp = CreatePen(PS_SOLID, 1, self->dark_ ? RGB(68, 73, 81) : RGB(209, 215, 222));
+        HGDIOBJ op = SelectObject(dc, bp), ob = SelectObject(dc, face);
+        const auto& rc = di->rcItem;
+        RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
         SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(bp);
         const bool preset = di->CtlID >= kIdPresetBase && di->CtlID < kIdPresetBase + 5;
+        const COLORREF active = self->dark_ ? RGB(100, 180, 250) : RGB(0, 112, 214);
+        const COLORREF compare = self->dark_ ? RGB(230, 120, 80) : RGB(220, 78, 20);
         if (preset || di->CtlID == kIdFrameBtn) {
           if (preset) {
             // Keep the native fill, clipping out the theme's bright outer rim.
@@ -2053,12 +2084,19 @@ class EditWorkbench {
               const int bleed = MulDiv(3, self->dpi_, 96);
               InflateRect(&bounds, bleed, bleed);
               const int state = disabled ? PBS_DISABLED : pressed ? PBS_PRESSED : hot ? PBS_HOT : PBS_NORMAL;
-              DrawThemeBackground(theme, dc, BP_PUSHBUTTON, state, &bounds, &inside);
+              const int saved = SaveDC(dc);
+              HRGN mask = CreateRoundRectRgn(inside.left, inside.top, inside.right + 1, inside.bottom + 1, 8, 8);
+              if (saved && mask) {
+                ExtSelectClipRgn(dc, mask, RGN_AND);
+                DrawThemeBackground(theme, dc, BP_PUSHBUTTON, state, &bounds, &inside);
+              }
+              if (saved) RestoreDC(dc, saved);
+              if (mask) DeleteObject(mask);
               CloseThemeData(theme);
             }
           }
           const COLORREF text_col = disabled ? self->muted_
-              : (!preset && self->frame_on_ ? RGB(100, 180, 250) : self->fg_);
+              : (!preset && self->frame_on_ ? active : self->fg_);
           wchar_t text[64]{};
           GetWindowTextW(di->hwndItem, text, 64);
           HFONT font = preset ? self->font_ : self->label_font_;
@@ -2070,9 +2108,9 @@ class EditWorkbench {
           if (of) SelectObject(dc, of);
           return TRUE;
         }
-        if (di->CtlID == kIdEyeLift) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_lift_ ? RGB(230, 120, 80) : self->fg_, self->bypass_lift_, self->dpi_);
-        else if (di->CtlID == kIdEyeColor) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_color_ ? RGB(230, 120, 80) : self->fg_, self->bypass_color_, self->dpi_);
-        else if (di->CtlID == kIdHistBtn) icons::draw_lucide_histogram(dc, di->rcItem, self->show_hist_ ? RGB(100, 180, 250) : self->fg_, self->dpi_);
+        if (di->CtlID == kIdEyeLift) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_lift_ ? compare : self->fg_, self->bypass_lift_, self->dpi_);
+        else if (di->CtlID == kIdEyeColor) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_color_ ? compare : self->fg_, self->bypass_color_, self->dpi_);
+        else if (di->CtlID == kIdHistBtn) icons::draw_lucide_histogram(dc, di->rcItem, self->show_hist_ ? active : self->fg_, self->dpi_);
         else if (di->CtlID == kIdResetBtn) icons::draw_lucide_reset(dc, di->rcItem, self->fg_, self->dpi_);
         else if (di->CtlID == kIdToggleLeft) icons::draw_lucide_chevron(dc, di->rcItem, self->fg_, self->left_collapsed_ ? 1 : 0, self->dpi_);
         else if (di->CtlID == kIdToggleRight) icons::draw_lucide_chevron(dc, di->rcItem, self->fg_, self->right_collapsed_ ? 0 : 1, self->dpi_);
@@ -2216,6 +2254,12 @@ class EditWorkbench {
     if (msg == WM_NCCREATE) {
       self = static_cast<EditWorkbench*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (msg == WM_PRINTCLIENT && self) {
+      RECT rc{};
+      GetClientRect(hwnd, &rc);
+      self->draw_curve(reinterpret_cast<HDC>(wp), rc);
+      return 0;
     }
     if (msg == WM_PAINT && self) {
       PAINTSTRUCT ps{}; HDC dc = BeginPaint(hwnd, &ps); RECT rc{}; GetClientRect(hwnd, &rc);

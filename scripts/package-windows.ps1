@@ -27,6 +27,7 @@ Copy-Item -LiteralPath (Join-Path $repo 'third_party/stb/LICENSE') -Destination 
 Copy-Item -LiteralPath (Join-Path $repo 'third_party/nanosvg/LICENSE.txt') -Destination (Join-Path $Destination 'licenses/nanosvg.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'third_party/licenses/lucide.txt') -Destination (Join-Path $Destination 'licenses/lucide.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'assets/fonts/Roboto-LICENSE.txt') -Destination (Join-Path $Destination 'licenses/Roboto.txt')
+Copy-Item -LiteralPath (Join-Path $repo 'desktop/assets/Ubuntu-LICENSE.txt') -Destination (Join-Path $Destination 'licenses/Ubuntu.txt')
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found" }

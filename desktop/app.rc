@@ -1,4 +1,7 @@
 #include <windows.h>
 
 101 ICON "assets\\hdrbridge.ico"
+UBUNTU_REGULAR RCDATA "assets\\Ubuntu-R.ttf"
+UBUNTU_BOLD RCDATA "assets\\Ubuntu-B.ttf"
+UBUNTU_LICENSE RCDATA "assets\\Ubuntu-LICENSE.txt"
 1 RT_MANIFEST "app.manifest"

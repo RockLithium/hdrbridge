@@ -1,8 +1,8 @@
 #include "edit_panel.h"
 
-#include <iostream>
+#include "win32-test.h"
 
-#define CHECK(expr) do { if (!(expr)) { std::cerr << "Failed: " #expr "\n"; return 1; } } while (false)
+using namespace win32_test;
 
 int main() {
   InitCommonControls();
@@ -10,6 +10,24 @@ int main() {
                               nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   hdrbridge::desktop::EditWorkbench panel;
   CHECK(parent && panel.create(parent));
+  for (int w : {236, 295}) {
+    const int h = w * 128 / 236;
+    Gdiplus::Bitmap plot(w, h, PixelFormat32bppARGB);
+    {
+      Gdiplus::Graphics g(&plot);
+      g.Clear(Gdiplus::Color(0, 0, 0, 0));
+      g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+      hdrbridge::desktop::draw_plot_border(g, w, h, Gdiplus::Color(140, 110, 120, 138));
+    }
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        Gdiplus::Color pixel;
+        CHECK(plot.GetPixel(x, y, &pixel) == Gdiplus::Ok);
+        const bool edge = x == 0 || x == w - 1 || y == 0 || y == h - 1;
+        CHECK(pixel.GetA() == (edge ? 140 : 0));
+      }
+    }
+  }
   panel.set_bounds(0, 0, 900, 600, 96);
   panel.show(true);
   hdrbridge::PreviewImage image;
@@ -23,6 +41,28 @@ int main() {
   HWND root = FindWindowExW(parent, nullptr, L"HDRBridgeEditRoot", nullptr);
   HWND edit = FindWindowExW(root, nullptr, L"EDIT", nullptr);
   CHECK(root && edit);
+  HWND curve = FindWindowExW(root, nullptr, L"HDRBridgeEditCurve", nullptr);
+  CHECK(curve);
+  RECT plotRect{};
+  GetClientRect(curve, &plotRect);
+  const int pw = plotRect.right, ph = plotRect.bottom;
+  Surface plotSurface(pw, ph);
+  const auto plotDC = plotSurface.dc;
+  for (bool dark : {false, true}) {
+    panel.set_theme(dark, 0, 0, 0, 0);
+    PatBlt(plotDC, 0, 0, pw, ph, dark ? WHITENESS : BLACKNESS);
+    plotSurface.paint(curve);
+    const auto background = dark ? RGB(18, 20, 24) : RGB(250, 252, 254);
+    const auto border = GetPixel(plotDC, 0, 5);
+    CHECK(border != CLR_INVALID && border != background);
+    for (int i = 0; i < 2; ++i) {
+      const auto expected = i == 0 ? border : background;
+      CHECK(GetPixel(plotDC, i, 5) == expected);
+      CHECK(GetPixel(plotDC, pw - 1 - i, 5) == expected);
+      CHECK(GetPixel(plotDC, 5, i) == expected);
+      CHECK(GetPixel(plotDC, 5, ph - 1 - i) == expected);
+    }
+  }
   namespace ui = hdrbridge::desktop::i18n;
   const auto latin = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   const auto cjk = static_cast<HFONT>(GetStockObject(SYSTEM_FONT));
@@ -34,6 +74,17 @@ int main() {
   };
   HWND zoom = FindWindowExW(root, nullptr, WC_COMBOBOXW, nullptr);
   CHECK(zoom);
+  HWND fullscreen = GetDlgItem(root, GetDlgCtrlID(zoom) + 1);
+  CHECK(fullscreen);
+  for (int dpi : {96, 120, 144, 192, 96}) {
+    panel.set_bounds(0, 0, 900, 800, dpi);
+    for (bool full : {true, false}) {
+      panel.set_fullscreen_state(full);
+      RECT a{}, b{};
+      CHECK(GetWindowRect(zoom, &a) && GetWindowRect(fullscreen, &b));
+      CHECK(a.top == b.top && a.bottom == b.bottom);
+    }
+  }
   language(true);
   for (auto text : {L"预览", L"目标峰值", L"亮度倍数", L"中灰跟随", L"色彩增强", L"相框"}) {
     HWND label = FindWindowExW(root, nullptr, nullptr, text);
@@ -45,15 +96,13 @@ int main() {
   GetWindowTextW(zoom, fit, 64);
   CHECK(std::wstring(fit).starts_with(L"适应"));
   language(false);
-  CHECK(FindWindowExW(root, nullptr, L"BUTTON", L"Frame"));
   CHECK(SendMessageW(zoom, CB_GETLBTEXT, 0, reinterpret_cast<LPARAM>(fit)) > 0);
   CHECK(std::wstring(fit) == L"Fit" && updates == 0);
   HWND frame = FindWindowExW(root, nullptr, L"BUTTON", L"Frame");
   HWND number = FindWindowExW(root, nullptr, L"STATIC", L"358 nit");
   CHECK(frame && number);
-  HDC dc = CreateCompatibleDC(nullptr);
-  HBITMAP bitmap = CreateBitmap(80, 26, 1, 32, nullptr);
-  HGDIOBJ previous = SelectObject(dc, bitmap);
+  Surface button(80, 26);
+  const auto dc = button.dc;
   auto face = [&](UINT state) {
     DRAWITEMSTRUCT draw{ODT_BUTTON, static_cast<UINT>(GetDlgCtrlID(frame)), 0,
                         ODA_DRAWENTIRE, state, frame, dc, {0, 0, 80, 26}, 0};
@@ -62,7 +111,10 @@ int main() {
   };
   for (bool dark : {false, true}) {
     panel.set_theme(dark, 0, dark ? RGB(35,39,45) : RGB(255,255,255), 0, 0);
+    PatBlt(dc, 0, 0, 80, 26, BLACKNESS);
     const auto normal = face(0);
+    CHECK(GetPixel(dc, 0, 0) == 0);
+    CHECK(GetPixel(dc, 40, 0) != normal);
     SendMessageW(frame, WM_MOUSEMOVE, 0, MAKELPARAM(4, 4));
     const auto hover = face(0);
     const auto pressed = face(ODS_SELECTED);
@@ -80,19 +132,21 @@ int main() {
     SendMessageW(number, WM_MOUSELEAVE, 0, 0);
     CHECK(number_brush() == idle);
   }
-  SelectObject(dc, previous);
-  DeleteObject(bitmap);
-  DeleteDC(dc);
   auto open = [&](const wchar_t* text) {
     HWND label = FindWindowExW(root, nullptr, L"STATIC", text);
     if (!label) return false;
-    SendMessageW(label, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
-    SendMessageW(label, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+    click(label, 4, 4);
     return (GetWindowLongPtrW(edit, GWL_STYLE) & WS_VISIBLE) != 0;
   };
   auto key = [&](WPARAM code) { SendMessageW(edit, WM_KEYDOWN, code, 0); };
   auto type = [&](const wchar_t* text) {
     SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text));
+  };
+  auto enter = [&](const wchar_t* label, const wchar_t* value, WPARAM finish = VK_RETURN) {
+    if (!open(label)) return false;
+    type(value);
+    key(finish);
+    return true;
   };
   CHECK(open(L"358 nit"));
   key(VK_RETURN);
@@ -107,13 +161,9 @@ int main() {
   CHECK(updates == 0);
   key(VK_RETURN);
   CHECK(updates == 1 && panel.mode() == "nits" && panel.target_nits() == 6000);
-  CHECK(open(L"6000 nit↑"));
-  type(L"10001x");
-  key(VK_RETURN);
+  CHECK(enter(L"6000 nit↑", L"10001x"));
   CHECK(updates == 1 && panel.target_nits() == 6000);
-  CHECK(open(L"6000 nit↑"));
-  type(L"0");
-  key(VK_ESCAPE);
+  CHECK(enter(L"6000 nit↑", L"0", VK_ESCAPE));
   CHECK(updates == 1 && panel.target_nits() == 6000);
   CHECK(open(L"16.77×↑"));
   type(L"55");
@@ -123,27 +173,19 @@ int main() {
   type(L".001");
   panel.commit_value_if_outside(root);
   CHECK(updates == 3 && panel.midtone_follow() == .05);
-  CHECK(open(L"0%"));
-  type(L"74.5");
-  key(VK_RETURN);
+  CHECK(enter(L"0%", L"74.5"));
   CHECK(updates == 4 && panel.color_boost() == .75);
-  CHECK(open(L"50.00×↑"));
-  type(L"-1");
-  key(VK_RETURN);
+  CHECK(enter(L"50.00×↑", L"-1"));
   CHECK(updates == 5 && panel.multiplier() == 0 && panel.eff_target() == 0);
   panel.set_params("identity", 1000, 1, .5, 0, false);
-  CHECK(open(L"358 nit"));
-  type(L"358");
-  key(VK_RETURN);
+  CHECK(enter(L"358 nit", L"358"));
   CHECK(updates == 6 && panel.mode() == "nits" && panel.eff_target() == 358);
   CHECK(open(L"358 nit"));
   type(L"201.2");
   CHECK(updates == 6 && panel.eff_target() == 358);
   key(VK_RETURN);
   CHECK(updates == 7 && panel.eff_target() == 201);
-  CHECK(open(L"201 nit"));
-  type(L"12000");
-  key(VK_RETURN);
+  CHECK(enter(L"201 nit", L"12000"));
   CHECK(updates == 8 && panel.eff_target() == 10000);
   for (auto text : {L"0.05", L"0.20", L"0.50", L"0.80", L"0.95"}) {
     HWND preset = FindWindowExW(root, nullptr, L"BUTTON", text);

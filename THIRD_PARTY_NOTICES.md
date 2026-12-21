@@ -21,6 +21,7 @@ Primary dependencies:
 | jxrlib | Android and Web JPEG XR encode/decode | BSD-style permissive license; statically linked in Android and Web builds |
 | Wikimedia Commons camera/brand logo SVGs | Photo Frame visual assets | Public domain (`PD-textlogo` / simple geometric shapes) on Wikimedia Commons; manufacturer trademarks retained by respective owners (see `assets/frame-logos/SOURCE.md`) |
 | Roboto | Photo Frame typography | Apache-2.0; license text retained with bundled assets |
+| Ubuntu Regular and Bold 0.83 | Windows interface | Copyright 2011 Canonical Ltd. [Ubuntu Font Licence 1.0](desktop/assets/Ubuntu-LICENSE.txt) |
 | stb | Photo Frame font rasterization | MIT; license text retained with bundled assets |
 | NanoSVG | Photo Frame SVG support | zlib; license text retained with bundled assets |
 | Lucide | Windows Edit & Preview vector icon paths | ISC (portions Feather / MIT); license text bundled in `licenses/lucide.txt` |

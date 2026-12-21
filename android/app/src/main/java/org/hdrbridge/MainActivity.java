@@ -42,7 +42,7 @@ public class MainActivity extends Activity {
   void setLanguage(String language) {
     if (!"en".equals(language) && !"zh-CN".equals(language)) return;
     if (language.equals(UiStrings.language(this))) return;
-    // Change labels in place: editable drafts, selections, jobs and native work stay attached.
+    // Relabel in place to preserve drafts, selections and running jobs.
     getSharedPreferences(UiStrings.PREFERENCES, MODE_PRIVATE).edit().putString(UiStrings.LANGUAGE, language).commit();
     UiStrings.refresh(this);
     refresh();
@@ -80,6 +80,11 @@ public class MainActivity extends Activity {
   @Override
   public void onCreate(Bundle state) {
     super.onCreate(state);
+    if (Build.VERSION.SDK_INT >= 27 && (getResources().getConfiguration().uiMode
+        & android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_NO) {
+      View decor = getWindow().getDecorView();
+      decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+    }
     UiStrings.language(this);
     if (state != null) {
       pendingStart = state.getInt("pendingStart", -2);
@@ -157,7 +162,7 @@ public class MainActivity extends Activity {
     UpdateManifest.Release release = updates.release;
     if (release == null || release.versionCode <= updates.offeredVersionCode) return;
     if (model.running) {
-      // Match the desktop: a check that completes during conversion only adds the indicator.
+      // Avoid interrupting conversion with an update prompt.
       updates.offeredVersionCode = release.versionCode;
       return;
     }
@@ -256,7 +261,7 @@ public class MainActivity extends Activity {
     version.setIncludeFontPadding(false);
     version.setSingleLine(true);
     version.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    version.setTextColor(themeColor(android.R.attr.textColorSecondary));
+    version.setTextColor(getColor(R.color.muted_text));
     try {
       fullVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
       shortVersion = fullVersion.split("-", 2)[0];
@@ -272,6 +277,7 @@ public class MainActivity extends Activity {
     header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
     Button reset = new Button(this);
     resetButton = reset;
+    UiStyle.button(reset, android.R.color.transparent, R.color.primary);
     text(reset, "Reset settings");
     reset.setTextSize(land ? 13 : 14);
     reset.setAllCaps(false);
@@ -310,8 +316,9 @@ public class MainActivity extends Activity {
     folderLabel.setSingleLine(true);
     folderLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
     folderLabel.setTextColor(accentColor());
+    folderLabel.setBackground(UiStyle.ripple(folderLabel, Color.TRANSPARENT, accentColor(), 12));
     folderLabel.setGravity(Gravity.CENTER_VERTICAL);
-    folderLabel.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_menu_save, 0, 0, 0);
+    folderLabel.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.folder, 0, 0, 0);
     folderLabel.setCompoundDrawablePadding(dp(6));
     folderLabel.setOnClickListener(v -> pickFolder());
     filesLeft.addView(folderLabel, new LinearLayout.LayoutParams(-1, dp(land ? 26 : 28)));
@@ -348,24 +355,23 @@ public class MainActivity extends Activity {
     outputContents.addView(optionsFooter);
     applyModeUi();
     LinearLayout r = row(filesRight);
+    if (!land) ((LinearLayout.LayoutParams) r.getLayoutParams()).topMargin = dp(4);
     button(r, "Add files", this::pick, land ? 32 : 36);
     r.getChildAt(0).setTag("add_files");
     button(r, "Clear", () -> { model.clearSources(); refresh(); }, land ? 32 : 36);
-    filesScroll = new ScrollView(this);
-    styleListPanel(filesScroll);
+    filesScroll = listPanel();
     filesRight.addView(filesScroll, listLayout());
     sourceList = new LinearLayout(this);
     sourceList.setOrientation(LinearLayout.VERTICAL);
     filesScroll.addView(sourceList);
-    r = row(land ? filesLeft : filesRight);
+    r = row(filesRight);
     bottomBarSpacing(r);
     button(r, "Add to queue", this::addTasks, land ? 32 : 36);
     addToQueueBtn = (Button) r.getChildAt(0);
     addToQueueBtn.setTag("add_to_queue");
 
     if (land) {
-      tasksScroll = new ScrollView(this);
-      styleListPanel(tasksScroll);
+      tasksScroll = listPanel();
       LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(0, -1, 1.55f);
       tlLp.setMargins(0, dp(2), dp(10), dp(4));
       tasksPage.addView(tasksScroll, tlLp);
@@ -397,6 +403,7 @@ public class MainActivity extends Activity {
 
       Button removeAll = new Button(this);
       text(removeAll, "Remove all");
+      UiStyle.button(removeAll, R.color.button_surface, R.color.button_text);
       removeAll.setAllCaps(false);
       removeAll.setTextSize(14);
       removeAll.setTag("remove_all");
@@ -428,8 +435,7 @@ public class MainActivity extends Activity {
     } else {
       summary = new TextView(this);
       tasksPage.addView(summary);
-      tasksScroll = new ScrollView(this);
-      styleListPanel(tasksScroll);
+      tasksScroll = listPanel();
       tasksPage.addView(tasksScroll, listLayout());
       taskList = new LinearLayout(this);
       taskList.setOrientation(LinearLayout.VERTICAL);
@@ -459,6 +465,8 @@ public class MainActivity extends Activity {
     }
 
     r = row(root);
+    r.setBackground(UiStyle.shape(r, getColor(R.color.card_surface), 24));
+    r.setPadding(0, dp(2), 0, dp(2));
     filesTab = new Button(this);
     filesTab.setAllCaps(false);
     filesTab.setMinHeight(0); filesTab.setMinimumHeight(0);
@@ -485,28 +493,18 @@ public class MainActivity extends Activity {
     tasksPage.setVisibility(tasks ? View.VISIBLE : View.GONE);
     filesTab.setSelected(!tasks);
     tasksTab.setSelected(tasks);
-    filesTab.setBackgroundColor(tasks ? Color.TRANSPARENT : getColor(R.color.tab_selected));
-    tasksTab.setBackgroundColor(tasks ? getColor(R.color.tab_selected) : Color.TRANSPARENT);
-    filesTab.setTextColor(tasks ? secondaryTextColor() : accentColor());
-    tasksTab.setTextColor(tasks ? accentColor() : secondaryTextColor());
+    styleTab(filesTab, !tasks);
+    styleTab(tasksTab, tasks);
     if (resetButton != null) {
       resetButton.setVisibility(tasks ? View.INVISIBLE : View.VISIBLE);
       resetButton.setEnabled(!tasks);
     }
   }
-  int themeColor(int attr) {
-    android.content.res.TypedArray attrs = obtainStyledAttributes(new int[]{attr});
-    int color = attrs.getColor(0, Color.GRAY);
-    attrs.recycle();
-    return color;
+  void styleTab(Button tab, boolean selected) {
+    UiStyle.button(tab, selected ? R.color.primary_container : android.R.color.transparent,
+        selected ? R.color.on_primary_container : R.color.muted_text);
   }
-  int accentColor() { return themeColor(android.R.attr.colorAccent); }
-  int secondaryTextColor() {
-    android.content.res.TypedArray attrs = obtainStyledAttributes(new int[]{android.R.attr.textColorPrimary});
-    int color = attrs.getColor(0, Color.GRAY);
-    attrs.recycle();
-    return color;
-  }
+  int accentColor() { return getColor(R.color.primary); }
   String folderName(Uri uri) {
     try {
       String id = android.provider.DocumentsContract.getTreeDocumentId(uri);
@@ -519,16 +517,13 @@ public class MainActivity extends Activity {
   }
   final class ChoiceAdapter extends ArrayAdapter<String> {
     ChoiceAdapter(String[] values) {
-      super(MainActivity.this, android.R.layout.simple_spinner_dropdown_item, values);
+      super(MainActivity.this, android.R.layout.simple_spinner_item, values);
+      setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
     }
     @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
       TextView text = (TextView) super.getView(position, convertView, parent);
       UiStrings.bind(text, getItem(position));
-      text.setTextSize(15);
-      text.setSingleLine(true);
-      text.setEllipsize(android.text.TextUtils.TruncateAt.END);
-      text.setPadding(dp(8), 0, dp(8), 0);
-      text.setGravity(Gravity.CENTER_VERTICAL);
+      UiStyle.selection(text);
       return text;
     }
     @Override public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
@@ -567,7 +562,10 @@ public class MainActivity extends Activity {
     LinearLayout container = new LinearLayout(this);
     container.setOrientation(cell ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
     container.setGravity(Gravity.CENTER_VERTICAL);
-    parent.addView(container, new LinearLayout.LayoutParams(cell ? 0 : -1, -2, cell ? 1 : 0));
+    LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(cell ? 0 : -1, -2, cell ? 1 : 0);
+    if (cell && parent.getChildCount() > 0) slot.setMarginStart(dp(6));
+    slot.bottomMargin = dp(landscapeLayout() ? 2 : 4);
+    parent.addView(container, slot);
     TextView text = new TextView(this);
     text(text, label);
     text.setTextSize(13);
@@ -576,6 +574,7 @@ public class MainActivity extends Activity {
         : new LinearLayout.LayoutParams(0, -2, 1));
     final int spinnerH = dp(landscapeLayout() ? 32 : 36);
     Spinner control = new Spinner(this);
+    UiStyle.spinner(control);
     control.setTag(tag);
     control.setMinimumHeight(spinnerH);
     control.setAdapter(new ChoiceAdapter(values));
@@ -725,6 +724,7 @@ public class MainActivity extends Activity {
     EditText suffix = new EditText(this);
     suffix.setTag("output_suffix");
     suffix.setSingleLine(true);
+    UiStyle.field(suffix);
     suffix.setTextSize(14);
     suffix.setPadding(dp(6), 0, dp(6), 0);
     suffix.setText(current.suffix);
@@ -767,6 +767,12 @@ public class MainActivity extends Activity {
   void button(LinearLayout p, String text, Runnable action, int heightDp) {
     Button b = new Button(this);
     text(b, text);
+    switch (text) {
+      case "Add to queue": UiStyle.button(b, R.color.primary_container, R.color.on_primary_container); break;
+      case "Add files": UiStyle.button(b, R.color.button_surface, R.color.primary); break;
+      case "Delete": UiStyle.button(b, R.color.button_surface, R.color.error); break;
+      default: UiStyle.button(b, R.color.button_surface, R.color.button_text);
+    }
     b.setAllCaps(false);
     b.setTextSize(heightDp < 36 ? 13 : 14);
     b.setMinHeight(0);
@@ -793,10 +799,40 @@ public class MainActivity extends Activity {
     params.bottomMargin = dp(3);
     bar.setLayoutParams(params);
   }
-  void styleListPanel(ScrollView scroll) {
+  ScrollView listPanel() {
+    int inset = dp(6);
+    int radius = dp(16) - inset;
+    ScrollView scroll = new ScrollView(this) {
+      private final android.graphics.Path viewport = new android.graphics.Path();
+
+      @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+        super.onSizeChanged(w, h, oldW, oldH);
+        viewport.rewind();
+        if (w > 2 * inset && h > 2 * inset) {
+          viewport.addRoundRect(inset, inset, w - inset, h - inset, radius, radius,
+              android.graphics.Path.Direction.CW);
+        }
+      }
+
+      @Override protected void dispatchDraw(android.graphics.Canvas canvas) {
+        // Keep the inner corners stationary while children scroll behind them.
+        int saved = canvas.save();
+        canvas.translate(getScrollX(), getScrollY());
+        canvas.clipPath(viewport);
+        canvas.translate(-getScrollX(), -getScrollY());
+        super.dispatchDraw(canvas);
+        canvas.restoreToCount(saved);
+      }
+    };
     scroll.setBackgroundResource(R.drawable.list_panel);
-    scroll.setPadding(dp(6), dp(6), dp(6), dp(6));
-    scroll.setClipToPadding(true);
+    scroll.setClipToOutline(true);
+    scroll.setPadding(inset, inset, inset, inset);
+    return scroll;
+  }
+  void addListItem(LinearLayout list, View item, int gapDp) {
+    LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+    if (list.getChildCount() > 0) params.topMargin = dp(gapDp);
+    list.addView(item, params);
   }
   void heading(LinearLayout p, String text) {
     TextView t = new TextView(this);
@@ -974,7 +1010,6 @@ public class MainActivity extends Activity {
     model.addTasks(snap, folder);
     refresh();
     toast("Added to queue");
-    showPage(true);
   }
   void showInspector(AppModel.Source s) {
     activeSource = s; details = new TextView(this); details.setTextSize(14); details.setTextIsSelectable(true); details.setPadding(dp(20), dp(12), dp(20), dp(12));
@@ -1071,22 +1106,26 @@ public class MainActivity extends Activity {
       for (AppModel.Source s : model.sources) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(0, dp(3), 0, dp(3));
-        sourceList.addView(box);
+        box.setBackground(UiStyle.shape(box, getColor(R.color.card_surface), 12));
+        box.setPadding(dp(4), 0, dp(4), dp(4));
+        addListItem(sourceList, box, 4);
         LinearLayout line = row(box);
         line.setGravity(Gravity.CENTER_VERTICAL);
         CheckBox c = new CheckBox(this);
         c.setChecked(s.selected);
         c.setMinHeight(0);
         c.setMinimumHeight(0);
-        line.addView(c, new LinearLayout.LayoutParams(-2, dp(36)));
+        line.addView(c, new LinearLayout.LayoutParams(-2, dp(30)));
         c.setOnCheckedChangeListener((v, checked) -> s.selected = checked);
         TextView name = new TextView(this);
         name.setTextSize(16);
+        name.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
         name.setText(s.name);
         line.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
         TextView meta = new TextView(this);
         meta.setTextSize(13);
+        meta.setPaddingRelative(dp(6), 0, dp(6), 0);
+        meta.setTextColor(getColor(R.color.muted_text));
         if (s.info != null) {
           org.json.JSONObject j = s.info;
           org.json.JSONObject color = j.optJSONObject("color");
@@ -1106,7 +1145,7 @@ public class MainActivity extends Activity {
           meta.setText(t(s.inspecting ? "Inspecting…" : s.error.isEmpty() ? "Waiting" : "Inspection failed"));
         }
         if (!s.error.isEmpty() && s.info == null)
-          meta.setTextColor(Color.rgb(200, 55, 55));
+          meta.setTextColor(getColor(R.color.error));
         box.addView(meta);
         line = row(box);
         line.setPadding(0, dp(2), 0, 0);
@@ -1126,8 +1165,9 @@ public class MainActivity extends Activity {
           action.setMinWidth(0);
           action.setMinimumWidth(0);
           action.setPadding(0, 0, 0, 0);
+          action.setSingleLine();
+          action.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
           if (i == 2) {
-            action.setTextColor(Color.rgb(220, 60, 60));
             LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(0, dp(32), 0.62f);
             deleteParams.setMargins(dp(2), 0, dp(2), 0);
             action.setLayoutParams(deleteParams);
@@ -1156,15 +1196,9 @@ public class MainActivity extends Activity {
         }
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(8), dp(12), dp(8), dp(12));
-        android.graphics.drawable.GradientDrawable border = new android.graphics.drawable.GradientDrawable();
-        border.setColor(Color.TRANSPARENT);
-        border.setStroke(dp(1), themeColor(android.R.attr.colorControlNormal));
-        border.setCornerRadius(dp(6));
-        box.setBackground(border);
-        LinearLayout.LayoutParams card = new LinearLayout.LayoutParams(-1, -2);
-        card.setMargins(0, dp(4), 0, dp(4));
-        taskList.addView(box, card);
+        box.setPadding(dp(8), dp(4), dp(8), dp(4));
+        box.setBackground(UiStyle.ripple(box, getColor(R.color.card_surface), accentColor(), 12));
+        addListItem(taskList, box, 4);
         LinearLayout topRow = new LinearLayout(this);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -1188,11 +1222,11 @@ public class MainActivity extends Activity {
         first.setText(sourceFormat + " → " + t(Options.LABELS[t.options.format]) + extraTag + " • " + t(t.status));
         first.setTextSize(16);
         if (t.status.equals("Failed") || t.status.equals("Cancelled") || t.status.equals("Skipped"))
-          first.setTextColor(Color.rgb(220, 60, 60));
+          first.setTextColor(getColor(R.color.error));
         else if (t.status.equals("Completed"))
-          first.setTextColor(Color.rgb(45, 160, 80));
+          first.setTextColor(getColor(R.color.success));
         else if (t.status.equals("Running"))
-          first.setTextColor(Color.rgb(40, 130, 230));
+          first.setTextColor(getColor(R.color.primary));
         textCol.addView(first);
         TextView second = new TextView(this);
         String destination = t.folder.getLastPathSegment();
@@ -1200,6 +1234,7 @@ public class MainActivity extends Activity {
         second.setText(t.source.name + " → " + outputName + "\n"
             + (destination == null ? t("Output folder") : destination) + " • " + t(t.detail));
         second.setTextSize(14);
+        second.setTextColor(getColor(R.color.muted_text));
         textCol.addView(second);
         topRow.addView(deleteIconButton("task_remove", () -> {
           if (model.running) {
@@ -1210,15 +1245,24 @@ public class MainActivity extends Activity {
           refresh();
         }), new LinearLayout.LayoutParams(dp(26), dp(36)));
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setProgressDrawable(getDrawable(R.drawable.task_progress));
         bar.setMax(100);
         bar.setProgress(t.progress);
-        box.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams trackLayout = new LinearLayout.LayoutParams(-1, dp(4));
+        trackLayout.topMargin = dp(3);
+        box.addView(bar, trackLayout);
         box.setOnClickListener(v -> taskMenu(t));
       }
     }
     filesScroll.post(() -> filesScroll.scrollTo(0, filesY));
     tasksScroll.post(() -> tasksScroll.scrollTo(0, tasksY));
     if (activeSource != null && details != null) inspectView(activeSource);
+    if (startButton.isActivated() != model.running
+        || !(startButton.getBackground() instanceof android.graphics.drawable.RippleDrawable)) {
+      startButton.setActivated(model.running);
+      UiStyle.button(startButton, model.running ? R.color.error_container : R.color.primary_container,
+          model.running ? R.color.on_error_container : R.color.on_primary_container);
+    }
     text(startButton, model.running ? "Stop" : "Start all");
     if (model.tasks.isEmpty()) text(tasksTab, "TASKS");
     else text(tasksTab, "TASKS (%s)", model.tasks.size());
@@ -1291,9 +1335,13 @@ public class MainActivity extends Activity {
     EditText e = new EditText(this);
     e.setSingleLine();
     e.setText(base);
+    UiStyle.field(e);
+    FrameLayout form = new FrameLayout(this);
+    form.setPadding(dp(20), dp(8), dp(20), dp(8));
+    form.addView(e, new FrameLayout.LayoutParams(-1, -2));
     new AlertDialog.Builder(this)
         .setTitle(t("Output base name (extension is fixed)"))
-        .setView(e)
+        .setView(form)
         .setPositiveButton(t("Save"),
             (d, i) -> {
               String n = e.getText().toString().trim();
@@ -1318,11 +1366,7 @@ public class MainActivity extends Activity {
     bar.setOrientation(LinearLayout.HORIZONTAL);
     bar.setGravity(Gravity.CENTER_VERTICAL);
     bar.setPadding(dp(12), dp(6), dp(12), dp(6));
-    android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-    bg.setColor(themeColor(android.R.attr.colorBackgroundFloating));
-    bg.setStroke(dp(1), themeColor(android.R.attr.colorControlNormal));
-    bg.setCornerRadius(dp(8));
-    bar.setBackground(bg);
+    bar.setBackground(UiStyle.ripple(bar, getColor(R.color.card_surface), accentColor(), 12));
     TextView title = new TextView(this);
     text(title, labelKey);
     title.setTextSize(13);
@@ -1527,6 +1571,7 @@ public class MainActivity extends Activity {
       ScrollView scroll = new ScrollView(MainActivity.this);
       scroll.addView(outer);
       formatControl = new Spinner(MainActivity.this);
+      UiStyle.spinner(formatControl);
       formatControl.setAdapter(new ChoiceAdapter(Options.LABELS));
       formatControl.setSelection(value.format);
       outer.addView(formatControl);
@@ -1600,6 +1645,7 @@ public class MainActivity extends Activity {
       text(l, label);
       panel.addView(l);
       Spinner s = new Spinner(MainActivity.this);
+      UiStyle.spinner(s);
       s.setAdapter(new ChoiceAdapter(choices));
       s.setSelection(Math.max(0, Math.min(index, choices.length - 1)));
       panel.addView(s);
@@ -1620,6 +1666,9 @@ public class MainActivity extends Activity {
       e.setSingleLine();
       if (number)
         e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+      UiStyle.field(e);
+      e.setMinimumHeight(dp(40));
+      e.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
       e.setText(text);
       panel.addView(e);
       return e;

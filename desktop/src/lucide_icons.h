@@ -79,7 +79,7 @@ inline void draw_lucide_reset(HDC dc, const RECT& rc, COLORREF color, int dpi) {
   g.DrawLines(pen.get(), arrow, 3);
 }
 
-inline void draw_lucide_chevron(HDC dc, const RECT& rc, COLORREF color, int dir, int dpi) {
+inline void draw_lucide_chevron(HDC dc, const RECT& rc, COLORREF color, int dir, int dpi, float angle = 0) {
   // dir: 0=left, 1=right, 2=down, 3=up
   Gdiplus::Graphics g(dc);
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -90,6 +90,11 @@ inline void draw_lucide_chevron(HDC dc, const RECT& rc, COLORREF color, int dir,
   const float cy = (rc.top + rc.bottom) * 0.5f;
   const float s = size / 24.0f;
   auto pen = make_pen(color, size, dpi);
+  if (angle != 0) {
+    g.TranslateTransform(cx, cy);
+    g.RotateTransform(angle);
+    g.TranslateTransform(-cx, -cy);
+  }
   Gdiplus::PointF pts[3]{};
   if (dir == 0) { pts[0] = {cx + 3 * s, cy - 6 * s}; pts[1] = {cx - 3 * s, cy}; pts[2] = {cx + 3 * s, cy + 6 * s}; }
   else if (dir == 1) { pts[0] = {cx - 3 * s, cy - 6 * s}; pts[1] = {cx + 3 * s, cy}; pts[2] = {cx - 3 * s, cy + 6 * s}; }
