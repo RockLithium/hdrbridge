@@ -1,4 +1,4 @@
-name: Windows release
+name: Windows and Android release
 
 on:
   push:
@@ -142,24 +142,40 @@ jobs:
           - hdrbridge.exe: $exeHash
           "@ | Set-Content -Encoding UTF8 "${{ github.workspace }}\release-notes.md"
 
-      - name: Create GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create "${{ github.ref_name }}"
-          "${{ github.workspace }}\dist\HDRBridge-${{ github.ref_name }}-Windows-x64-Setup.exe"
-          "${{ github.workspace }}\dist\HDRBridge-${{ github.ref_name }}-Windows-x64.zip"
-          "${{ github.workspace }}\dist\SHA256SUMS.txt"
-          --repo "${{ github.repository }}"
-          --title "HDR Bridge ${{ github.ref_name }}"
-          --notes-file "${{ github.workspace }}\release-notes.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/HDRBridge-${{ github.ref_name }}-Windows-x64-Setup.exe
+            dist/HDRBridge-${{ github.ref_name }}-Windows-x64.zip
+            dist/SHA256SUMS.txt
+            release-notes.md
 
   android-release:
-    needs: windows-portable
     permissions:
       contents: write
     uses: ./.github/workflows/android-release.yml
     with:
       release_tag: ${{ github.ref_name }}
     secrets: inherit
+
+  publish:
+    needs: [windows-portable, android-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: android
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "${{ github.ref_name }}"
+          dist/* android/dist/* android/signing/release-cert-sha256.txt
+          --repo "${{ github.repository }}"
+          --title "HDR Bridge ${{ github.ref_name }}"
+          --notes-file release-notes.md

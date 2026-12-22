@@ -22,6 +22,8 @@ struct NamingRequest {
 std::wstring extension_for_mode(const std::wstring& mode,
                                 const std::wstring& gainmap_export_format = L"",
                                 const std::filesystem::path& source = {});
-std::filesystem::path resolve_output_path(const NamingRequest& request);
+void validate_output_suffix(const std::wstring& suffix);
+std::filesystem::path resolve_output_path(const NamingRequest& request,
+                                          std::filesystem::path* proposed = nullptr);
 
 }  // namespace hdrbridge::desktop

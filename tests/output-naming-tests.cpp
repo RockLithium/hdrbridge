@@ -91,13 +91,20 @@ int main() {
     return 1;
   }
   request.collision = CollisionPolicy::overwrite;
+  std::filesystem::path proposed;
+  request.mode = L"gainmap-extract";
+  request.gainmap_export_format = L"original";
+  request.gainmap_default_export_extension.clear();
+  if (hdrbridge::desktop::resolve_output_path(request, &proposed) != request.source) return 1;
+  request.gainmap_default_export_extension = L".png";
   try {
-    (void)hdrbridge::desktop::resolve_output_path(request);
+    (void)hdrbridge::desktop::resolve_output_path(request, &proposed);
     std::cerr << "source overwrite was accepted\n";
     return 1;
   } catch (const std::exception&) {
   }
 
+  if (proposed != request.source) return 1;
   try {
     request.base_name = L"invalid:name";
     (void)hdrbridge::desktop::resolve_output_path(request);

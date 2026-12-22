@@ -1,4 +1,5 @@
 #include "hdrbridge_core.h"
+#include "infrastructure/source_revision.h"
 #include "hdr_preview_tiles.h"
 #include "output_naming.h"
 #include "hdrbridge_version.h"
@@ -56,6 +57,7 @@ constexpr UINT WM_APP_OPEN_SOURCE = WM_APP + 4;
 constexpr UINT WM_APP_SPLITTER_MOVE = WM_APP + 5;
 constexpr UINT WM_APP_SPLITTER_END = WM_APP + 6;
 constexpr UINT WM_APP_ITEM_STATUS = WM_APP + 7;
+constexpr UINT WM_APP_SOURCE_INFO = WM_APP + 13;
 constexpr UINT WM_APP_RESULT = WM_APP + 10;
 constexpr UINT WM_APP_UPDATE_CHECK = WM_APP + 11;
 constexpr UINT WM_APP_UPDATE_DOWNLOAD = WM_APP + 12;
@@ -343,6 +345,28 @@ struct UpdateDownloadPayload {
 
 using hdrbridge::desktop::PixelList;
 
+struct SourceStamp {
+  hdrbridge::detail::SourceRevision revision;
+  uintmax_t size;
+  std::filesystem::file_time_type modified;
+  bool operator==(const SourceStamp&) const = default;
+};
+
+SourceStamp source_stamp(const std::filesystem::path& path) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec) return {};
+  const auto modified = std::filesystem::last_write_time(path, ec);
+  if (ec) return {};
+  return {hdrbridge::detail::source_revision(path), size, modified};
+}
+
+struct InspectedSource {
+  std::filesystem::path path;
+  SourceStamp stamp;
+  hdrbridge::SourceInfo info;
+};
+
 struct AppState {
   PixelList files_view, tasks_view;
   HWND window = nullptr;
@@ -445,7 +469,7 @@ struct AppState {
   bool use_source_folder = true;
   std::filesystem::path selected_folder;
   std::vector<std::filesystem::path> inputs;
-  std::vector<std::optional<hdrbridge::SourceInfo>> input_infos;
+  std::vector<std::optional<InspectedSource>> input_infos;
   std::vector<QueueItemStatus> input_statuses;
   std::vector<ConversionTask> conversion_tasks;
   int editing_task = -1;
@@ -2266,7 +2290,7 @@ std::wstring cached_gainmap_export_extension(const AppState* state,
   const auto found = std::find(state->inputs.begin(), state->inputs.end(), source);
   const auto index = static_cast<size_t>(found - state->inputs.begin());
   if (index < state->input_infos.size() && state->input_infos[index]) {
-    return widen(state->input_infos[index]->gain_map_default_export_extension);
+    return widen(state->input_infos[index]->info.gain_map_default_export_extension);
   }
   return {};
 }
@@ -2394,7 +2418,8 @@ TaskOptions capture_task_options(AppState* state) {
 
 std::filesystem::path task_output_path(const std::filesystem::path& source,
                                        const TaskOptions& options,
-                                       std::wstring gainmap_default_export_extension) {
+                                       std::wstring gainmap_default_export_extension,
+                                       std::filesystem::path* proposed = nullptr) {
   hdrbridge::desktop::NamingRequest request;
   request.source = source;
   request.gainmap_default_export_extension = std::move(gainmap_default_export_extension);
@@ -2405,7 +2430,7 @@ std::filesystem::path task_output_path(const std::filesystem::path& source,
   request.mode = options.mode;
   request.gainmap_export_format = widen(options.conversion.gainmap_export_format);
   request.collision = options.collision;
-  return hdrbridge::desktop::resolve_output_path(request);
+  return hdrbridge::desktop::resolve_output_path(request, proposed);
 }
 
 size_t selected_source_index(const AppState* state) {
@@ -2445,6 +2470,8 @@ void refresh_convert_button(AppState* state) {
   EnableWindow(state->convert, can_queue_or_update(state) ? TRUE : FALSE);
 }
 
+void refresh_current_source(AppState* state, bool force_preview = false);
+
 void restore_queue_add_ui(AppState* state) {
   ui::set_text(state->convert, HB_UI("Add to queue"));
   if (state->inputs.empty()) {
@@ -2474,9 +2501,7 @@ void restore_queue_add_ui(AppState* state) {
   }
   refresh_convert_button(state);
   update_output_preview(state);
-  if (state->preview_enabled && state->preview_source != selected_source) {
-    request_preview(state, selected_source);
-  }
+  refresh_current_source(state);
 }
 
 void restore_main_options_after_edit(AppState* state) {
@@ -2528,6 +2553,7 @@ void cancel_task_edit(AppState* state) {
 void add_or_update_task(AppState* state) {
   const bool editing = is_editing_task(state);
   if (!can_queue_or_update(state)) return;
+  const auto first_new = state->conversion_tasks.size();
   try {
     auto options = capture_task_options(state);
     if (editing) {
@@ -2536,7 +2562,7 @@ void add_or_update_task(AppState* state) {
       task.source = existing.source;
       task.options = options;
       task.output = task_output_path(task.source, task.options,
-          cached_gainmap_export_extension(state, task.source));
+          cached_gainmap_export_extension(state, task.source), &task.output);
       task.status = QueueStatus::pending;
       existing = std::move(task);
       state->editing_task = -1;
@@ -2548,22 +2574,41 @@ void add_or_update_task(AppState* state) {
         const auto found = std::find(state->inputs.begin(), state->inputs.end(), state->input);
         if (found != state->inputs.end()) selected.push_back(static_cast<int>(found - state->inputs.begin()));
       }
+      if (!options.use_source_folder && options.selected_folder.empty())
+        throw std::runtime_error("output folder is missing");
+      if (options.use_suffix) hdrbridge::desktop::validate_output_suffix(options.suffix);
+      std::vector<ConversionTask> batch;
+      batch.reserve(selected.size());
       for (const int source_index : selected) {
         if (source_index < 0 || static_cast<size_t>(source_index) >= state->inputs.size()) continue;
         ConversionTask task;
         task.source = state->inputs[static_cast<size_t>(source_index)];
         task.options = options;
         if (selected.size() > 1u || state->inputs.size() > 1u) task.options.base_name.clear();
-        task.output = task_output_path(task.source, task.options,
-          cached_gainmap_export_extension(state, task.source));
-        state->conversion_tasks.push_back(std::move(task));
+        try {
+          task.output = task_output_path(task.source, task.options,
+              cached_gainmap_export_extension(state, task.source), &task.output);
+        } catch (const std::exception& error) {
+          if (selected.size() == 1) throw;
+          task.status = QueueStatus::failed;
+          task.reason = widen(error.what());
+        }
+        batch.push_back(std::move(task));
       }
+      state->conversion_tasks.reserve(state->conversion_tasks.size() + batch.size());
+      for (auto& task : batch) state->conversion_tasks.push_back(std::move(task));
     }
     sync_task_list(state);
+    for (size_t i = first_new; i < state->conversion_tasks.size(); ++i) {
+      const auto& task = state->conversion_tasks[i];
+      if (task.status == QueueStatus::failed)
+        append_log(state, HB_UI("FAILED  ") + task.source.filename().wstring() +
+                          L" \u2014 " + ui::mark_known(task.reason));
+    }
     EnableWindow(state->cancel_button, !state->conversion_tasks.empty());
     EnableWindow(state->remove_all_tasks, !state->conversion_tasks.empty());
   } catch (const std::exception& error) {
-    ui::message_box(state->window, widen(error.what()).c_str(), L"HDR Bridge", MB_OK | MB_ICONERROR);
+    append_log(state, HB_UI("FAILED  ") + ui::mark_known(widen(error.what())));
   }
 }
 
@@ -3053,7 +3098,59 @@ void request_preview(AppState* state, const std::filesystem::path& path) {
   state->preview_worker.submit(state->window, generation, path, cancel);
 }
 
+size_t source_index(const AppState* state, const std::filesystem::path& path) {
+  return static_cast<size_t>(std::find(state->inputs.begin(), state->inputs.end(), path) - state->inputs.begin());
+}
+
+void invalidate_inspection(AppState* state, const std::filesystem::path& path) {
+  const auto index = source_index(state, path);
+  if (index < state->input_infos.size()) {
+    state->input_infos[index].reset();
+    state->files_view.refresh(static_cast<int>(index));
+  }
+  if (state->input == path) {
+    clear_preview(state);
+    set_inspector_text(state, HB_UI("Inspection failed"), true);
+  }
+}
+
+bool store_inspection(AppState* state, const InspectedSource& source) {
+  const auto index = source_index(state, source.path);
+  if (index >= state->input_infos.size()) return true;
+  auto& cached = state->input_infos[index];
+  const bool changed = !cached || !source.stamp.revision.valid || cached->stamp != source.stamp;
+  cached = source;
+  if (state->input_statuses[index].status == QueueStatus::failed)
+    state->input_statuses[index].status = QueueStatus::pending;
+  state->files_view.refresh(static_cast<int>(index));
+  return changed;
+}
+
+hdrbridge::SourceInfo inspect_for_display(AppState* state, const std::filesystem::path& path, bool force_preview) {
+  const auto index = source_index(state, path);
+  const auto stamp = source_stamp(path);
+  const bool hit = stamp.revision.valid && index < state->input_infos.size() &&
+      state->input_infos[index] && state->input_infos[index]->stamp == stamp;
+  auto info = hit ? state->input_infos[index]->info : hdrbridge::inspect(path);
+  if (!hit) store_inspection(state, {path, stamp, info});
+  set_inspector_text(state, source_summary(info), true);
+  if (force_preview || !hit || state->preview_source != path) request_preview(state, path);
+  return info;
+}
+
+void refresh_current_source(AppState* state, bool force_preview) {
+  if (state->input.empty()) return;
+  try {
+    inspect_for_display(state, state->input, force_preview);
+    update_output_preview(state);
+  } catch (const std::exception& e) {
+    invalidate_inspection(state, state->input);
+    append_log(state, ui::mark_known(widen(e.what())));
+  }
+}
+
 void load_source(AppState* state, const std::filesystem::path& path) {
+  const bool reselect = state->editing_task < 0 && state->input == path;
   state->editing_task = -1;
   ui::set_text(state->convert, HB_UI("Add to queue"));
   try {
@@ -3061,32 +3158,13 @@ void load_source(AppState* state, const std::filesystem::path& path) {
       throw std::runtime_error("Select a supported image (AVIF, BMP, GIF, HEIF, HSP, JPEG, JPEG XL, JPEG XR, PNG, TIFF, or WebP).");
     }
     ui::set_text(state->status, HB_UI("Inspecting source…"));
-    hdrbridge::SourceInfo info;
-    const auto found = std::find(state->inputs.begin(), state->inputs.end(), path);
-    const size_t cached_index = found == state->inputs.end()
-        ? state->inputs.size() : static_cast<size_t>(found - state->inputs.begin());
-    if (cached_index < state->input_infos.size() && state->input_infos[cached_index]) {
-      info = *state->input_infos[cached_index];
-    } else {
-      info = hdrbridge::inspect(path);
-      if (cached_index < state->input_infos.size()) {
-        state->input_infos[cached_index] = info;
-        state->files_view.refresh(static_cast<int>(cached_index));
-      }
-    }
+    const auto info = inspect_for_display(state, path, false);
     state->input = path;
-    if (cached_index < state->input_statuses.size() &&
-        state->input_statuses[cached_index].status == QueueStatus::failed) {
-      state->input_statuses[cached_index].status = QueueStatus::pending;
-      state->files_view.refresh(static_cast<int>(cached_index));
-    }
-    const std::wstring path_text = path.wstring();
-    const std::wstring inspector_text = source_summary(info);
-    ui::send(state->source_path, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(path_text.c_str()));
-    set_inspector_text(state, inspector_text, true);
+    ui::set_text(state->source_path, path.c_str());
     ui::set_text(state->status, HB_UI("Source ready"));
-    set_rich_editable_text(state, state->base_name,
-                           state->inputs.size() > 1u ? std::wstring() : path.stem().wstring());
+    if (!reselect)
+      set_rich_editable_text(state, state->base_name,
+                             state->inputs.size() > 1u ? std::wstring() : path.stem().wstring());
     set_base_name_cue(state, state->inputs.size() > 1u ? HB_UI("Per-source base names")
                                                        : HB_UI("Base name"));
     if (state->use_source_folder) {
@@ -3095,15 +3173,15 @@ void load_source(AppState* state, const std::filesystem::path& path) {
       ui::set_text(state->folder_path, state->selected_folder.c_str());
     }
     update_mode_ui(state);
-    if (state->preview_source != path) request_preview(state, path);
     refresh_convert_button(state);
     append_log(state, HB_UI("Source inspected: ") + std::to_wstring(info.width) + L"×" + std::to_wstring(info.height) +
                       L", " + widen(info.chroma) + L", " + std::to_wstring(info.bit_depth) + L"-bit, CICP " +
                       std::to_wstring(info.primaries) + L"/" + std::to_wstring(info.transfer) + L"/" + std::to_wstring(info.matrix));
   } catch (const std::exception& e) {
+    state->input = path;
+    invalidate_inspection(state, path);
     state->input.clear();
     state->output.clear();
-    clear_preview(state);
     const auto found = std::find(state->inputs.begin(), state->inputs.end(), path);
     if (found != state->inputs.end()) {
       const size_t failed_index = static_cast<size_t>(found - state->inputs.begin());
@@ -3408,7 +3486,21 @@ void start_task_queue(AppState* state,
             reinterpret_cast<LPARAM>(new ItemStatusPayload{
                 index, QueueStatus::running, L"", L""}));
         try {
-          const auto info = hdrbridge::inspect(tasks[index].source);
+          const auto& source = tasks[index].source;
+          auto inspected = std::make_unique<InspectedSource>(InspectedSource{source, source_stamp(source), {}});
+          const auto publish = [&](bool success) {
+            if (PostMessageW(window, WM_APP_SOURCE_INFO, success, reinterpret_cast<LPARAM>(inspected.get())))
+              inspected.release();
+          };
+          hdrbridge::SourceInfo info;
+          try {
+            info = hdrbridge::inspect(source);
+          } catch (...) {
+            publish(false);
+            throw;
+          }
+          inspected->info = info;
+          publish(true);
           if (tasks[index].options.mode == L"gainmap-extract" && !info.gain_map_present) {
             ++skipped;
             PostMessageW(window, WM_APP_ITEM_STATUS, 0,
@@ -4238,7 +4330,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       } else {
         if (index >= state->inputs.size()) return TRUE;
         text = ui::render(state->input_infos[index]
-            ? queue_summary(state->inputs[index], *state->input_infos[index])
+            ? queue_summary(state->inputs[index], state->input_infos[index]->info)
             : pending_queue_summary(state->inputs[index]));
       }
       SetBkMode(draw->hDC, TRANSPARENT);
@@ -4429,7 +4521,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                   state->luma_mode, state->luma_target_nits, state->luma_multiplier,
                   state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
             }
-            if (!state->input.empty()) request_preview(state, state->input);
+            refresh_current_source(state, true);
           } else {
             cancel_preview(state);
             if (state->edit_workbench) state->edit_workbench->show(false);
@@ -4516,9 +4608,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                   state->luma_mode, state->luma_target_nits, state->luma_multiplier,
                   state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
             }
-            if (state->preview_enabled) {
-              request_preview(state, task.source);
-            }
+            refresh_current_source(state, true);
             const std::wstring task_source_text = task.source.wstring();
             ui::send(state->source_path, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(task_source_text.c_str()));
             const int format_index = std::clamp(index_for_mode(task.options.mode), 0, 6);
@@ -4845,6 +4935,20 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       state->output = payload->results.back().output_path;
       return 0;
     }
+    case WM_APP_SOURCE_INFO: {
+      std::unique_ptr<InspectedSource> source(reinterpret_cast<InspectedSource*>(lparam));
+      if (source_stamp(source->path) != source->stamp) return 0;
+      if (!wparam) {
+        invalidate_inspection(state, source->path);
+        return 0;
+      }
+      const bool changed = store_inspection(state, *source);
+      if (state->input == source->path && changed) {
+        set_inspector_text(state, source_summary(source->info), true);
+        request_preview(state, source->path);
+      }
+      return 0;
+    }
     case WM_APP_RESULT: {
       std::unique_ptr<hdrbridge::ConversionResult> owned(reinterpret_cast<hdrbridge::ConversionResult*>(lparam));
       const auto& result = *owned;
@@ -4853,21 +4957,27 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       line << HB_UI("PASS  ") << result.output_path.wstring() << L"  •  " << v.width << L"×" << v.height << L"  " << widen(v.pixel_format)
            << L"  •  " << result.output_bytes << HB_UI(" bytes  •  SHA-256 ") << widen(result.sha256);
       append_log(state, line.str());
-      if (v.max_channel_nits > 0.0) {
+      if (v.hdr_stats_measured) {
         std::wostringstream diagnostics;
         diagnostics.setf(std::ios::fixed); diagnostics.precision(2);
         diagnostics << HB_UI("HDR NUMBERS  max channel ") << v.max_channel_nits << HB_UI(" nit  •  max luminance ")
                     << v.max_luminance_nits << L" nit  •  P99.9 " << v.percentile_99_9_nits
-                    << L" nit  •  P99.99 " << v.percentile_99_99_nits << HB_UI(" nit  •  chosen peak ")
-                    << v.chosen_target_peak_nits << L" nit";
+                    << L" nit  •  P99.99 " << v.percentile_99_99_nits;
+        if (v.chosen_target_peak_nits > 0)
+          diagnostics << HB_UI(" nit  •  chosen peak ") << v.chosen_target_peak_nits;
+        diagnostics << L" nit";
         append_log(state, diagnostics.str());
-        append_log(state, HB_UI("PEAK REASON  ") + widen(v.peak_choice_reason));
+        if (!v.peak_choice_reason.empty()) append_log(state, HB_UI("PEAK REASON  ") + widen(v.peak_choice_reason));
       }
-      if (v.hdr_capacity_max > 0.0 || v.reconstruction_rmse > 0.0) {
+      if (v.hdr_capacity_max > 0.0 || !v.reconstruction_space.empty()) {
         std::wostringstream reconstruction;
         reconstruction.setf(std::ios::fixed); reconstruction.precision(6);
-        reconstruction << HB_UI("GAIN MAP  capacity ") << v.hdr_capacity_max << HB_UI("×  •  linear RMSE ")
-                       << v.reconstruction_rmse << HB_UI("  •  max abs error ") << v.reconstruction_max_abs_error;
+        if (v.hdr_capacity_max > 0)
+          reconstruction << HB_UI("GAIN MAP  capacity ") << v.hdr_capacity_max << HB_UI("×  •  linear RMSE ");
+        else
+          reconstruction << HB_UI("AVIF  ") << ui::mark_known(widen(v.reconstruction_space)) << L" RMSE ";
+        if (v.reconstruction_space.empty()) reconstruction << L"N/A";
+        else reconstruction << v.reconstruction_rmse << HB_UI("  •  max abs error ") << v.reconstruction_max_abs_error;
         append_log(state, reconstruction.str());
       }
       const auto& timing = result.timings;

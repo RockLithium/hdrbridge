@@ -40,14 +40,16 @@ jobs:
           $missing = @($names | Where-Object { [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($_)) })
           if ($missing.Count) {
             'available=false' >> $env:GITHUB_OUTPUT
+            if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Android signing credentials are required for a joint release.' }
             'Android release skipped: signing credentials are not configured.' >> $env:GITHUB_STEP_SUMMARY
           } else { 'available=true' >> $env:GITHUB_OUTPUT }
 
-      - name: Validate published stable release
+      - name: Validate release tag
         if: steps.credentials.outputs.available == 'true'
         shell: pwsh
         run: |
           if ($env:RELEASE_TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') { throw 'Invalid release tag.' }
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { return }
           $data = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:RELEASE_TAG" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $data.draft -or $data.prerelease -or $data.tag_name -cne $env:RELEASE_TAG) { throw 'A published stable release is required.' }
 
@@ -136,7 +138,7 @@ jobs:
             }
           }
 
-      - name: Publish Android release assets
+      - name: Prepare Android release assets
         if: steps.credentials.outputs.available == 'true'
         shell: pwsh
         run: |
@@ -154,5 +156,15 @@ jobs:
           if ($pin -notmatch '^[0-9a-f]{64}$' -or $signers.Count -ne 1 -or $signers[0].Trim() -ne "Signer #1 certificate SHA-256 digest: $pin") {
             throw 'APK signer does not match the published release certificate.'
           }
+          if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { return }
           gh release upload $env:RELEASE_TAG $apk $sums $cert --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Android release asset upload failed.' }
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'workflow_dispatch' && steps.credentials.outputs.available == 'true'
+        with:
+          name: android-release
+          path: |
+            android/dist/HDRBridge-${{ env.RELEASE_TAG }}-Android-arm64.apk
+            android/dist/SHA256SUMS-Android.txt
+            android/signing/release-cert-sha256.txt

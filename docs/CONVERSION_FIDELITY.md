@@ -42,4 +42,4 @@ On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Wi
 
 Gain maps cannot recover colors clipped during conversion to the selected output gamut.
 
-Each encoder is followed by a format-appropriate readback check, except for portable jxrlib JPEG XR builds on Web and Android. Verification covers structure, color signaling, dimensions, numerical range and, where applicable, exact equality with the encoder input buffer.
+Each encoder is followed by a format-appropriate readback check, except for portable jxrlib JPEG XR builds on Web and Android. Verification covers structure, color signaling, dimensions, numerical range where measured and, where applicable, exact equality with the encoder input buffer.

@@ -16,6 +16,7 @@ struct DecodedImage {
   TimingDiagnostics timings;
   bool gain_map_formula_checked = false;
   double gain_map_formula_max_error = 0.0;
+  bool transfer_measured = false;
   double transfer_conversion_rmse = 0.0;
   double transfer_conversion_max_abs_error = 0.0;
   double source_to_canonical_rmse = 0.0;

@@ -7,6 +7,7 @@
 #include "codecs/gainmap/icc_description.h"
 #include "codecs/gainmap/iso_metadata.h"
 #include "codecs/gainmap/reconstruction_math.h"
+#include "codecs/gainmap/verification.h"
 #include "color/hdr_transfer.h"
 #include <avif/avif.h>
 #include <jxl/color_encoding.h>
@@ -810,6 +811,16 @@ void test_jxl_gainmap_extract_decoupling() {
 
   check_extraction_without_reconstruction(jxl_path, dir / "gm.png",
                                            "unsupported jhgm SDR base color encoding", 8, 6, 1);
+  jxl_file[jxl_file.size() - jhgm.size()] = 1;
+  const auto unknown = dir / "unknown-version.jxl";
+  std::ofstream(unknown, std::ios::binary).write(reinterpret_cast<const char*>(jxl_file.data()),
+                                               static_cast<std::streamsize>(jxl_file.size()));
+  bool rejected = false;
+  try { (void)hdrbridge::inspect(unknown); }
+  catch (const std::exception& e) {
+    rejected = std::string(e.what()).find("unsupported JPEG XL gain-map bundle version") != std::string::npos;
+  }
+  require(rejected, "unknown jhgm was silently treated as a plain JPEG XL");
 }
 
 std::vector<uint8_t> build_bt709_icc_with_optional_cicp(
@@ -1882,6 +1893,23 @@ void test_oppo_jxrs_heic_trailer() {
   }
 }
 
+void test_reconstruction_error() {
+  hdrbridge::gainmap::ReconstructedHdr image;
+  image.info.width = image.info.gain_map_width = 512;
+  image.info.height = image.info.gain_map_height = 256;
+  image.info.gain_map_channels = 3;
+  hdrbridge::detail::DecodedImage source;
+  source.info = image.info;
+  source.rgb.resize(image.info.width * image.info.height * 3u);
+  image.rec2020_pq_rgb = source.rgb;
+  image.rec2020_pq_rgb[3 * (137 * image.info.width + 17) + 2] = 65535;
+  const auto result = hdrbridge::detail::verify_rgb_gainmap(image, &source, 1, false);
+  constexpr double peak = 10000.0 / 203.0;
+  require(result.passed && std::abs(result.reconstruction_max_abs_error - peak) < 1e-9 &&
+          std::abs(result.reconstruction_rmse - peak / std::sqrt(double(source.rgb.size()))) < 1e-9,
+          "full-raster RGB error for a single 10000-nit channel");
+}
+
 void test_bilinear_edge_clamping() {
   const auto left = hdrbridge::gainmap::detail::bilinear_axis_sample(0u, 16u, 32u);
   require(left.lower == 0u && left.upper == 0u,
@@ -1926,6 +1954,7 @@ int main() {
     test_acr_rdf_seq_xmp_jpeg_without_iso_app2();
     test_heif_single_meta_rgb_raster_vs_mono_ripple();
     test_oppo_jxrs_heic_trailer();
+    test_reconstruction_error();
     test_bilinear_edge_clamping();
     std::cout << "PASS gainmap-heif-hagc-tests\n";
     return 0;

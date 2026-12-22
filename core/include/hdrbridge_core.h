@@ -128,9 +128,9 @@ struct ConversionOptions {
   int effort = 7;
   int avif_speed = 6;
   int base_quality = 95;
-  int gainmap_quality = 90;
-  int gainmap_scale = 2;
-  bool multi_channel_gainmap = false;
+  int gainmap_quality = 95;
+  int gainmap_scale = 1;
+  bool multi_channel_gainmap = true;
   // Direct video/NLE outputs default to Rec.2020/PQ. "p3" is optional.
   std::string output_gamut = "rec2020";
   // JPEG XL and AVIF can additionally carry an ISO gain-map representation.
@@ -195,14 +195,19 @@ struct Verification {
   std::string color_encoding;
   bool exact_roundtrip = false;
   bool finite = true;
+  bool range_measured = false;
   double min_value = 0.0;
   double max_value = 0.0;
+  bool hdr_stats_measured = false;
+  bool transfer_measured = false;
+  bool channel_difference_measured = false;
+  std::string reconstruction_space;
   double max_channel_nits = 0.0;
   double max_luminance_nits = 0.0;
   double percentile_99_9_nits = 0.0;
   double percentile_99_99_nits = 0.0;
   double chosen_target_peak_nits = 0.0;
-  double clipped_pixel_fraction = 0.0;
+  double above_capacity_fraction = 0.0;
   double reconstruction_rmse = 0.0;
   double reconstruction_max_abs_error = 0.0;
   double transfer_conversion_rmse = 0.0;
@@ -282,8 +287,15 @@ PreviewFrameOverlay render_preview_frame_overlay(
     const std::string& font_path,
     const std::string& logo_dir,
     uint32_t max_edge = 1024);
+struct VerificationRequirements {
+  std::string representation;
+  int gainmap_scale = 0;
+  enum class PngIcc { automatic, required, absent } png_icc = PngIcc::automatic;
+};
+
 Verification verify(const std::filesystem::path& output,
-                    const std::string& mode);
+                    const std::string& mode,
+                    const VerificationRequirements& requirements = {});
 std::string to_json(const SourceInfo& info);
 std::string to_json(const Verification& verification);
 std::string to_json(const ConversionResult& result);

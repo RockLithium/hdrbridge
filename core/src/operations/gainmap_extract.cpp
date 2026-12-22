@@ -40,6 +40,7 @@ ConversionResult convert_gainmap_extract(const std::filesystem::path& input,
                                          ProgressCallback progress,
                                          std::atomic_bool* cancel) {
   const auto total_start = Clock::now();
+  require_distinct_output(input, output);
   if (std::filesystem::exists(output) && !options.overwrite) {
     throw std::runtime_error("output exists; overwrite not enabled");
   }
@@ -106,6 +107,7 @@ ConversionResult convert_gainmap_extract(const std::filesystem::path& input,
     verification.gain_map_width = raster.width;
     verification.gain_map_height = raster.height;
     verification.gain_map_channels = raster.channels;
+    verification.range_measured = !raster.rgb16.empty();
     verification.min_value = raster.rgb16.empty() ? 0.0 : std::numeric_limits<double>::infinity();
     verification.max_value = raster.rgb16.empty() ? 1.0 : -std::numeric_limits<double>::infinity();
     for (const uint16_t value : raster.rgb16) {
@@ -137,6 +139,7 @@ ConversionResult convert_gainmap_extract(const std::filesystem::path& input,
     result.timings.verification_ms = verification_ms;
     result.timings.encode_ms = encode_ms;
     check_cancel(cancel);
+    require_distinct_output(input, output);
     if (!transaction.commit(options.overwrite, commit_error)) {
       throw std::runtime_error(commit_error);
     }

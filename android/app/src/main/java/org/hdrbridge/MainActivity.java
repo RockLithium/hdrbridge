@@ -880,34 +880,27 @@ public class MainActivity extends Activity {
             folder = Uri.parse(chosen);
             prefs.edit().putString("folder", chosen).apply();
           }
+          String sourceId = data.getStringExtra("source_id");
           int editIdx = data.getIntExtra("editing_task_index", -1);
           if (editIdx >= 0 && (editIdx >= model.tasks.size() ||
-              !model.tasks.get(editIdx).source.uri.equals(data.getData())))
+              !model.tasks.get(editIdx).source.id.equals(sourceId)))
             throw new IllegalStateException("Task no longer available");
           if (editIdx >= 0) {
             AppModel.Task t = model.tasks.get(editIdx);
             t.updateOptions(opt);
           } else {
-            Uri srcUri = data.getData();
-            String srcName = data.getStringExtra("source_name");
             AppModel.Source found = null;
             for (AppModel.Source s : model.sources) {
-              if (s.uri.equals(srcUri)) { found = s; break; }
+              if (s.id.equals(sourceId)) { found = s; break; }
             }
-            if (found == null && srcUri != null) {
-              found = model.add(srcUri, srcName != null ? srcName : displayName(srcUri));
-              model.inspect(found);
-            }
-            if (found != null) {
-              Uri destFolder = folder != null ? folder : null;
-              if (destFolder != null) {
-                synchronized (model) {
-                  model.tasks.add(new AppModel.Task(found, opt.copy(), destFolder));
-                }
-                showPage(true);
-              } else {
-                toast("Choose an output folder first");
+            if (found == null) throw new IllegalStateException("Source no longer available");
+            if (folder != null) {
+              synchronized (model) {
+                model.tasks.add(new AppModel.Task(found, opt.copy(), folder));
               }
+              showPage(true);
+            } else {
+              toast("Choose an output folder first");
             }
           }
         } catch (Exception e) {
@@ -1012,22 +1005,21 @@ public class MainActivity extends Activity {
     toast("Added to queue");
   }
   void showInspector(AppModel.Source s) {
+    model.inspect(s);
     activeSource = s; details = new TextView(this); details.setTextSize(14); details.setTextIsSelectable(true); details.setPadding(dp(20), dp(12), dp(20), dp(12));
     ScrollView scroll = new ScrollView(this); scroll.addView(details); inspectView(s);
     AlertDialog dialog = new AlertDialog.Builder(this).setTitle(t("SOURCE INSPECTOR")).setView(scroll).setPositiveButton(t("Close"), null).create();
     dialog.setOnDismissListener(d -> { activeSource = null; details = null; }); dialog.show();
   }
   void inspectView(AppModel.Source s) {
-    if (s.info == null) {
+    org.json.JSONObject j = s.info;
+    if (j == null) {
       details.setText(s.name + "\n"
           + (s.inspecting             ? t("Inspecting…")
                   : s.error.isEmpty() ? t("Waiting")
                                       : t("Inspection failed: ") + t(s.error)));
-      if (!s.inspecting && s.error.isEmpty())
-        model.inspect(s);
       return;
     }
-    org.json.JSONObject j = s.info;
     StringBuilder b = new StringBuilder(s.name)
                           .append("\n")
                           .append(j.optString("format"))
@@ -1116,7 +1108,10 @@ public class MainActivity extends Activity {
         c.setMinHeight(0);
         c.setMinimumHeight(0);
         line.addView(c, new LinearLayout.LayoutParams(-2, dp(30)));
-        c.setOnCheckedChangeListener((v, checked) -> s.selected = checked);
+        c.setOnCheckedChangeListener((v, checked) -> {
+          s.selected = checked;
+          if (checked) model.inspect(s);
+        });
         TextView name = new TextView(this);
         name.setTextSize(16);
         name.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
@@ -1126,8 +1121,8 @@ public class MainActivity extends Activity {
         meta.setTextSize(13);
         meta.setPaddingRelative(dp(6), 0, dp(6), 0);
         meta.setTextColor(getColor(R.color.muted_text));
-        if (s.info != null) {
-          org.json.JSONObject j = s.info;
+        org.json.JSONObject j = s.info;
+        if (j != null) {
           org.json.JSONObject color = j.optJSONObject("color");
           int transfer = color == null ? 0 : color.optInt("transfer");
           StringBuilder metaText = new StringBuilder(j.optString("format"));
@@ -1149,7 +1144,7 @@ public class MainActivity extends Activity {
         box.addView(meta);
         line = row(box);
         line.setPadding(0, dp(2), 0, 0);
-        button(line, "Edit & Preview", () -> preview(s.uri));
+        button(line, "Edit & Preview", () -> preview(s));
         line.getChildAt(0).setTag("source_preview");
         button(line, "Inspect", () -> showInspector(s));
         line.getChildAt(1).setTag("source_inspect");
@@ -1208,7 +1203,8 @@ public class MainActivity extends Activity {
         textCol.setPadding(0, 0, dp(2), 0);
         topRow.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
         TextView first = new TextView(this);
-        String sourceFormat = t.source.info == null ? "" : t.source.info.optString("format");
+        org.json.JSONObject sourceInfo = t.source.info;
+        String sourceFormat = sourceInfo == null ? "" : sourceInfo.optString("format");
         if (sourceFormat.isEmpty()) sourceFormat = t("Image");
         String extraTag = "";
         if (t.options.photoFrame && t.options.format != 6) {
@@ -1299,6 +1295,7 @@ public class MainActivity extends Activity {
               } else if (i == 1) {
                 model.resetTask(t);
               } else if (i == 2) {
+                model.inspect(t.source);
                 editOptions(t.options, t);
               } else if (i == 3) {
                 editName(t);
@@ -1409,13 +1406,14 @@ public class MainActivity extends Activity {
   }
 
   void openLookEditor() {
-    Uri sourceUri = activeSource != null ? activeSource.uri
-        : (!model.sources.isEmpty() ? model.sources.get(0).uri : null);
-    if (sourceUri != null && android.os.Build.VERSION.SDK_INT >= 34 &&
+    AppModel.Source source = activeSource != null ? activeSource
+        : (!model.sources.isEmpty() ? model.sources.get(0) : null);
+    if (source != null && android.os.Build.VERSION.SDK_INT >= 34 &&
         getDisplay() != null && getDisplay().isHdr()) {
       try {
         Intent i = new Intent(this, HdrPreviewActivity.class)
-            .setData(sourceUri)
+            .setData(source.uri)
+            .putExtra("source_id", source.id)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             .putExtra("open_editor", true)
             .putExtra("luma_mode", current.lumaMode)
@@ -1489,6 +1487,7 @@ public class MainActivity extends Activity {
     try {
       Intent i = new Intent(this, HdrPreviewActivity.class)
                      .setData(t.source.uri)
+                     .putExtra("source_id", t.source.id)
                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                      .putExtra("options_json", t.options.save().toString())
                      .putExtra("source_name", t.source.name)
@@ -1505,18 +1504,15 @@ public class MainActivity extends Activity {
       toast("HDR preview unavailable: " + AppModel.message(e));
     }
   }
-  void preview(Uri u) {
+  void preview(AppModel.Source source) {
     try {
       Options snap = current.copy();
-      String name = "";
-      for (AppModel.Source s : model.sources) {
-        if (s.uri.equals(u)) { name = s.name; break; }
-      }
       Intent i = new Intent(this, HdrPreviewActivity.class)
-                     .setData(u)
+                     .setData(source.uri)
+                     .putExtra("source_id", source.id)
                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                      .putExtra("options_json", snap.save().toString())
-                     .putExtra("source_name", name)
+                     .putExtra("source_name", source.name)
                      .putExtra("editing_task_index", -1)
                      .putExtra("start_chrome_visible", false)
                      .putExtra("luma_mode", snap.lumaMode)

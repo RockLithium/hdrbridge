@@ -1,5 +1,6 @@
 #include "codecs/png.h"
 #include "color/icc_profile.h"
+#include "color/limited_hdr.h"
 #include "color/sdr_input.h"
 #include "color/signaling.h"
 #include "color/gamut.h"
@@ -9,7 +10,6 @@
 #include "infrastructure/files.h"
 #include "infrastructure/big_endian.h"
 #include "infrastructure/pixel_workers.h"
-#include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include "metadata/source_metadata.h"
 #include "hdrbridge_version.h"
@@ -104,7 +104,7 @@ std::vector<uint8_t> encode_png(const DecodedImage& decoded, const ConversionOpt
   std::vector<uint8_t> exif;
 #ifdef PNG_eXIf_SUPPORTED
   if (options.copy_exif && !decoded.exif.empty()) {
-    exif = exif_tiff_payload(decoded.exif);
+    exif = exif_tiff_payload(decoded.exif, decoded.info.width, decoded.info.height);
     if (!exif.empty()) {
       png_set_eXIf_1(png, info, static_cast<png_uint_32>(exif.size()), exif.data());
     }
@@ -259,7 +259,7 @@ bool find_png_cicp(const std::vector<uint8_t>& bytes, std::array<uint8_t, 4>& ci
 
 Verification decode_png(const std::vector<uint8_t>& bytes,
                         const std::vector<uint16_t>* expected,
-                        bool expect_icc,
+                        std::optional<bool> expect_icc,
                         bool expect_icc_only,
                         const std::vector<uint16_t>* expected_alpha) {
   Verification v;
@@ -310,6 +310,7 @@ Verification decode_png(const std::vector<uint8_t>& bytes,
   png_read_end(png, info);
   png_charp profile_name = nullptr; int profile_compression = 0; png_bytep profile = nullptr; png_uint_32 profile_size = 0;
   const bool has_icc = png_get_iCCP(png, info, &profile_name, &profile_compression, &profile, &profile_size) != 0 && profile_size > 0;
+  const auto icc = has_icc ? parse_icc_signal(profile, profile_size) : IccSignal{};
   png_destroy_read_struct(&png, &info, nullptr);
   std::array<uint8_t, 4> cicp{};
   std::string cicp_error;
@@ -331,7 +332,7 @@ Verification decode_png(const std::vector<uint8_t>& bytes,
                        std::memcmp(expected_alpha->data(), alpha.data(),
                                    alpha.size() * sizeof(uint16_t)) == 0));
   auto [minimum, maximum] = std::minmax_element(pixels.begin(), pixels.end());
-  if (minimum != pixels.end()) { v.min_value = *minimum; v.max_value = *maximum; }
+  if (minimum != pixels.end()) { v.range_measured = true; v.min_value = *minimum; v.max_value = *maximum; }
   v.checks.push_back(width && height ? "PNG dimensions parse" : "PNG dimensions missing");
   v.checks.push_back(bit_depth == 16 &&
       (color_type == PNG_COLOR_TYPE_RGB || rgba)
@@ -342,17 +343,20 @@ Verification decode_png(const std::vector<uint8_t>& bytes,
              : "PQ cICP present with RGB matrix=0 and full range")
       : expect_icc_only && !has_cicp ? "PNG cICP absent as required for ICC-only regression"
                                     : "PNG cICP mismatch");
-  v.checks.push_back(expect_icc
-                         ? (has_icc ? "compatible HDR PQ ICC profile embedded" : "HDR ICC profile missing")
-                         : (!has_icc ? "cICP-only A/B variant contains no ICC profile"
-                                     : "cICP-only A/B variant unexpectedly contains ICC"));
+  const bool compatible = has_icc && icc.valid && icc.color_space == "RGB" && icc.cicp_present && icc.matrix == 0 &&
+      icc.full_range && icc.transfer == 16 && (icc.primaries == 9 || icc.primaries == 12) &&
+      (expect_icc_only || (has_cicp && icc.primaries == cicp[0] && icc.transfer == cicp[1]));
+  const bool icc_ok = (!expect_icc || has_icc == *expect_icc) && (!has_icc || compatible);
+  v.checks.push_back(has_icc ? (!compatible ? "incompatible HDR PNG ICC profile" :
+                                icc_ok ? "compatible HDR PQ ICC profile embedded" : "unexpected ICC profile")
+                             : icc_ok ? "cICP only, no ICC profile" : "HDR ICC profile missing");
   if (expected) v.checks.push_back(v.exact_roundtrip
       ? (rgba ? "exact RGBA16 pixel and alpha roundtrip" : "exact RGB16 pixel roundtrip")
       : (rgba ? "RGBA16 pixel or alpha roundtrip mismatch" : "RGB16 pixel roundtrip mismatch"));
   v.passed = width > 0 && height > 0 && bit_depth == 16 &&
              (color_type == PNG_COLOR_TYPE_RGB || rgba) &&
              (expect_icc_only ? (!has_cicp && has_icc) : (rec2020 || p3 || hlg)) &&
-             (has_icc == expect_icc) && (!expected || v.exact_roundtrip);
+             icc_ok && (!expected || v.exact_roundtrip);
   return v;
 }
 
@@ -432,31 +436,6 @@ static void read_png_rgb_alpha16(png_structp png, DecodedImage& decoded,
       }
     });
   }
-}
-
-static void decode_limited_hdr_png(DecodedImage& image, int depth,
-                                   const std::array<double, 9>& matrix,
-                                   const std::array<double, 3>& weights) {
-  const bool hlg = image.info.transfer == 18;
-  // libpng expands each 8-bit channel by 257. The nominal 16-bit video
-  // range, however, scales the same black/white codes by 256.
-  const double code_scale = depth == 8 ? 257.0 : 256.0;
-  std::vector<double> lut(65536);
-  for (size_t code = 0; code < lut.size(); ++code) {
-    const double signal = (code / code_scale - 16.0) / 219.0;
-    lut[code] = hlg ? transfer::extended_hlg_scene(signal) : transfer::extended_pq_to_nits(signal);
-  }
-  parallel_pixel_blocks(image.rgb.size() / 3u, [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      auto* pixel = image.rgb.data() + 3 * i;
-      const double r = lut[pixel[0]], g = lut[pixel[1]], b = lut[pixel[2]];
-      const double gain = hlg ? 1000.0 * std::pow(
-          std::max(0.0, r * weights[0] + g * weights[1] + b * weights[2]), 0.2) : 1.0;
-      const auto rgb = apply_gamut_matrix(matrix, r, g, b);
-      for (size_t c = 0; c < 3; ++c)
-        pixel[c] = static_cast<uint16_t>(std::llround(forward_pq(rgb[c] * gain) * 65535.0));
-    }
-  });
 }
 
 DecodedImage decode_png_input(const std::filesystem::path& path) {
@@ -808,7 +787,7 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
       weights = luminance_weights_for_xy(custom_hdr_xy);
     }
 #endif
-    decode_limited_hdr_png(decoded, bit_depth, matrix, weights);
+    decode_limited_hdr(decoded, {bit_depth, bit_depth, bit_depth}, matrix, weights);
     return decoded;
   }
 #if defined(_WIN32) || defined(__ANDROID__)

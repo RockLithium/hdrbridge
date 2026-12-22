@@ -42,6 +42,7 @@ ConversionResult convert(const std::filesystem::path& input,
   if (options.mode == "gainmap-extract") {
     return convert_gainmap_extract(input, output, options, progress, cancel);
   }
+  require_distinct_output(input, output);
   if (std::filesystem::exists(output) && !options.overwrite) throw std::runtime_error("output exists; overwrite not enabled");
   if (options.mode == "ultrahdr" && options.gainmap_scale != 1 &&
       options.gainmap_scale != 2 && options.gainmap_scale != 4) {
@@ -307,12 +308,6 @@ ConversionResult convert(const std::filesystem::path& input,
           throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
         }
         uhdr_stats = measure_hdr(framed.hdr);
-        if (uhdr_stats.chosen_target_nits <= 203.0) {
-          uhdr_stats.chosen_target_nits = 204.0;
-          uhdr_stats.reason += uhdr_stats.reason.empty() ? "" : "; ";
-          uhdr_stats.reason +=
-              "adjusted to 204 nits because Ultra HDR capacity max must be greater than 1.0";
-        }
         report(progress, 62, "Encoding framed Ultra HDR SDR base and recomputed ISO 21496-1 gain map");
         const auto gain_map_start = Clock::now();
         bytes = encode_ultrahdr_with_base(
@@ -331,12 +326,6 @@ ConversionResult convert(const std::filesystem::path& input,
 #endif
       {
         report(progress, 48, "Encoding faithful SDR base and ISO 21496-1 gain map with measured capacity");
-        if (uhdr_stats.chosen_target_nits <= 203.0) {
-          uhdr_stats.chosen_target_nits = 204.0;
-          uhdr_stats.reason += uhdr_stats.reason.empty() ? "" : "; ";
-          uhdr_stats.reason +=
-              "adjusted to 204 nits because Ultra HDR capacity max must be greater than 1.0";
-        }
         const auto gain_map_start = Clock::now();
         bytes = encode_ultrahdr(*uhdr_source, effective_options, uhdr_stats);
         const double gain_map_encode_ms = elapsed_ms(gain_map_start);
@@ -468,7 +457,7 @@ ConversionResult convert(const std::filesystem::path& input,
     } else {
       throw std::runtime_error("mode not implemented yet: " + options.mode);
     }
-    if (options.mode != "ultrahdr" && verification.chosen_target_peak_nits == 0.0) {
+    if (!verification.hdr_stats_measured) {
       attach_hdr_stats(verification, stats);
     }
     // The frame owns a new raster, but input diagnostics belong to the decoder.
@@ -481,9 +470,10 @@ ConversionResult convert(const std::filesystem::path& input,
     verification.source_to_canonical_rmse = source_diagnostics.source_to_canonical_rmse;
     verification.source_to_canonical_max_abs_error =
         source_diagnostics.source_to_canonical_max_abs_error;
-    if (source_diagnostics.info.transfer == 18) {
+    verification.transfer_measured = source_diagnostics.transfer_measured;
+    if (verification.transfer_measured) {
       verification.checks.push_back(
-          "BT.2100 HLG OETF/OOTF transfer conversion error recorded");
+          "HLG roundtrip through canonical PQ16 and PQ quantization error measured");
     }
     if (source_diagnostics.info.gain_map_family == "adobe-iso-tmap" &&
         !source_diagnostics.gain_map_formula_checked) {
@@ -512,6 +502,7 @@ ConversionResult convert(const std::filesystem::path& input,
       throw std::runtime_error("Photo Frame input or font changed during conversion");
     }
 #endif
+    require_distinct_output(input, output);
     if (!transaction.commit(options.overwrite, commit_error)) {
       throw std::runtime_error(commit_error);
     }

@@ -1,4 +1,3 @@
-#include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include <cstdlib>
 #define CHECK(x)                                                               \
@@ -57,55 +56,55 @@ int main() {
     for (bool prefix : {false, true})
       for (int orientation : {0, 1, 2, 3, 4, 5, 6, 7, 8}) {
         auto b = fixture(le, prefix, orientation, true);
-        auto original = b;
-        size_t x = prefix ? 6 : 0;
-        CHECK(hdrbridge::metadata::prepare_output_exif(b));
-        CHECK(b.size() == original.size());
-        B expected = original;
-        put16(expected, x + 18, 1, le);
-        put16(expected, x + 80, 1, le);
-        std::memmove(expected.data() + x + 82, expected.data() + x + 94, 16);
-        std::memset(expected.data() + x + 98, 0, 12);
-        CHECK(b == expected);
-        auto other = fixture(le, prefix, 1, false);
-        auto old = other;
-        CHECK(hdrbridge::metadata::prepare_output_exif(other));
-        CHECK(other != old);
-        CHECK(other[x + 80 + (le ? 0 : 1)] == 1);
-        auto heif_raw = fixture(le, false, 0, true);
+        using hdrbridge::detail::exif_tiff_payload;
+        const size_t x = prefix ? 6 : 0;
+        auto out = exif_tiff_payload(b, 32, 40);
+        CHECK(!out.empty());
+        auto u16 = [&](size_t pos) {
+          return unsigned(out.at(pos + !le)) | unsigned(out.at(pos + le)) << 8;
+        };
+        auto u32 = [&](size_t pos) {
+          return u16(pos + (le ? 0 : 2)) | u16(pos + (le ? 2 : 0)) << 16;
+        };
+        auto field = [&](size_t dir, unsigned tag) -> size_t {
+          for (unsigned i = 0; i < u16(dir); ++i) {
+            const size_t pos = dir + 2 + i * 12;
+            if (u16(pos) == tag) return pos + 8;
+          }
+          return 0;
+        };
+        const auto root = u32(4);
+        const auto sub = u32(field(root, 0x8769));
+        CHECK(u16(field(root, 0x112)) == 1);
+        CHECK(u32(field(root, 0x100)) == 32 && u32(field(root, 0x101)) == 40);
+        CHECK(u32(field(sub, 0xa002)) == 32 && u32(field(sub, 0xa003)) == 40);
+        CHECK(u16(field(sub, 0xa001)) == 65535);
+        CHECK(!field(sub, 0x927c) && field(sub, 0x829a));
+        CHECK(std::search(out.begin(), out.end(), b.begin() + x + 150, b.begin() + x + 162) == out.end());
+        CHECK(std::memcmp(&out.at(u32(field(root, 0x110))), "Model X", 8) == 0);
+        CHECK(exif_tiff_payload(out, 32, 40) == out);
+        for (size_t pointer : {54u, 66u}) {
+          auto empty = b;
+          put32(empty, x + pointer, 0, le);
+          const auto kept = exif_tiff_payload(empty, 32, 40);
+          CHECK(std::search(kept.begin(), kept.end(), b.begin() + x + 177, b.begin() + x + 185) != kept.end());
+          for (unsigned invalid = 1; invalid < 8; ++invalid) {
+            put32(empty, x + pointer, invalid, le);
+            CHECK(exif_tiff_payload(empty, 32, 40).empty());
+          }
+        }
+        auto no_root = b;
+        put32(no_root, x + 4, 0, le);
+        CHECK(exif_tiff_payload(no_root, 32, 40).empty());
+        auto raw = fixture(le, false, 0, false);
         B heif(7, 0);
         heif[3] = 3;
-        heif.insert(heif.end(), heif_raw.begin(), heif_raw.end());
-        CHECK(hdrbridge::metadata::prepare_output_exif(heif));
-        CHECK(heif[7 + 80 + (le ? 0 : 1)] == 1);
-        CHECK(heif[3] == 3);
-        auto short_file = fixture(le, prefix, 0, true);
-        short_file.resize(x + 100);
-        old = short_file;
-        CHECK(!hdrbridge::metadata::prepare_output_exif(short_file));
-        CHECK(short_file == old);
-        auto wrong = fixture(le, prefix, 0, true);
-        put16(wrong, x + 12, 2, le);
-        old = wrong;
-        CHECK(hdrbridge::metadata::prepare_output_exif(wrong));
-        CHECK(wrong[x + 12] == old[x + 12] && wrong[x + 13] == old[x + 13]);
-        CHECK(wrong[x + 80 + (le ? 0 : 1)] == 1);
-        for (int value : {0, 1, 8}) {
-          auto long_orientation = fixture(le, prefix, value, true);
-          put16(long_orientation, x + 12, 4, le);
-          put32(long_orientation, x + 18, value, le);
-          CHECK(hdrbridge::metadata::prepare_output_exif(long_orientation));
-          B check = long_orientation;
-          put16(check, x + 12, 3, le);
-          put16(check, x + 18, 1, le);
-          check[x + 20] = check[x + 21] = 0;
-          CHECK(check == long_orientation);
-        }
-        auto bad = fixture(le, prefix, 0, true);
-        put32(bad, x + 90, 99999, le);
-        old = bad;
-        CHECK(!hdrbridge::metadata::prepare_output_exif(bad));
-        CHECK(bad == old);
+        heif.insert(heif.end(), raw.begin(), raw.end());
+        CHECK(exif_tiff_payload(heif, 32, 40) == out);
+        put32(b, x + 30, 99999, le);
+        CHECK(exif_tiff_payload(b, 32, 40).empty());
+        b.resize(x + 100);
+        CHECK(exif_tiff_payload(b, 32, 40).empty());
       }
   // Oversized HEIF EXIF (e.g. large MakerNote + padding > 64KB APP1 limit)
   // must be repacked compactly for JPEG output while keeping Make/Model.

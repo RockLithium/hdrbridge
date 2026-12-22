@@ -1361,6 +1361,7 @@ public final class HdrPreviewActivity extends Activity {
       return; // Cancellation leaves this editor and its draft open.
     }
     Intent res = new Intent().setData(getIntent().getData())
+        .putExtra("source_id", getIntent().getStringExtra("source_id"))
         .putExtra("options_json", snapshotEditor())
         .putExtra("editing_task_index", editingTaskIndex)
         .putExtra("source_name", sourceName)
@@ -2043,18 +2044,18 @@ public final class HdrPreviewActivity extends Activity {
   }
 
   private void decode() {
-    Uri uri = getIntent().getData();
-    if (uri == null) { unavailable("No image URI provided."); return; }
+    String id = getIntent().getStringExtra("source_id");
+    AppModel model = AppModel.get(this);
     new Thread(() -> {
-      File staged = null;
+      AppModel.Source source = null;
       long handle = 0;
       try {
-        String path;
-        if ("file".equals(uri.getScheme()) && uri.getPath() != null) path = uri.getPath();
-        else { staged = stage(uri); path = staged.getAbsolutePath(); }
+        source = model.acquirePreview(id);
         int limit = NativeBridge.previewMaxTextureSize();
         if (limit <= 0) throw new IOException("HDR graphics initialization failed.");
-        handle = NativeBridge.previewDecode(path, limit);
+        try (AppModel.Snapshot input = model.inspectNow(source)) {
+          handle = NativeBridge.previewDecode(input.file.getAbsolutePath(), limit);
+        }
         if (handle == 0) throw new IOException("Unable to decode this image.");
         float[] stats = NativeBridge.previewStats(handle);
         int[] hist = NativeBridge.previewHistogram(handle);
@@ -2087,28 +2088,9 @@ public final class HdrPreviewActivity extends Activity {
             ? detail : "Unable to open this image for HDR preview."));
       } finally {
         if (handle != 0) NativeBridge.previewDestroy(handle);
-        if (staged != null) staged.delete();
+        if (source != null) model.releasePreview(source);
       }
     }, "hdr-preview-decode").start();
-  }
-
-  private File stage(Uri uri) throws IOException {
-    String suffix = ".img";
-    try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-      if (c != null && c.moveToFirst()) {
-        String name = c.getString(0);
-        int dot = name == null ? -1 : name.lastIndexOf('.');
-        if (dot >= 0) suffix = name.substring(dot).replaceAll("[^A-Za-z0-9.]", "");
-      }
-    } catch (RuntimeException ignored) {}
-    File file = File.createTempFile("hdr_preview_", suffix, getCacheDir());
-    try (InputStream in = getContentResolver().openInputStream(uri);
-         FileOutputStream out = new FileOutputStream(file)) {
-      if (in == null) throw new IOException("Cannot open image");
-      byte[] buffer = new byte[65536]; int n;
-      while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-      return file;
-    } catch (IOException | RuntimeException e) { file.delete(); throw e; }
   }
 
   private void attach(Surface surface) {

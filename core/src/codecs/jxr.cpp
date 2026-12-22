@@ -320,6 +320,7 @@ Verification decode_jxr(const std::filesystem::path& path, const std::vector<uin
   std::vector<uint16_t> pixels(count);
   const UINT stride = v.width * 8u;
   require_hr(frame->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size() * 2u), reinterpret_cast<BYTE*>(pixels.data())), "decode JPEG XR FP16 pixels");
+  v.range_measured = true;
   v.min_value = std::numeric_limits<double>::infinity();
   v.max_value = -std::numeric_limits<double>::infinity();
   for (size_t i = 0; i < pixels.size(); i += 4u) {
@@ -655,6 +656,7 @@ Verification decode_jxr(const std::filesystem::path& path,
     result.bit_depth = 16;
     result.pixel_format = "64bpp RGBA half-float";
     result.color_encoding = "linear scRGB; 1.0 = 80 cd/m2; sRGB/BT.709 primaries";
+    result.range_measured = true;
     result.min_value = std::numeric_limits<double>::infinity();
     result.max_value = -std::numeric_limits<double>::infinity();
     for (size_t index = 0; index < pixels.size(); index += 4u) {

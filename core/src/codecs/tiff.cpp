@@ -10,7 +10,6 @@
 #include "image/orientation.h"
 #include "infrastructure/files.h"
 #include "infrastructure/pixel_workers.h"
-#include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include "metadata/source_metadata.h"
 #include "metadata/tiff_input_exif.h"
@@ -80,7 +79,7 @@ void encode_tiff(const std::filesystem::path& path, const DecodedImage& decoded,
   auto tiff = open_tiff(path, "w");
   const bool p3 = options.output_gamut == "p3";
   auto icc = !options.diagnostic_icc_profile_path.empty()
-      ? read_file(options.diagnostic_icc_profile_path)
+      ? read_file(std::u8string(options.diagnostic_icc_profile_path.begin(), options.diagnostic_icc_profile_path.end()))
       : make_windows_compatible_pq_icc(p3);
   TIFFSetField(tiff.get(), TIFFTAG_IMAGEWIDTH, decoded.info.width);
   TIFFSetField(tiff.get(), TIFFTAG_IMAGELENGTH, decoded.info.height);
@@ -110,7 +109,7 @@ void encode_tiff(const std::filesystem::path& path, const DecodedImage& decoded,
   std::vector<uint8_t> diagnostic_iptc;
   std::vector<uint8_t> diagnostic_xmp;
   if (!options.diagnostic_tiff_metadata_source.empty()) {
-    auto source = open_tiff(options.diagnostic_tiff_metadata_source, "r");
+    auto source = open_tiff(std::u8string(options.diagnostic_tiff_metadata_source.begin(), options.diagnostic_tiff_metadata_source.end()), "r");
 #ifdef TIFFTAG_PHOTOSHOP
     uint32_t photoshop_size = 0; void* photoshop_data = nullptr;
     if (TIFFGetField(source.get(), TIFFTAG_PHOTOSHOP, &photoshop_size, &photoshop_data) == 1 && photoshop_data && photoshop_size) {
@@ -221,7 +220,7 @@ Verification decode_tiff(const std::filesystem::path& path,
   v.exact_roundtrip = expected && expected->size() == pixels.size() &&
                       std::memcmp(expected->data(), pixels.data(), pixels.size() * sizeof(uint16_t)) == 0;
   auto [minimum, maximum] = std::minmax_element(pixels.begin(), pixels.end());
-  if (minimum != pixels.end()) { v.min_value = *minimum; v.max_value = *maximum; }
+  if (minimum != pixels.end()) { v.range_measured = true; v.min_value = *minimum; v.max_value = *maximum; }
   v.checks.push_back(v.width && v.height ? "TIFF dimensions parse" : "TIFF dimensions missing");
   v.checks.push_back(v.pixel_format == "TIFF RGB uint16 contiguous" ? "direct unsigned RGB16 storage" : "TIFF is not direct RGB16");
   v.checks.push_back(compression == COMPRESSION_ADOBE_DEFLATE || compression == COMPRESSION_LZW || compression == COMPRESSION_NONE

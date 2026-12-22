@@ -9,6 +9,7 @@
 #include "color/icc_rgb_primaries.h"
 #include "color/signaling.h"
 #include "image/orientation.h"
+#include "codecs/heif_geometry.h"
 #include <libheif/heif_items.h>
 #include <libheif/heif_properties.h>
 #include <nlohmann/json.hpp>
@@ -28,6 +29,7 @@ namespace {
 
 struct GainMapAsset {
   SourceInfo info;
+  hdrbridge::detail::Aperture crop{};
   uint32_t storage_width = 0;
   uint32_t storage_height = 0;
   uint32_t map_storage_width = 0;
@@ -104,19 +106,6 @@ float read_le_f32_at(const uint8_t* data) {
   float value = 0.0f;
   std::memcpy(&value, &bits, sizeof(value));
   return value;
-}
-
-uint8_t orientation_from_heif(const heif_context* context,
-                              const heif_image_handle* handle) {
-  const heif_item_id item = heif_image_handle_get_item_id(handle);
-  const int rotation = heif_item_get_property_transform_rotation_ccw(context, item, 0);
-  const auto mirror = heif_item_get_property_transform_mirror(context, item, 0);
-  const bool mirrored = mirror != heif_transform_mirror_direction_invalid;
-  const bool horizontal = mirror == heif_transform_mirror_direction_horizontal;
-  if (rotation == 90) return mirrored ? (horizontal ? 7 : 5) : 8;
-  if (rotation == 180) return mirrored ? (horizontal ? 4 : 2) : 3;
-  if (rotation == 270) return mirrored ? (horizontal ? 5 : 7) : 6;
-  return mirrored ? (horizontal ? 2 : 4) : 1;
 }
 
 bool contains_ascii(const std::vector<uint8_t>& bytes, const char* text) {
@@ -785,7 +774,15 @@ void populate_heif_gainmap_info(SourceInfo& info,
   info.chroma = clamped_channels == 3u
       ? "SDR RGB base + RGB gain map"
       : "SDR RGB base + monochrome gain map";
-  info.original_orientation = orientation_from_heif(context, primary);
+  const auto geometry = hdrbridge::detail::heif_geometry(context, primary, storage_width, storage_height);
+  info.original_orientation = geometry.orientation;
+  if (map_width && map_height) {
+    auto map = geometry.crop.scaled(storage_width, storage_height, map_width, map_height);
+    map_width = map.width;
+    map_height = map.height;
+  }
+  storage_width = geometry.crop.width;
+  storage_height = geometry.crop.height;
   if (info.original_orientation == 1 && orientation::has_exif_orientation(exif)) {
     info.original_orientation = orientation::read_exif_orientation(exif);
   }
@@ -804,6 +801,7 @@ void populate_heif_gainmap_info(SourceInfo& info,
   info.matrix = base_color.matrix;
   info.full_range = base_color.full_range;
   info.range_known = base_color.range_known;
+  if (info.original_orientation >= 5) std::swap(map_width, map_height);
   info.gain_map_width = map_width;
   info.gain_map_height = map_height;
   info.gain_map_channels = clamped_channels;
@@ -907,8 +905,8 @@ GainMapAuxiliaryProbe probe_heif_gainmap(const std::filesystem::path& path) {
       probe.is_apple = true;
       probe.auxiliary_type = auxiliary_type;
       probe.item_id = ids[static_cast<size_t>(i)];
-      probe.width = static_cast<uint32_t>(heif_image_handle_get_width(auxiliary.get()));
-      probe.height = static_cast<uint32_t>(heif_image_handle_get_height(auxiliary.get()));
+      probe.width = static_cast<uint32_t>(heif_image_handle_get_ispe_width(auxiliary.get()));
+      probe.height = static_cast<uint32_t>(heif_image_handle_get_ispe_height(auxiliary.get()));
       probe.bit_depth = static_cast<uint32_t>(std::max(
           heif_image_handle_get_luma_bits_per_pixel(auxiliary.get()), 0));
       probe.extraction_supported = true;
@@ -927,8 +925,8 @@ GainMapAuxiliaryProbe probe_heif_gainmap(const std::filesystem::path& path) {
       probe.is_apple = auxiliary_type == kAppleHdrGainMapUrn;
       probe.auxiliary_type = auxiliary_type.empty() ? "tmap" : auxiliary_type;
       probe.item_id = graph.gain;
-      probe.width = static_cast<uint32_t>(heif_image_handle_get_width(gain.get()));
-      probe.height = static_cast<uint32_t>(heif_image_handle_get_height(gain.get()));
+      probe.width = static_cast<uint32_t>(heif_image_handle_get_ispe_width(gain.get()));
+      probe.height = static_cast<uint32_t>(heif_image_handle_get_ispe_height(gain.get()));
       probe.bit_depth = static_cast<uint32_t>(std::max(
           heif_image_handle_get_luma_bits_per_pixel(gain.get()), 0));
       probe.extraction_supported = true;
@@ -1045,12 +1043,8 @@ LoadedHeifContainer open_heif_gainmap_container(const std::filesystem::path& pat
   }
 
   container.base_color = read_heif_base_color_optional(container.primary.get());
-  container.storage_width = static_cast<uint32_t>(heif_image_handle_get_ispe_width(container.primary.get()));
-  container.storage_height = static_cast<uint32_t>(heif_image_handle_get_ispe_height(container.primary.get()));
-  if (!container.storage_width || !container.storage_height) {
-    container.storage_width = static_cast<uint32_t>(heif_image_handle_get_width(container.primary.get()));
-    container.storage_height = static_cast<uint32_t>(heif_image_handle_get_height(container.primary.get()));
-  }
+  hdrbridge::detail::heif_storage_size(container.context.get(), container.primary.get(),
+                                      container.storage_width, container.storage_height);
   std::vector<uint8_t> exif;
   std::vector<uint8_t> xmp;
   load_heif_gainmap_metadata(container.context.get(), container.primary.get(), exif, xmp);
@@ -1136,10 +1130,11 @@ void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
   const int source_channels = map_channel == heif_channel_interleaved ? 3 : 1;
   const bool storage_16bit = (storage_bpp / source_channels) > 8;
   const uint32_t map_channels = rgb_map ? 3u : 1u;
-  if (!map_plane || !out_width || !out_height) {
+  if (!map_plane || !out_width || !out_height || map_bits < 1 || map_bits > 16 ||
+      map_stride <= 0 || size_t(map_stride) < size_t(out_width) * source_channels * (storage_16bit ? 2u : 1u)) {
     throw std::runtime_error("HEIC gain-map decode plane is invalid");
   }
-  const uint32_t map_max = map_bits > 0 && map_bits < 16 ? (1u << map_bits) - 1u : 65535u;
+  const uint32_t map_max = (1u << map_bits) - 1u;
   out_pixels.resize(checked_gainmap_samples(out_width, out_height, map_channels));
   for (uint32_t y = 0; y < out_height; ++y) {
     const uint8_t* row8 = map_plane + static_cast<size_t>(y) * map_stride;
@@ -1149,14 +1144,14 @@ void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
       for (size_t s = 0; s < row_samples; ++s) {
         const uint32_t value = storage_16bit ? row16[s] : row8[s];
         out_pixels[static_cast<size_t>(y) * row_samples + s] =
-            static_cast<uint16_t>((value * 65535u + map_max / 2u) / map_max);
+            static_cast<uint16_t>((std::min(value, map_max) * 65535u + map_max / 2u) / map_max);
       }
     } else {
       for (uint32_t x = 0; x < out_width; ++x) {
         const size_t src_idx = static_cast<size_t>(x) * static_cast<size_t>(source_channels);
         const uint32_t value = storage_16bit ? row16[src_idx] : row8[src_idx];
         out_pixels[static_cast<size_t>(y) * out_width + x] =
-            static_cast<uint16_t>((value * 65535u + map_max / 2u) / map_max);
+            static_cast<uint16_t>((std::min(value, map_max) * 65535u + map_max / 2u) / map_max);
       }
     }
   }
@@ -1195,6 +1190,8 @@ GainMapAsset extract_heif_gainmap_asset(
   validate_heif_hdr_base_color(container.base_color);
 
   GainMapAsset asset;
+  asset.crop = hdrbridge::detail::heif_geometry(container.context.get(), container.primary.get(),
+                             container.storage_width, container.storage_height).crop;
   asset.info = std::move(container.info);
   asset.storage_width = container.storage_width;
   asset.storage_height = container.storage_height;
@@ -1220,7 +1217,9 @@ GainMapAsset extract_heif_gainmap_asset(
   int base_stride = 0;
   const uint8_t* base_plane = heif_image_get_plane_readonly(
       base.get(), heif_channel_interleaved, &base_stride);
-  if (!base_plane || base_stride < static_cast<int>(asset.storage_width * 6u)) {
+  if (!base_plane || base_stride <= 0 || size_t(base_stride) < size_t(asset.storage_width) * 6 ||
+      heif_image_get_width(base.get(), heif_channel_interleaved) != static_cast<int>(asset.storage_width) ||
+      heif_image_get_height(base.get(), heif_channel_interleaved) != static_cast<int>(asset.storage_height)) {
     throw std::runtime_error("HEIC SDR base decode plane is invalid");
   }
   asset.base_rgb16.resize(base_samples);
@@ -1240,7 +1239,7 @@ GainMapAsset extract_heif_gainmap_asset(
     auto* target = asset.base_rgb16.data() + static_cast<size_t>(y) * asset.storage_width * 3u;
     for (size_t sample = 0; sample < static_cast<size_t>(asset.storage_width) * 3u; ++sample) {
       target[sample] = source_max == 65535u ? source[sample] : static_cast<uint16_t>(
-          (static_cast<uint32_t>(source[sample]) * 65535u + source_max / 2u) / source_max);
+          (std::min<uint32_t>(source[sample], source_max) * 65535u + source_max / 2u) / source_max);
     }
   }
   asset.base_decode_ms = elapsed_ms(base_decode_start);
@@ -1445,8 +1444,11 @@ ReconstructedHdr reconstruct_heif_gainmap(
               asset.reference_white_nits),
       0ll, 65535ll));
   const auto orientation_start = Clock::now();
+  asset.crop.apply(output.rec2020_pq_rgb, width, 3);
+  const auto visible_map = asset.crop.scaled(width, height, asset.map_storage_width, asset.map_storage_height);
+  update_gainmap_geometry(output.info, visible_map.width, visible_map.height, map_channels);
   const auto transformed = orientation::normalize_rgb16(
-      output.rec2020_pq_rgb, width, height, output.info.original_orientation);
+      output.rec2020_pq_rgb, asset.crop.width, asset.crop.height, output.info.original_orientation);
   output.info.width = transformed.width;
   output.info.height = transformed.height;
   output.info.orientation_normalized = true;
@@ -1482,6 +1484,13 @@ GainMapRaster extract_heif_gainmap(const std::filesystem::path& path,
   decode_container_gainmap_pixels(
       container, cancel, container.info, width, height, map);
   const uint32_t channels = container.info.gain_map_channels == 3u ? 3u : 1u;
+  const auto crop = hdrbridge::detail::heif_geometry(container.context.get(), container.primary.get(),
+      container.storage_width, container.storage_height).crop.scaled(
+          container.storage_width, container.storage_height, width, height);
+  crop.apply(map, width, channels);
+  width = crop.width;
+  height = crop.height;
+  update_gainmap_geometry(container.info, width, height, channels);
   auto info = std::move(container.info);
   const char* encoding = info.gain_map_family == "oppo-jxrs-heic"
       ? "OPPO jxrs embedded JPEG gain-map image"

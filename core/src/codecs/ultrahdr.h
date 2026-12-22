@@ -23,6 +23,8 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
     const ConversionOptions& options,
     const HdrStats& stats);
 
+void check_ultrahdr_scale(Verification& result, int scale);
+
 Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
                              const DecodedImage* expected = nullptr,
                              const HdrStats* expected_stats = nullptr,

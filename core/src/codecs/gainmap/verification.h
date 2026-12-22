@@ -1,50 +1,66 @@
 #pragma once
 
+#include "codecs/verification_stats.h"
 #include "canonical/decoded_image.h"
 #include "color/pq.h"
+#include "codecs/gainmap/reconstructed_hdr.h"
 #include <algorithm>
 #include <cmath>
 
 namespace hdrbridge::detail {
 
-inline void verify_rgb_gainmap_reconstruction(Verification& verification, const DecodedImage& decoded,
-                                               const std::vector<uint16_t>& pixels,
-                                               const ConversionOptions& options) {
-  const uint32_t scale = static_cast<uint32_t>(std::clamp(options.gainmap_scale, 1, 4));
-  const uint32_t expected_map_width = (decoded.info.width + scale - 1u) / scale;
-  const uint32_t expected_map_height = (decoded.info.height + scale - 1u) / scale;
-  const size_t pixel_count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
-  verification.passed = pixel_count > 0 && verification.width == decoded.info.width &&
-                        verification.height == decoded.info.height &&
-                        verification.gain_map_width == expected_map_width &&
-                        verification.gain_map_height == expected_map_height &&
-                        verification.gain_map_channels == 3 &&
-                        decoded.rgb.size() == pixel_count * 3u &&
-                        pixels.size() == pixel_count * 3u;
-  if (verification.passed) {
-    // Both rasters use canonical Rec.2020 PQ16; LUT values are nits.
-    // Match the existing reconstruction metrics (linear, 1 = 203 nits).
-    const size_t samples = std::min<size_t>(pixel_count, 4096u);
-    const auto& nits = pq_nits_lut();
-    double squared = 0.0;
-    double maximum = 0.0;
-    for (size_t sample = 0; sample < samples; ++sample) {
-      const size_t pixel = static_cast<size_t>(uint64_t(sample) * pixel_count / samples);
-      for (size_t channel = 0; channel < 3; ++channel) {
-        const size_t i = pixel * 3u + channel;
-        const double error = std::abs(nits[decoded.rgb[i]] -
-            nits[pixels[i]]) / 203.0;
-        squared += error * error;
-        maximum = std::max(maximum, error);
+inline Verification verify_rgb_gainmap(const gainmap::ReconstructedHdr& reconstructed,
+                                       const DecodedImage* decoded, int scale, bool avif) {
+  const auto& info = reconstructed.info;
+  const auto& pixels = reconstructed.rec2020_pq_rgb;
+  Verification verification;
+  verification.width = info.width;
+  verification.height = info.height;
+  verification.bit_depth = info.base_bit_depth;
+  verification.pixel_format = avif ? "AV1 base + ISO gain map" : "JPEG XL SDR base + jhgm gain map";
+  verification.color_encoding = "ISO 21496-1 gain-map HDR";
+  verification.gain_map_width = info.gain_map_width;
+  verification.gain_map_height = info.gain_map_height;
+  verification.gain_map_channels = info.gain_map_channels;
+  verification.hdr_capacity_max = info.hdr_capacity_max;
+  const size_t pixel_count = pixels.size() / 3;
+  auto matches = [&](uint32_t divisor) {
+    return info.width && info.height && (info.width - 1) / divisor + 1 == info.gain_map_width &&
+           (info.height - 1) / divisor + 1 == info.gain_map_height;
+  };
+  const bool geometry = scale ? ((scale == 1 || scale == 2 || scale == 4) && matches(scale))
+                              : matches(1) || matches(2) || matches(4);
+  verification.passed = pixel_count && pixels.size() % 3 == 0 && uint64_t(info.width) * info.height == pixel_count &&
+      geometry && info.gain_map_channels == 3 &&
+      (!decoded || (info.width == decoded->info.width && info.height == decoded->info.height &&
+                    decoded->rgb.size() == pixels.size()));
+  verification.checks.push_back(avif ? "AVIF tmap relationship and gain-map metadata parsed"
+                                     : "JPEG XL jhgm bundle and ISO metadata parsed");
+  verification.checks.push_back(verification.passed ? "RGB gain-map geometry and reconstruction checked"
+                                                    : "gain-map geometry, channels or reconstruction mismatch");
+  if (measure_reconstruction && verification.passed) {
+    const auto* nits = decoded ? &pq_nits_lut() : nullptr;
+    const auto stats = scan_verification_rows(info.height, info.width, [&](VerificationStats& local, size_t y) {
+      const size_t start = y * info.width * 3u;
+      for (size_t i = start; i < start + size_t(info.width) * 3u; ++i) {
+        local.minimum = std::min(local.minimum, double(pixels[i]));
+        local.maximum = std::max(local.maximum, double(pixels[i]));
+        if (decoded) local.compare(((*nits)[decoded->rgb[i]] - (*nits)[pixels[i]]) / 203.0);
       }
-    }
-    verification.reconstruction_rmse = std::sqrt(squared / (samples * 3u));
-    verification.reconstruction_max_abs_error = maximum;
+    });
+    verification.range_measured = true;
+    verification.min_value = stats.minimum;
+    verification.max_value = stats.maximum;
+    if (!decoded) return verification;
+    verification.reconstruction_space = "linear Rec.2020 RGB (1 = 203 nits)";
+    verification.reconstruction_rmse = std::sqrt(double(stats.squared / pixels.size()));
+    verification.reconstruction_max_abs_error = stats.max_error;
     verification.passed = std::isfinite(verification.reconstruction_rmse) &&
                           std::isfinite(verification.reconstruction_max_abs_error);
     verification.checks.push_back("linear reconstruction error measured over " +
-        std::to_string(samples) + " sampled pixels (1.0 = 203 nits)");
+        std::to_string(pixel_count) + " pixels (full raster) (1.0 = 203 nits)");
   }
+  return verification;
 }
 
 }  // namespace hdrbridge::detail

@@ -3,6 +3,7 @@
 #include "canonical/decoded_image.h"
 #include "codecs/gainmap/raster.h"
 #include <array>
+#include <optional>
 
 namespace hdrbridge::detail {
 
@@ -16,7 +17,7 @@ bool find_png_cicp(const std::vector<uint8_t>& bytes, std::array<uint8_t, 4>& ci
 
 Verification decode_png(const std::vector<uint8_t>& bytes,
                         const std::vector<uint16_t>* expected = nullptr,
-                        bool expect_icc = true,
+                        std::optional<bool> expect_icc = true,
                         bool expect_icc_only = false,
                         const std::vector<uint16_t>* expected_alpha = nullptr);
 

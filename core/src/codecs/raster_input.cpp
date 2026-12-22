@@ -1,6 +1,7 @@
 #include "codecs/raster_input.h"
 
 #include "color/sdr_input.h"
+#include "color/limited_hdr.h"
 #include "color/signaling.h"
 #include "image/orientation.h"
 #include "infrastructure/files.h"
@@ -152,7 +153,7 @@ void gif(DecodedImage& out, Bytes data, std::vector<uint8_t>& icc) {
   } else pass(0, 1);
 }
 
-void bmp(DecodedImage& out, Bytes data, std::vector<uint8_t>& icc) {
+void bmp(DecodedImage& out, Bytes data, std::vector<uint8_t>& icc, std::array<int, 3>& depths) {
   const auto le = [](const uint8_t* p, unsigned n) {
     uint32_t value = 0;
     for (unsigned i = 0; i < n; ++i) value |= uint32_t(p[i]) << (8 * i);
@@ -206,8 +207,10 @@ void bmp(DecodedImage& out, Bytes data, std::vector<uint8_t>& icc) {
   out.info.codec = fields ? "BI_BITFIELDS" : "BI_RGB";
   out.info.pixel_format = std::to_string(bits) + "-bit BMP";
   if (bits <= 8) out.info.bit_depth = bits;
-  if (fields || bits == 16)
-    out.info.bit_depth = std::max({std::popcount(masks[0]), std::popcount(masks[1]), std::popcount(masks[2])});
+  if (fields || bits == 16) {
+    for (size_t c = 0; c < 3; ++c) depths[c] = std::popcount(masks[c]);
+    out.info.bit_depth = *std::max_element(depths.begin(), depths.end());
+  }
   const auto channel = [](uint32_t value, uint32_t mask) {
     const unsigned shift = std::countr_zero(mask);
     const uint32_t max = mask >> shift;
@@ -241,10 +244,11 @@ DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_
   DecodedImage out;
   out.info.path = path;
   std::vector<uint8_t> icc;
+  std::array<int, 3> depths{8, 8, 8};
   {
     const auto data = read_file(path);
     if (format == "gif") gif(out, data, icc);
-    else if (format == "bmp") bmp(out, data, icc);
+    else if (format == "bmp") bmp(out, data, icc, depths);
     else if (format == "webp") webp(out, data, icc);
     else throw std::runtime_error("Unsupported raster format");
   }
@@ -259,7 +263,17 @@ DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_
   store_icc_signal(info, profile);
   const auto color = sdr_input_color(info, icc);
   if (profile.valid && hdr_transfer(profile.transfer)) {
-    require(convert_hdr_with_icc_to_rec2020_pq(out, icc, profile.transfer), "Unsupported HDR ICC profile");
+    if (profile.cicp_present && !profile.full_range) {
+      std::array<double, 9> matrix{};
+      std::array<double, 3> weights{};
+      require(icc_rgb_to_rec2020_and_luma(icc, matrix, weights), "Unsupported HDR ICC profile");
+      info.transfer = profile.transfer;
+      info.range_known = true;
+      info.full_range = false;
+      decode_limited_hdr(out, depths, matrix, weights);
+    } else {
+      require(convert_hdr_with_icc_to_rec2020_pq(out, icc, profile.transfer), "Unsupported HDR ICC profile");
+    }
     info.asset_kind = "direct-hdr";
     info.transfer_kind = public_transfer_kind(profile.transfer);
   } else {

@@ -4,6 +4,7 @@
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
 #include "image/orientation.h"
+#include "image/aperture.h"
 #include <avif/avif.h>
 #include <algorithm>
 #include <array>
@@ -52,6 +53,15 @@ double fraction(avifUnsignedFraction value) {
 
 double fraction(avifSignedFraction value) {
   return value.d == 0 ? 0.0 : static_cast<double>(value.n) / value.d;
+}
+
+hdrbridge::detail::Aperture aperture(const avifImage* image) {
+  if (!(image->transformFlags & AVIF_TRANSFORM_CLAP)) return {0, 0, image->width, image->height};
+  avifCropRect rect{};
+  avifDiagnostics diag{};
+  if (!avifCropRectFromCleanApertureBox(&rect, &image->clap, image->width, image->height, &diag))
+    throw std::runtime_error("invalid AVIF clean aperture");
+  return {rect.x, rect.y, rect.width, rect.height};
 }
 
 uint8_t orientation_from_avif(const avifImage* image) {
@@ -111,10 +121,9 @@ SourceInfo source_info(const std::filesystem::path& path,
   info.base_item_id = graph.base;
   info.gain_map_item_id = graph.gain;
   info.tone_map_item_id = graph.tone_map;
-  info.width = image->width;
-  info.height = image->height;
-  info.base_width = image->width;
-  info.base_height = image->height;
+  const auto crop = aperture(image);
+  info.width = info.base_width = crop.width;
+  info.height = info.base_height = crop.height;
   info.base_bit_depth = image->depth;
   info.base_channels = image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400 ? 1u : 3u;
   info.base_codec = "AV1";
@@ -132,8 +141,11 @@ SourceInfo source_info(const std::filesystem::path& path,
     case AVIF_TRANSFER_CHARACTERISTICS_HLG: info.base_transfer = "HLG"; break;
     default: info.base_transfer = "Unspecified / other transfer"; break;
   }
-  info.gain_map_width = gain->image ? gain->image->width : 0;
-  info.gain_map_height = gain->image ? gain->image->height : 0;
+  if (gain->image) {
+    const auto map = crop.scaled(image->width, image->height, gain->image->width, gain->image->height);
+    info.gain_map_width = map.width;
+    info.gain_map_height = map.height;
+  }
   info.gain_map_channels = gain->image &&
       gain->image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400 ? 1u : 3u;
   if (info.gain_map_width) info.gain_map_scale_x =
@@ -182,10 +194,8 @@ SourceInfo source_info(const std::filesystem::path& path,
   if (info.original_orientation >= 5) {
     std::swap(info.width, info.height);
     std::swap(info.base_width, info.base_height);
-    info.gain_map_scale_x = info.base_width /
-        static_cast<double>(info.gain_map_width);
-    info.gain_map_scale_y = info.base_height /
-        static_cast<double>(info.gain_map_height);
+    std::swap(info.gain_map_width, info.gain_map_height);
+    std::swap(info.gain_map_scale_x, info.gain_map_scale_y);
   }
   info.orientation_normalized = true;
   return info;
@@ -344,8 +354,10 @@ ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
                       decoder->image->xmp.data + decoder->image->xmp.size);
   }
   const auto orientation_start = Clock::now();
+  const auto crop = aperture(decoder->image);
+  crop.apply(output.rec2020_pq_rgb, decoder->image->width, 3);
   const auto transformed = orientation::normalize_rgb16(
-      output.rec2020_pq_rgb, decoder->image->width, decoder->image->height,
+      output.rec2020_pq_rgb, crop.width, crop.height,
       output.info.original_orientation);
   output.info.width = transformed.width;
   output.info.height = transformed.height;
@@ -393,7 +405,10 @@ GainMapRaster extract_avif_gainmap(const std::filesystem::path& path,
                   samples.data() + static_cast<size_t>(y) * image->width * 3u);
     }
   }
-  auto result = make_raster(std::move(info), image->width, image->height, channels,
+  const auto crop = aperture(decoder->image).scaled(decoder->image->width, decoder->image->height,
+                                                    image->width, image->height);
+  crop.apply(samples, image->width, channels);
+  auto result = make_raster(std::move(info), crop.width, crop.height, channels,
                             std::move(samples), "AVIF gain-map image", cancel);
   normalize_gainmap_orientation(result, result.info.original_orientation);
   result.decode_ms = elapsed_ms(begin);

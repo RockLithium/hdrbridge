@@ -114,6 +114,7 @@ final class UiStrings {
     add("HDR preview unavailable: ", "HDR 预览不可用：");
     add("Value must be between 1 and ", "数值必须介于 1 和以下上限之间：");
     add("An update is being installed", "正在安装更新");
+    add("Source no longer available", "源文件已不可用");
     add("Cannot open source", "无法打开源文件"); add("Cannot open output", "无法打开输出文件");
     add("Cannot list output folder", "无法读取输出文件夹");
     add("Cannot create output document", "无法创建输出文件");

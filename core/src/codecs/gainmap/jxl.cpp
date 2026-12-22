@@ -330,8 +330,7 @@ SourceInfo describe_jxl_gainmap(const std::filesystem::path& path, const IsoGain
 }  // namespace
 
 bool is_iso_gainmap_jxl(const std::filesystem::path& path) {
-  try { return find_jhgm(read_file(path)).gain_map != nullptr; }
-  catch (...) { return false; }
+  return find_jhgm(read_file(path)).gain_map != nullptr;
 }
 
 SourceInfo inspect_iso_gainmap_jxl(const std::filesystem::path& path) {

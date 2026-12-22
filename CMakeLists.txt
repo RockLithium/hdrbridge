@@ -84,7 +84,7 @@ add_executable(hdrbridge WIN32
   desktop/src/app_update.cpp
   desktop/app.rc
   "${CMAKE_CURRENT_BINARY_DIR}/generated/hdrbridge_version.rc")
-target_include_directories(hdrbridge PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(hdrbridge PRIVATE core/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(hdrbridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_compile_options(hdrbridge PRIVATE /W4 /permissive- /utf-8)
 target_link_options(hdrbridge PRIVATE /MANIFEST:NO)

@@ -24,19 +24,90 @@ final class AppModel {
   final ArrayList<Task> tasks = new ArrayList<>();
   volatile boolean running, cancelled, updateInstalling;
   volatile Runnable listener;
+  interface OpenSource { InputStream open() throws IOException; }
+  static final class Revision {
+    static final Revision UNKNOWN = new Revision(-1, -1);
+    final long size, modified;
+    Revision(long size, long modified) {
+      this.size = size;
+      this.modified = modified;
+    }
+    boolean differsFrom(Revision previous) {
+      return (size >= 0 && size != previous.size) || (modified > 0 && modified != previous.modified);
+    }
+  }
+  static final class Snapshot implements AutoCloseable {
+    final File file;
+    final Revision revision;
+    JSONObject info;
+    private int readers;
+    private boolean retired;
+    Snapshot(File file, Revision revision) {
+      this.file = file;
+      this.revision = revision;
+    }
+    synchronized Snapshot acquire() {
+      ++readers;
+      return this;
+    }
+    synchronized void retire() {
+      retired = true;
+      if (readers == 0) file.delete();
+    }
+    @Override public synchronized void close() {
+      if (--readers == 0 && retired) file.delete();
+    }
+  }
   static class Source {
     final Uri uri;
     final String name;
-    File file;
-    JSONObject info;
+    final String id = UUID.randomUUID().toString();
+    int previewReaders;
+    // UI cleanup must not wait for a provider read or native inspection on this source.
+    private final Object cacheLock = new Object();
+    private Snapshot cached;
+    volatile JSONObject info;
     String gainMapExtension() {
-      return info == null ? "" : info.optString("gainMapDefaultExportExtension");
+      JSONObject current = info;
+      return current == null ? "" : current.optString("gainMapDefaultExportExtension");
     }
-    String error = "";
-    boolean selected = true, inspecting;
+    volatile String error = "";
+    boolean selected = true;
+    volatile boolean inspecting;
     Source(Uri u, String n) {
       uri = u;
       name = n;
+    }
+    synchronized Snapshot snapshot(File cache, Revision revision, OpenSource provider) throws Exception {
+      synchronized (cacheLock) {
+        if (cached != null && cached.file.isFile() && !revision.differsFrom(cached.revision))
+          return cached.acquire();
+      }
+      String ext = "";
+      int d = name.lastIndexOf('.');
+      if (d >= 0)
+        ext = name.substring(d).replaceAll("[^A-Za-z0-9.]", "");
+      File staged = File.createTempFile("hdr_source_", ext, cache);
+      try (InputStream in = provider.open();
+          OutputStream out = new FileOutputStream(staged)) {
+        if (in == null)
+          throw new IOException("Cannot open source");
+        copy(in, out);
+      } catch (Exception e) {
+        staged.delete();
+        throw e;
+      }
+      synchronized (cacheLock) {
+        if (cached != null) cached.retire();
+        cached = new Snapshot(staged, revision);
+        return cached.acquire();
+      }
+    }
+    void releaseCache() {
+      synchronized (cacheLock) {
+        if (cached != null) cached.retire();
+        cached = null;
+      }
     }
   }
   static class Task {
@@ -97,38 +168,63 @@ final class AppModel {
     changed();
     executor.execute(() -> {
       try {
-        if (hasSourceReference(s)) inspectNow(s);
+        if (hasSourceReference(s)) inspectNow(s).close();
       } catch (Exception e) {
         s.error = message(e);
       } finally {
-        s.inspecting = false;
-        release(s);
+        synchronized (AppModel.this) {
+          s.inspecting = false;
+          release(s);
+        }
         changed();
       }
     });
   }
-  void inspectNow(Source s) throws Exception {
-    if (s.info != null)
-      return;
-    if (s.file == null) {
-      String ext = "";
-      int d = s.name.lastIndexOf('.');
-      if (d >= 0)
-        ext = s.name.substring(d).replaceAll("[^A-Za-z0-9.]", "");
-      File staged = File.createTempFile("hdr_source_", ext, context.getCacheDir());
-      try (InputStream in = context.getContentResolver().openInputStream(s.uri);
-          OutputStream out = new FileOutputStream(staged)) {
-        if (in == null)
-          throw new IOException("Cannot open source");
-        copy(in, out);
-      } catch (Exception e) {
-        staged.delete();
+  synchronized Source acquirePreview(String id) throws IOException {
+    for (Source s : sources)
+      if (s.id.equals(id)) { ++s.previewReaders; return s; }
+    for (Task t : tasks)
+      if (t.source.id.equals(id)) { ++t.source.previewReaders; return t.source; }
+    throw new IOException("Source no longer available");
+  }
+  synchronized void releasePreview(Source s) {
+    --s.previewReaders;
+    release(s);
+  }
+  private Revision revision(Uri uri) {
+    String modified = MediaStore.AUTHORITY.equals(uri.getAuthority())
+        ? MediaStore.MediaColumns.DATE_MODIFIED : DocumentsContract.Document.COLUMN_LAST_MODIFIED;
+    String[] columns = {OpenableColumns.SIZE, modified};
+    try (Cursor c = context.getContentResolver().query(uri, columns, null, null, null)) {
+      if (c != null && c.moveToFirst()) {
+        int size = c.getColumnIndex(OpenableColumns.SIZE);
+        int time = c.getColumnIndex(modified);
+        return new Revision(size < 0 || c.isNull(size) ? -1 : c.getLong(size),
+                            time < 0 || c.isNull(time) ? -1 : c.getLong(time));
+      }
+    } catch (RuntimeException ignored) {
+      // A document provider can be unavailable while the cached copy remains usable.
+    }
+    return Revision.UNKNOWN;
+  }
+  Snapshot inspectNow(Source s) throws Exception {
+    synchronized (s) {
+      Snapshot snapshot = null;
+      try {
+        snapshot = s.snapshot(context.getCacheDir(), revision(s.uri),
+            () -> context.getContentResolver().openInputStream(s.uri));
+        if (snapshot.info == null)
+          snapshot.info = new JSONObject(NativeBridge.inspect(snapshot.file.getAbsolutePath()));
+        s.info = snapshot.info;
+        s.error = "";
+        return snapshot;
+      } catch (Exception | Error e) {
+        if (snapshot != null) snapshot.close();
+        s.info = null;
+        s.error = e.getMessage() == null ? e.toString() : e.getMessage();
         throw e;
       }
-      s.file = staged;
     }
-    s.info = new JSONObject(NativeBridge.inspect(s.file.getAbsolutePath()));
-    s.error = "";
   }
   synchronized void addTasks(Options o, Uri folder) {
     for (Source s : sources)
@@ -189,17 +285,16 @@ final class AppModel {
     changed();
     File output = null;
     ConversionWorkspace workspace = null;
-    try {
-      inspectNow(t.source);
+    try (Snapshot input = inspectNow(t.source)) {
       if (cancelled)
         throw new InterruptedException("Cancelled");
-      if (t.options.format == 6 && !t.source.info.optBoolean("gainMapPresent", false)) {
+      if (t.options.format == 6 && !input.info.optBoolean("gainMapPresent", false)) {
         t.status = "Skipped";
         t.detail = "No gain map";
         return;
       }
       int dot = t.filename.lastIndexOf('.');
-      String originalExtension = t.source.gainMapExtension();
+      String originalExtension = input.info.optString("gainMapDefaultExportExtension");
       if (t.options.format == 6 && t.options.extraction == 0 && !originalExtension.isEmpty()) {
         t.filename = (dot < 0 ? t.filename : t.filename.substring(0, dot)) + originalExtension;
         dot = t.filename.lastIndexOf('.');
@@ -232,7 +327,7 @@ final class AppModel {
         if (staleLogos != null) for (File stale : staleLogos) stale.delete();
         nativeOptions.put("frame_logo_path", logoDir.getAbsolutePath());
       }
-      String result = NativeBridge.convert(t.source.file.getAbsolutePath(),
+      String result = NativeBridge.convert(input.file.getAbsolutePath(),
           output.getAbsolutePath(), workspace.nativeOptions(nativeOptions).toString(), (p, m) -> {
             t.progress = p;
             t.detail = m;
@@ -357,11 +452,8 @@ final class AppModel {
     return false;
   }
   synchronized void release(Source s) {
-    if (s.inspecting || hasSourceReference(s)) return;
-    if (s.file != null) {
-      s.file.delete();
-      s.file = null;
-    }
+    if (s.inspecting || s.previewReaders != 0 || hasSourceReference(s)) return;
+    s.releaseCache();
   }
   void copyOutput(InputStream in, OutputStream out) throws IOException {
     byte[] b = new byte[65536];

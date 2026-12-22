@@ -3,7 +3,7 @@ import { dirname, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 if (process.argv.length < 5) {
-  console.error("Usage: node convert-asset.mjs <core.mjs> <input> <output> [format=1] [primaries=9] [transfer=16] [encoding=4]");
+  console.error("Usage: node convert-asset.mjs <core.mjs> <input> <output> [format=1] [primaries=9] [transfer=16] [encoding] [representation=0]");
   process.exit(2);
 }
 
@@ -11,10 +11,10 @@ const modulePath = resolve(process.argv[2]);
 const inputPath = resolve(process.argv[3]);
 const outputPath = resolve(process.argv[4]);
 const format = Number(process.argv[5] ?? 1);
-const primaries = Number(process.argv[6] ?? 9);
-const transfer = Number(process.argv[7] ?? 16);
-const encoding = Number(process.argv[8] ?? 4);
 const representation = Number(process.argv[9] ?? 0);
+const primaries = Number(process.argv[6] ?? (representation || format === 0 ? 12 : 9));
+const transfer = Number(process.argv[7] ?? 16);
+const encoding = Number(process.argv[8] ?? [95, 4, 90, 95, 95, 6][format]);
 const createCore = (await import(pathToFileURL(modulePath))).default;
 const core = await createCore({ locateFile: (name) => resolve(dirname(modulePath), name) });
 const input = new Uint8Array(await readFile(inputPath));
@@ -34,7 +34,7 @@ try {
   core.stringToUTF8(extension, extensionPointer, extensionSize);
   const status = core._hb_convert_asset(
     pointer, input.byteLength, extensionPointer, format, primaries, transfer,
-    representation, encoding, 1, 1, 1, 2, 0, 1);
+    representation, encoding, 1, 1, 1, 1, 1, 1);
   if (status !== 0) throw new Error(readCString(core._hb_last_error()));
   const outputSize = core._hb_output_size();
   const outputPointer = core._hb_output_data();

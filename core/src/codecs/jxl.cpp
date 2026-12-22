@@ -14,7 +14,6 @@
 #include "infrastructure/files.h"
 #include "infrastructure/timing.h"
 #include "infrastructure/big_endian.h"
-#include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include "metadata/source_metadata.h"
 #include "hdrbridge_threads.h"
@@ -35,7 +34,7 @@ static void add_jxl_metadata_boxes(JxlEncoder* encoder,
                                    const ConversionOptions& options) {
   if (options.copy_exif && !decoded.exif.empty()) {
     const JxlBoxType type = {'E', 'x', 'i', 'f'};
-    const auto exif = exif_for_jxl(decoded.exif);
+    const auto exif = exif_for_jxl(decoded.exif, decoded.info.width, decoded.info.height);
     if (!exif.empty() &&
         JxlEncoderAddBox(encoder, type, exif.data(), exif.size(), JXL_FALSE) !=
             JXL_ENC_SUCCESS) {
@@ -220,20 +219,22 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
     for (size_t target = begin; target < end; ++target) {
       const uint32_t x = static_cast<uint32_t>(target % map_width);
       const uint32_t y = static_cast<uint32_t>(target / map_width);
-      // Average log gains over the complete source footprint, including a
-      // partial last block. A single center sample can miss a thin highlight.
-      const uint32_t x0 = x * scale, y0 = y * scale;
-      const uint32_t nx = std::min(scale, width - x0), ny = std::min(scale, height - y0);
+      // Integer overlap lengths in units of 1/map_width and 1/map_height.
+      const uint64_t left = uint64_t(x) * width, right = left + width;
+      const uint64_t top = uint64_t(y) * height, bottom = top + height;
       double sums[3]{};
-      for (uint32_t dy = 0; dy < ny; ++dy) {
-        for (uint32_t dx = 0; dx < nx; ++dx) {
-          const auto* gain = channel_gain.data() + (size_t(y0 + dy) * width + x0 + dx) * 3u;
-          if (channels == 1) sums[0] += std::max({gain[0], gain[1], gain[2]});
-          else for (size_t c = 0; c < 3; ++c) sums[c] += gain[c];
+      for (uint64_t sy = top / map_height; sy * map_height < bottom; ++sy) {
+        const auto dy = std::min(bottom, (sy + 1) * map_height) - std::max(top, sy * map_height);
+        for (uint64_t sx = left / map_width; sx * map_width < right; ++sx) {
+          const auto dx = std::min(right, (sx + 1) * map_width) - std::max(left, sx * map_width);
+          const double weight = double(dx) * dy;
+          const auto* gain = channel_gain.data() + size_t(sy * width + sx) * 3u;
+          if (channels == 1) sums[0] += weight * std::max({gain[0], gain[1], gain[2]});
+          else for (size_t c = 0; c < 3; ++c) sums[c] += weight * gain[c];
         }
       }
       for (size_t c = 0; c < channels; ++c) {
-        const double normalized = sums[c] / (double(nx) * ny * maximum_gain);
+        const double normalized = sums[c] / (double(width) * height * maximum_gain);
         map[target * channels + c] = static_cast<uint16_t>(
             std::lround(std::clamp(normalized, 0.0, 1.0) * 65535.0));
       }
@@ -505,8 +506,8 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
   bool structured_available = false;
   std::vector<uint8_t> original_icc;
   IccSignal parsed_orig_icc;
-#if defined(_WIN32) || defined(__ANDROID__)
   JxlBasicInfo basic{};
+#if defined(_WIN32) || defined(__ANDROID__)
   JxlColorEncoding pixel_color{};
   bool pixel_structured = false;
   std::vector<uint8_t> pixel_icc;
@@ -526,9 +527,6 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
     const JxlDecoderStatus status = JxlDecoderProcessInput(decoder.get());
     if (status == JXL_DEC_ERROR || status == JXL_DEC_NEED_MORE_INPUT) throw std::runtime_error("JPEG XL input decode failed");
     if (status == JXL_DEC_BASIC_INFO) {
-#if !defined(_WIN32) && !defined(__ANDROID__)
-      JxlBasicInfo basic{};
-#endif
       if (JxlDecoderGetBasicInfo(decoder.get(), &basic) != JXL_DEC_SUCCESS) throw std::runtime_error("cannot read JPEG XL input info");
       decoded.info.width = basic.xsize; decoded.info.height = basic.ysize; decoded.info.bit_depth = basic.bits_per_sample;
       decoded.info.profile = (basic.num_color_channels == 1 ? "Gray" : "RGB") +
@@ -563,6 +561,9 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
       raw_channels = (is_gray_input ? 1u : 3u) + (has_alpha_input ? 1u : 0u);
       format.num_channels = static_cast<uint32_t>(raw_channels);
       format.data_type = is_float_input ? JXL_TYPE_FLOAT : JXL_TYPE_UINT16;
+#else
+      decoded.info.has_alpha = basic.alpha_bits != 0;
+      if (decoded.info.has_alpha) format.num_channels = 4;
 #endif
     } else if (status == JXL_DEC_COLOR_ENCODING) {
       structured_available = JxlDecoderGetColorAsEncodedProfile(
@@ -936,6 +937,20 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
   if (decoded.info.asset_kind != "direct-hdr") {
     return decoded;
   }
+  if (decoded.info.has_alpha && !decoded.rgb.empty()) {
+    const size_t count = decoded.rgb.size() / 4;
+    decoded.alpha.resize(count);
+    for (size_t p = 0; p < count; ++p) {
+      const uint32_t a = decoded.alpha[p] = decoded.rgb[p * 4 + 3];
+      for (size_t c = 0; c < 3; ++c) {
+        uint32_t value = decoded.rgb[p * 4 + c];
+        if (basic.alpha_premultiplied)
+          value = a ? (std::min(value, a) * 65535u + a / 2) / a : 0;
+        decoded.rgb[p * 3 + c] = static_cast<uint16_t>(value);
+      }
+    }
+    decoded.rgb.resize(count * 3);
+  }
   if (decoded.info.bit_depth > 16 || decoded.info.bit_depth == 0) {
     throw std::runtime_error("JPEG XL direct HDR integer storage exceeds the supported 16-bit precision");
   }
@@ -954,20 +969,8 @@ Verification verify_gainmap_jxl(const std::filesystem::path& path, const Decoded
                                 const ConversionOptions& options,
                                 std::atomic_bool* cancel) {
   const auto reconstructed = gainmap::reconstruct_iso_gainmap_jxl(path, cancel);
-  Verification verification;
-  verification.width = reconstructed.info.width;
-  verification.height = reconstructed.info.height;
-  verification.bit_depth = 16;
-  verification.pixel_format = "JPEG XL SDR base + jhgm gain map";
-  verification.color_encoding = "ISO 21496-1 gain-map HDR";
-  verification.gain_map_width = reconstructed.info.gain_map_width;
-  verification.gain_map_height = reconstructed.info.gain_map_height;
-  verification.gain_map_channels = reconstructed.info.gain_map_channels;
-  verify_rgb_gainmap_reconstruction(verification, decoded, reconstructed.rec2020_pq_rgb, options);
-  verification.checks.push_back("JPEG XL jhgm bundle and ISO metadata parsed");
-  verification.checks.push_back("gain-map dimensions and RGB channels checked");
-  verification.checks.push_back("gain-map HDR reconstruction completed");
-  return verification;
+  return verify_rgb_gainmap(reconstructed, &decoded, options.gainmap_scale, false);
+
 }
 
 }  // namespace hdrbridge::detail

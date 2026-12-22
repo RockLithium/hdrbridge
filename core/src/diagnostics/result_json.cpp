@@ -89,30 +89,41 @@ static json source_json(const SourceInfo& i) {
 }
 
 static json verification_json(const Verification& v) {
+  const bool measured = !v.reconstruction_space.empty();
+  const bool capacity = v.chosen_target_peak_nits > 0;
+  const auto metric = [](bool available, const auto& value) -> json {
+    return available ? json(value) : json(nullptr);
+  };
   return {{"passed", v.passed}, {"width", v.width}, {"height", v.height},
           {"bitDepth", v.bit_depth}, {"pixelFormat", v.pixel_format},
           {"colorEncoding", v.color_encoding}, {"exactRoundtrip", v.exact_roundtrip},
-          {"finite", v.finite}, {"minValue", v.min_value}, {"maxValue", v.max_value},
-          {"hdrDiagnostics", {{"maxChannelNits", v.max_channel_nits},
-                              {"maxLuminanceNits", v.max_luminance_nits},
-                              {"percentile99_9Nits", v.percentile_99_9_nits},
-                              {"percentile99_99Nits", v.percentile_99_99_nits},
-                              {"chosenTargetPeakNits", v.chosen_target_peak_nits},
-                              {"clippedPixelFraction", v.clipped_pixel_fraction},
-                              {"peakChoiceReason", v.peak_choice_reason},
-                              {"hdrCapacityMax", v.hdr_capacity_max},
+          {"finite", v.finite}, {"minValue", metric(v.range_measured, v.min_value)},
+          {"maxValue", metric(v.range_measured, v.max_value)},
+          {"hdrDiagnostics", {{"maxChannelNits", metric(v.hdr_stats_measured, v.max_channel_nits)},
+                              {"maxLuminanceNits", metric(v.hdr_stats_measured, v.max_luminance_nits)},
+                              {"percentile99_9Nits", metric(v.hdr_stats_measured, v.percentile_99_9_nits)},
+                              {"percentile99_99Nits", metric(v.hdr_stats_measured, v.percentile_99_99_nits)},
+                              {"chosenTargetPeakNits", metric(capacity, v.chosen_target_peak_nits)},
+                              {"aboveCapacityPixelFraction", metric(capacity, v.above_capacity_fraction)},
+                              {"peakChoiceReason", metric(capacity, v.peak_choice_reason)},
+                              {"hdrCapacityMax", metric(v.hdr_capacity_max > 0, v.hdr_capacity_max)},
                               {"gainMapWidth", v.gain_map_width},
                               {"gainMapHeight", v.gain_map_height},
                               {"gainMapChannels", v.gain_map_channels},
-                              {"gainMapChannelDifferenceMax", v.gain_map_channel_difference_max},
+                              {"gainMapChannelDifferenceMax", metric(v.channel_difference_measured, v.gain_map_channel_difference_max)},
                               {"inputGainMapFormulaChecked", v.input_gain_map_formula_checked},
-                              {"inputGainMapFormulaMaxError", v.input_gain_map_formula_max_error},
-                              {"reconstructionRmse", v.reconstruction_rmse},
-                              {"reconstructionMaxAbsError", v.reconstruction_max_abs_error},
-                              {"transferConversionRmse", v.transfer_conversion_rmse},
-                              {"transferConversionMaxAbsError", v.transfer_conversion_max_abs_error},
-                              {"sourceToCanonicalRmse", v.source_to_canonical_rmse},
-                              {"sourceToCanonicalMaxAbsError", v.source_to_canonical_max_abs_error}}},
+                              {"inputGainMapFormulaMaxError", metric(v.input_gain_map_formula_checked, v.input_gain_map_formula_max_error)},
+                              {"reconstructionSpace", metric(measured, v.reconstruction_space)},
+                              {"reconstructionPixels", metric(measured, uint64_t(v.width) * v.height)},
+                              {"transferConversionSpace", metric(v.transfer_measured, "normalized HLG RGB roundtrip via PQ16")},
+                              {"sourceToCanonicalSpace", metric(v.transfer_measured, "normalized PQ RGB quantization")},
+                              {"luminanceBasis", metric(v.hdr_stats_measured, "canonical RGB over black")},
+                              {"reconstructionRmse", metric(measured, v.reconstruction_rmse)},
+                              {"reconstructionMaxAbsError", metric(measured, v.reconstruction_max_abs_error)},
+                              {"transferConversionRmse", metric(v.transfer_measured, v.transfer_conversion_rmse)},
+                              {"transferConversionMaxAbsError", metric(v.transfer_measured, v.transfer_conversion_max_abs_error)},
+                              {"sourceToCanonicalRmse", metric(v.transfer_measured, v.source_to_canonical_rmse)},
+                              {"sourceToCanonicalMaxAbsError", metric(v.transfer_measured, v.source_to_canonical_max_abs_error)}}},
           {"checks", v.checks}};
 }
 

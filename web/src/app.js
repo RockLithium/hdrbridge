@@ -296,8 +296,17 @@ function refreshConvertAvailability() {
     (!state.file || !state.sourceSupported || !availableFormats.has(state.format));
 }
 
+function updateSliderAvailability() {
+  elements.slider.disabled = state.busy || (state.format === "tiff" && state.tiffCompression === "uncompressed");
+  elements.sliderValue.classList.toggle("disabled", elements.slider.disabled);
+}
+
 function setBusy(busy) {
   state.busy = busy;
+  document.querySelectorAll("[data-format], [data-setting] .mini-option, [data-toggle]")
+    .forEach((button) => { button.disabled = busy; });
+  if (busy) updateSliderAvailability();
+  else configureParameters();
   elements.progress.hidden = !busy;
   refreshConvertAvailability();
   elements.convert.textContent = busy ? tr("stop") : tr("convert");
@@ -307,7 +316,12 @@ function setBusy(busy) {
 }
 
 function clearOutput() {
-  if (state.outputUrl) URL.revokeObjectURL(state.outputUrl);
+  if (state.outputUrl) {
+    URL.revokeObjectURL(state.outputUrl);
+    state.previewState = state.file ? "unavailable" : "no-file";
+    renderPreviewPlaceholder();
+    if (state.sourceSupported) setTranslatedStatus("ready");
+  }
   state.outputUrl = null;
   state.outputName = "";
   elements.download.disabled = true;
@@ -361,7 +375,7 @@ function configureParameters() {
   elements.losslessOption.dataset.toggle = "lossless";
   const fixedLossless = state.format === "png" || state.format === "tiff";
   elements.losslessOption.classList.toggle("active", fixedLossless || state.lossless);
-  elements.losslessOption.disabled = fixedLossless;
+  elements.losslessOption.disabled = state.busy || fixedLossless;
   elements.tiffCompressionRow.hidden = state.format !== "tiff";
   elements.encodingRow.hidden = (isJxl || isJxr) && state.lossless;
 
@@ -378,9 +392,7 @@ function configureParameters() {
   }
   elements.slider.value = String(state.encodingValues[state.format]);
   elements.sliderValue.value = elements.slider.value;
-  elements.slider.disabled = state.format === "tiff" && state.tiffCompression === "uncompressed";
-  elements.sliderValue.classList.toggle("disabled",
-    state.format === "tiff" && state.tiffCompression === "uncompressed");
+  updateSliderAvailability();
 
   updateOptionButtons("primaries");
   updateOptionButtons("transfer");
@@ -390,6 +402,7 @@ function configureParameters() {
 }
 
 function selectFormat(format) {
+  if (state.busy) return;
   state.format = format;
   state.outputRepresentation = "direct";
   state.transfer = 16;
@@ -433,6 +446,7 @@ function selectFile(file) {
     state.worker = null;
     state.coreReady = false;
   }
+  state.pendingConversion = null;
   state.file = file;
   state.compatibilityPromptShown = false;
   state.sourceSupported = false;
@@ -515,6 +529,7 @@ function handleWorkerMessage({ data }) {
   }
   if (data.type === "converted") {
     const pending = state.pendingConversion;
+    if (!state.busy || pending?.requestId !== data.requestId) return;
     state.pendingConversion = null;
     setBusy(false);
     const blob = new Blob([data.buffer], { type: data.mime });
@@ -535,14 +550,7 @@ function handleWorkerMessage({ data }) {
       state.previewState = "unavailable";
       renderPreviewPlaceholder();
     }
-    state.outputName = pending?.requestId === data.requestId
-      ? pending.outputName
-      : outputFileName({
-          fileName: state.file.name,
-          format: data.format,
-          transfer: state.transfer,
-          outputRepresentation: state.outputRepresentation,
-        });
+    state.outputName = pending.outputName;
     elements.download.disabled = false;
     const peak = data.info.verification?.hdrDiagnostics?.maxChannelNits;
     const conversionSummary = `${data.info.verification?.pixelFormat || data.format.toUpperCase()} · ${humanBytes(blob.size)}${Number.isFinite(peak) ? ` · ${tr("peakNits").replace("{value}", peak.toFixed(1))}` : ""}`;
@@ -620,7 +628,7 @@ document.querySelectorAll("[data-format]").forEach((button) => {
 document.querySelectorAll("[data-setting]").forEach((group) => {
   group.addEventListener("click", (event) => {
     const button = event.target.closest(".mini-option");
-    if (!button || button.hidden) return;
+    if (state.busy || !button || button.hidden) return;
     const setting = group.dataset.setting;
     const prevRepresentation = state.outputRepresentation;
     state[setting] = optionValue(setting, button.dataset.value);
@@ -638,6 +646,7 @@ document.querySelectorAll("[data-setting]").forEach((group) => {
 });
 document.querySelectorAll("[data-toggle]").forEach((button) => {
   button.addEventListener("click", () => {
+    if (state.busy) return;
     const setting = button.dataset.toggle;
     state[setting] = !state[setting];
     button.classList.toggle("active", state[setting]);
@@ -646,6 +655,7 @@ document.querySelectorAll("[data-toggle]").forEach((button) => {
   });
 });
 elements.slider.addEventListener("input", () => {
+  if (state.busy) return;
   elements.sliderValue.value = elements.slider.value;
   state.encodingValues[state.format] = Number(elements.slider.value);
   clearOutput();

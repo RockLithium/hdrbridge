@@ -8,6 +8,7 @@
 #include "color/signaling.h"
 #include "color/sdr_input.h"
 #include "image/orientation.h"
+#include "codecs/heif_geometry.h"
 #include "infrastructure/files.h"
 #include "infrastructure/big_endian.h"
 #include "infrastructure/timing.h"
@@ -563,30 +564,6 @@ OpenedHeif open_heif(const std::filesystem::path& path) {
   return open_heif_bytes(read_file(path));
 }
 
-static uint8_t heif_container_orientation(const OpenedHeif& opened) {
-  const heif_item_id item_id = heif_image_handle_get_item_id(opened.handle.get());
-  const int rotation = heif_item_get_property_transform_rotation_ccw(
-      opened.context.get(), item_id, 0);
-  const auto mirror = heif_item_get_property_transform_mirror(
-      opened.context.get(), item_id, 0);
-  const bool mirrored = mirror != heif_transform_mirror_direction_invalid;
-  const bool horizontal_axis = mirror == heif_transform_mirror_direction_horizontal;
-  if (rotation == 90) {
-    if (mirrored) return horizontal_axis ? 7 : 5;
-    return 8;
-  }
-  if (rotation == 180) {
-    if (mirrored) return horizontal_axis ? 4 : 2;
-    return 3;
-  }
-  if (rotation == 270) {
-    if (mirrored) return horizontal_axis ? 5 : 7;
-    return 6;
-  }
-  if (mirrored) return horizontal_axis ? 2 : 4;
-  return 1;
-}
-
 static void load_metadata(const heif_image_handle* handle, SourceInfo& info,
                    std::vector<uint8_t>* exif, std::vector<uint8_t>* xmp) {
   info.exif_status = "absent";
@@ -623,18 +600,10 @@ static void load_metadata(const heif_image_handle* handle, SourceInfo& info,
 static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const OpenedHeif& opened,
                                       std::vector<uint8_t>* embedded_icc,
                                       IccSignal* out_icc_signal,
-                                      SdrColorEncoding* out_sdr_color) {
+                                      SdrColorEncoding* out_sdr_color, Aperture& crop) {
   SourceInfo info;
   info.path = path;
-  // ispe reports the storage raster before irot/imir. The ordinary width API
-  // reports presentation dimensions, which must not be used when decoding
-  // with transformations disabled.
-  const int storage_width = heif_image_handle_get_ispe_width(opened.handle.get());
-  const int storage_height = heif_image_handle_get_ispe_height(opened.handle.get());
-  info.width = static_cast<uint32_t>(storage_width > 0 ? storage_width
-      : heif_image_handle_get_width(opened.handle.get()));
-  info.height = static_cast<uint32_t>(storage_height > 0 ? storage_height
-      : heif_image_handle_get_height(opened.handle.get()));
+  heif_storage_size(opened.context.get(), opened.handle.get(), info.width, info.height);
   info.bit_depth = static_cast<uint32_t>(std::max(heif_image_handle_get_luma_bits_per_pixel(opened.handle.get()), 0));
 
   heif_image_tiling tiling{};
@@ -672,16 +641,15 @@ static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const O
   const auto parsed_icc = parse_icc_signal(raw_profile.data(), raw_profile.size());
   store_icc_signal(info, parsed_icc);
   if (out_icc_signal) *out_icc_signal = parsed_icc;
-  info.original_orientation = heif_container_orientation(opened);
+  const auto geometry = heif_geometry(opened.context.get(), opened.handle.get(), info.width, info.height);
+  info.original_orientation = geometry.orientation;
+  crop = geometry.crop;
   const bool exif_orientation = orientation::has_exif_orientation(source_exif);
   if (info.original_orientation == 1 && exif_orientation) {
     info.original_orientation = orientation::read_exif_orientation(source_exif);
   }
   info.orientation_status = (info.original_orientation != 1 || exif_orientation)
       ? "present" : "absent";
-  if ((storage_width <= 0 || storage_height <= 0) && info.original_orientation >= 5) {
-    std::swap(info.width, info.height);
-  }
   info.orientation_normalized = true;
   const heif_item_id primary_item_id = heif_image_handle_get_item_id(opened.handle.get());
   const VuiNclx vui = inspect_container_bits(opened.bytes, info, primary_item_id);
@@ -782,7 +750,11 @@ static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const O
 
 SourceInfo inspect_opened(const std::filesystem::path& path, const OpenedHeif& opened,
                           std::vector<uint8_t>* embedded_icc) {
-  return inspect_opened_impl(path, opened, embedded_icc, nullptr, nullptr);
+  Aperture crop{};
+  auto info = inspect_opened_impl(path, opened, embedded_icc, nullptr, nullptr, crop);
+  info.width = crop.width;
+  info.height = crop.height;
+  return info;
 }
 
 static bool supported_ycbcr_matrix(uint16_t matrix) {
@@ -837,7 +809,7 @@ static void read_ycbcr_to_rgb16(heif_image* image, DecodedImage& result,
       cb.width != cr.width || cb.height != cr.height ||
       !valid_plane(cb, cb.width, cb.height) || !valid_plane(cr, cr.width, cr.height) ||
       cb.bits != y.bits || cr.bits != y.bits ||
-      (alpha.data && !valid_plane(alpha, w, h))) {
+      ((keep_alpha || alpha.data) && !valid_plane(alpha, w, h))) {
     throw std::runtime_error("invalid YCbCr plane");
   }
   const uint32_t sx = cb.width == w ? 1u : 2u, sy = cb.height == h ? 1u : 2u;
@@ -983,10 +955,14 @@ static void read_ycbcr_to_rgb16(heif_image* image, DecodedImage& result,
 static void read_heif_interleaved(heif_image* image, DecodedImage& result,
                                   int source_bits, bool with_alpha, std::atomic_bool* cancel) {
   const uint32_t channels = with_alpha ? 4u : 3u;
-  const uint32_t max_code = source_bits > 0 && source_bits < 16 ? (1u << source_bits) - 1u : 65535u;
+  if (source_bits < 1 || source_bits > 16 ||
+      heif_image_get_width(image, heif_channel_interleaved) != static_cast<int>(result.info.width) ||
+      heif_image_get_height(image, heif_channel_interleaved) != static_cast<int>(result.info.height))
+    throw std::runtime_error("invalid HEIF RGB plane precision or dimensions");
+  const uint32_t max_code = (1u << source_bits) - 1u;
   int stride = 0;
   const auto* plane = heif_image_get_plane_readonly(image, heif_channel_interleaved, &stride);
-  if (!plane || stride < static_cast<int>(result.info.width * channels * 2u)) {
+  if (!plane || stride <= 0 || size_t(stride) < size_t(result.info.width) * channels * 2u) {
     throw std::runtime_error("invalid RGB16 decode plane");
   }
   const bool associated = with_alpha && heif_image_is_premultiplied_alpha(image);
@@ -1001,7 +977,7 @@ static void read_heif_interleaved(heif_image* image, DecodedImage& result,
       if (with_alpha) {
         auto* alpha = result.alpha.data() + y * result.info.width;
         for (uint32_t x = 0; x < result.info.width; ++x) {
-          const uint32_t a = source[x * 4u + 3u];
+          const uint32_t a = std::min<uint32_t>(source[x * 4u + 3u], max_code);
           alpha[x] = static_cast<uint16_t>((a * 65535u + max_code / 2u) / max_code);
           const uint32_t divisor = associated ? a : max_code;
           for (size_t c = 0; c < 3; ++c) {
@@ -1011,7 +987,7 @@ static void read_heif_interleaved(heif_image* image, DecodedImage& result,
         }
       } else if (max_code < 65535u) {
         for (size_t i = 0; i < row_samples; ++i) {
-          target[i] = static_cast<uint16_t>((static_cast<uint32_t>(source[i]) * 65535u + max_code / 2u) / max_code);
+          target[i] = static_cast<uint16_t>((std::min<uint32_t>(source[i], max_code) * 65535u + max_code / 2u) / max_code);
         }
       } else {
         std::memcpy(target, source, row_samples * sizeof(uint16_t));
@@ -1029,12 +1005,13 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
   DecodedImage result;
   std::vector<uint8_t> raw_profile;
   IccSignal parsed_icc;
+  Aperture crop{};
 #if defined(_WIN32) || defined(__ANDROID__)
   SdrColorEncoding sdr_color;
-  result.info = inspect_opened_impl(path, opened, &raw_profile, &parsed_icc, &sdr_color);
+  result.info = inspect_opened_impl(path, opened, &raw_profile, &parsed_icc, &sdr_color, crop);
   if (!sdr_color.icc.empty()) sdr_color.icc = raw_profile;
 #else
-  result.info = inspect_opened_impl(path, opened, &raw_profile, &parsed_icc, nullptr);
+  result.info = inspect_opened_impl(path, opened, &raw_profile, &parsed_icc, nullptr, crop);
 #endif
   if (result.info.gain_map_present) {
     throw std::runtime_error("gain-map HEIF/AVIF detected; direct primary-image decode would discard HDR intent");
@@ -1065,13 +1042,10 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
   const bool is_signed_sdr_transfer = is_sdr &&
       (sdr_color.transfer == 11 || sdr_color.transfer == 12);
   std::vector<float> floating_rgb;
-  const bool has_alpha = heif_image_handle_has_alpha_channel(opened.handle.get()) != 0;
-  result.info.has_alpha = has_alpha;
-  const bool sdr_alpha = has_alpha;
 #else
   const bool is_signed_sdr_transfer = false;
-  const bool sdr_alpha = false;
 #endif
+  const bool has_alpha = result.info.has_alpha;
   heif_colorspace preferred_cs = heif_colorspace_undefined;
   heif_chroma preferred_chroma = heif_chroma_undefined;
   const bool is_rgb_hint = result.info.color_model == "RGB" ||
@@ -1123,7 +1097,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
   report(progress, 12, "Decoding " + result.info.codec + " image to RGB16");
   auto colorspace = heif_colorspace_RGB;
   auto chroma = heif_chroma_interleaved_RRGGBB_LE;
-  if (sdr_alpha) chroma = heif_chroma_interleaved_RRGGBBAA_LE;
+  if (has_alpha) chroma = heif_chroma_interleaved_RRGGBBAA_LE;
   if (use_raw_ycbcr) {
     colorspace = heif_colorspace_undefined;
     chroma = heif_chroma_undefined;
@@ -1133,7 +1107,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
   ImagePtr image(raw_image);
   check_cancel(cancel);
 
-  const size_t pixel_count = static_cast<size_t>(result.info.width) * result.info.height;
+  const size_t storage_pixels = static_cast<size_t>(result.info.width) * result.info.height;
   // Always inspect decoded bitstream NCLX to fill missing/unspecified container fields
   // and preserve the real stored YUV matrix & range separately from RGB ICC interpretation.
   {
@@ -1198,24 +1172,23 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
     const bool decode_full_range = result.info.range_known ? result.info.full_range : false;
 #if defined(_WIN32) || defined(__ANDROID__)
     const bool keep_signed_float = is_sdr && (sdr_color.transfer == 11 || sdr_color.transfer == 12);
-    read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, sdr_alpha,
+    read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, has_alpha,
                         keep_signed_float ? &floating_rgb : nullptr, cancel);
 #else
-    read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, sdr_alpha, nullptr, cancel);
+    read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, has_alpha, nullptr, cancel);
 #endif
   } else {
     if (use_raw_ycbcr) {
       image.reset();
       raw_image = nullptr;
       require_heif(heif_decode_image(opened.handle.get(), &raw_image, heif_colorspace_RGB,
-          sdr_alpha ? heif_chroma_interleaved_RRGGBBAA_LE : heif_chroma_interleaved_RRGGBB_LE,
+          has_alpha ? heif_chroma_interleaved_RRGGBBAA_LE : heif_chroma_interleaved_RRGGBB_LE,
           options.get()), "decode HEIF RGB16");
       image.reset(raw_image);
     }
-    result.rgb.resize(pixel_count * 3u);
+    result.rgb.resize(storage_pixels * 3u);
     const int plane_bits = heif_image_get_bits_per_pixel_range(image.get(), heif_channel_interleaved);
-    const int source_bits = (is_sdr || sdr_alpha) ? plane_bits : static_cast<int>(result.info.bit_depth);
-    read_heif_interleaved(image.get(), result, source_bits, sdr_alpha, cancel);
+    read_heif_interleaved(image.get(), result, plane_bits, has_alpha, cancel);
   }
   result.timings.decode_ms = elapsed_ms(decode_start);
   // RGB and metadata are now owned by result. Release codec contexts before
@@ -1224,6 +1197,13 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
   opened.handle.reset();
   opened.context.reset();
   const auto orientation_start = Clock::now();
+  crop.apply(result.rgb, result.info.width, 3);
+  crop.apply(result.alpha, result.info.width, 1);
+#if defined(_WIN32) || defined(__ANDROID__)
+  crop.apply(floating_rgb, result.info.width, 3);
+#endif
+  result.info.width = crop.width;
+  result.info.height = crop.height;
   uint8_t canonical_transform = result.info.original_orientation;
   if (canonical_transform == 1) {
     canonical_transform = orientation::read_exif_orientation(result.exif);
@@ -1234,13 +1214,12 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
     const auto transformed = !floating_rgb.empty()
         ? orientation::normalize_rgb_float(floating_rgb, result.info.width, result.info.height, canonical_transform)
         : orientation::normalize_rgb16(result.rgb, result.info.width, result.info.height, canonical_transform);
-    if (!result.alpha.empty()) {
-      orientation::normalize_plane16(result.alpha, result.info.width, result.info.height, canonical_transform);
-    }
 #else
     const auto transformed = orientation::normalize_rgb16(
         result.rgb, result.info.width, result.info.height, canonical_transform);
 #endif
+    if (!result.alpha.empty())
+      orientation::normalize_plane16(result.alpha, result.info.width, result.info.height, canonical_transform);
     result.info.width = transformed.width;
     result.info.height = transformed.height;
   }
@@ -1283,6 +1262,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
     }
 #endif
     if (!handled_by_icc) {
+      const size_t pixel_count = result.rgb.size() / 3u;
       std::vector<TransferErrors> errors(default_worker_count());
       const size_t workers = parallel_indexed_blocks(pixel_count,
           [&](size_t worker, size_t begin, size_t end) {
@@ -1328,6 +1308,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
         combined.pq_squared += errors[worker].pq_squared;
         combined.pq_maximum = std::max(combined.pq_maximum, errors[worker].pq_maximum);
       }
+      result.transfer_measured = true;
       result.transfer_conversion_rmse = std::sqrt(static_cast<double>(
           combined.squared / static_cast<long double>(pixel_count * 3u)));
       result.transfer_conversion_max_abs_error = combined.maximum;

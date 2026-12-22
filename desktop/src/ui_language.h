@@ -157,6 +157,7 @@ inline constexpr Translation translations[] = {
   {L"HDR NUMBERS  max channel ", L"HDR 数值  通道峰值 "},
   {L" nit  •  max luminance ", L" nits  •  最大亮度 "},
   {L" nit  •  chosen peak ", L" nits  •  目标峰值 "}, {L"PEAK REASON  ", L"峰值依据  "},
+  {L"normalized PQ RGB", L"归一化 PQ RGB"}, {L"normalized HLG RGB", L"归一化 HLG RGB"},
   {L"GAIN MAP  capacity ", L"GAIN MAP  容量 "}, {L"×  •  linear RMSE ", L"×  •  线性 RMSE "},
   {L"  •  max abs error ", L"  •  最大绝对误差 "},
   {L"TIMING ms  decode ", L"耗时（ms）  解码 "}, {L" • orientation ", L" • 方向 "},

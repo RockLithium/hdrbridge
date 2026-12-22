@@ -17,7 +17,7 @@ Release APKs are verified across every supported Android API level (26–36) aga
 
 ## Release workflow
 
-The Android release workflow runs after the Windows release job, or manually for an already published stable tag. It verifies the APK signer against the release certificate fingerprint before uploading `HDRBridge-v<version>-Android-arm64.apk`, `SHA256SUMS-Android.txt` and `release-cert-sha256.txt`. Development builds use a `-preview.apk` filename and are not published as updates.
+Tagged releases build Android and Windows in parallel and publish both together. The Android workflow can also run manually for an already published stable tag. It verifies the APK signer against the release certificate fingerprint before uploading `HDRBridge-v<version>-Android-arm64.apk`, `SHA256SUMS-Android.txt` and `release-cert-sha256.txt`. Development builds use a `-preview.apk` filename and are not published as updates.
 
 Configure these repository Actions secrets to enable signed CI releases:
 
@@ -26,4 +26,4 @@ Configure these repository Actions secrets to enable signed CI releases:
 - `ANDROID_RELEASE_KEY_ALIAS`
 - `ANDROID_RELEASE_KEY_PASSWORD`
 
-The keystore Base64 value is decoded only into the runner's temporary directory. Without these secrets, Android release publishing is skipped; Windows publishing is independent.
+The keystore Base64 value is decoded only into the runner's temporary directory. Missing signing secrets block publication of the joint release.

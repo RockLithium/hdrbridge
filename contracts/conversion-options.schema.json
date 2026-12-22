@@ -67,11 +67,11 @@
     "gainMapScale": {
       "type": "integer",
       "enum": [1, 2, 4],
-      "default": 2
+      "default": 1
     },
     "multiChannelGainMap": {
       "type": "boolean",
-      "default": false
+      "default": true
     },
     "gainMapExportFormat": {
       "enum": ["original", "png", "tiff", "jpeg"],

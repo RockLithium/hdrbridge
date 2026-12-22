@@ -1,6 +1,6 @@
+#include "codecs/verification_stats.h"
 #include "codecs/ultrahdr.h"
 #include "codecs/uhdr_helpers.h"
-#include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include "metadata/source_metadata.h"
 #include "color/gamut.h"
@@ -209,6 +209,16 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
   return {first, first + output->data_sz};
 }
 
+void check_ultrahdr_scale(Verification& v, int scale) {
+  // libultrahdr rounds map dimensions down, unlike the JXL and AVIF encoders.
+  const bool matches = (scale == 1 || scale == 2 || scale == 4) &&
+                       v.gain_map_width == v.width / static_cast<uint32_t>(scale) &&
+                       v.gain_map_height == v.height / static_cast<uint32_t>(scale);
+  v.checks.push_back(matches ? "gain-map dimensions match requested scale"
+                             : "gain-map dimensions do not match requested scale");
+  v.passed = v.passed && matches;
+}
+
 Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
                              const DecodedImage* expected,
                              const HdrStats* expected_stats,
@@ -277,6 +287,7 @@ Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
             std::abs(static_cast<int>(rgb[index]) - rgb[index + 2u]),
             std::abs(static_cast<int>(rgb[index + 1u]) - rgb[index + 2u])})));
       }
+      v.channel_difference_measured = true;
       v.gain_map_channel_difference_max = maximum / 255.0;
       }
 #endif
@@ -311,45 +322,39 @@ Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
   v.bit_depth = 16;
   v.pixel_format = "RGBA half-float linear";
   v.color_encoding = "Ultra HDR SDR base + ISO 21496-1 gain map";
-  v.min_value = std::numeric_limits<double>::infinity();
-  v.max_value = -std::numeric_limits<double>::infinity();
   const auto* pixels = static_cast<const uint16_t*>(image->planes[UHDR_PLANE_PACKED]);
-  for (uint32_t y = 0; y < image->h; ++y) {
-    const auto* row = pixels + static_cast<size_t>(y) * image->stride[UHDR_PLANE_PACKED] * 4u;
-    for (uint32_t x = 0; x < image->w; ++x) {
+  const bool measure = measure_reconstruction && expected && expected->info.width == image->w &&
+      expected->info.height == image->h && expected->rgb.size() == uint64_t(image->w) * image->h * 3 &&
+      (image->cg == UHDR_CG_BT_2100 || image->cg == UHDR_CG_DISPLAY_P3 || image->cg == UHDR_CG_BT_709);
+  const auto* lut = measure ? &pq_nits_lut() : nullptr;
+  const auto stats = scan_verification_rows(image->h, image->w, [&](VerificationStats& local, size_t y) {
+    const auto* row = pixels + y * image->stride[UHDR_PLANE_PACKED] * 4u;
+    for (size_t x = 0; x < image->w; ++x) {
+      std::array<double, 3> rgb;
       for (size_t c = 0; c < 3; ++c) {
-        const float value = half_to_float(row[static_cast<size_t>(x) * 4u + c]);
-        if (!std::isfinite(value)) v.finite = false;
-        v.min_value = std::min(v.min_value, static_cast<double>(value));
-        v.max_value = std::max(v.max_value, static_cast<double>(value));
+        rgb[c] = half_to_float(row[x * 4 + c]);
+        local.finite &= std::isfinite(rgb[c]);
+        local.minimum = std::min(local.minimum, rgb[c]);
+        local.maximum = std::max(local.maximum, rgb[c]);
       }
+      if (!measure) continue;
+      if (image->cg != UHDR_CG_BT_2100)
+        rgb = apply_gamut_matrix(image->cg == UHDR_CG_DISPLAY_P3 ? kP3ToRec2020 : kRec709ToRec2020,
+                                 rgb[0], rgb[1], rgb[2]);
+      for (size_t c = 0; c < 3; ++c)
+        local.compare(rgb[c] - (*lut)[expected->rgb[(y * image->w + x) * 3 + c]] / 203.0);
     }
+  });
+  v.range_measured = true;
+  v.min_value = stats.minimum;
+  v.max_value = stats.maximum;
+  v.finite = stats.finite;
+  if (measure && !expected->rgb.empty()) {
+    v.reconstruction_space = "linear Rec.2020 RGB (1 = 203 nits)";
+    v.reconstruction_rmse = std::sqrt(double(stats.squared / expected->rgb.size()));
+    v.reconstruction_max_abs_error = stats.max_error;
   }
-  if (expected && expected->info.width == image->w && expected->info.height == image->h &&
-      image->cg == UHDR_CG_BT_2100) {
-    const auto& lut = pq_nits_lut();
-    long double squared_error = 0.0;
-    double max_error = 0.0;
-    uint64_t sample_count = 0;
-    for (uint32_t y = 0; y < image->h; ++y) {
-      const auto* row = pixels + static_cast<size_t>(y) * image->stride[UHDR_PLANE_PACKED] * 4u;
-      for (uint32_t x = 0; x < image->w; ++x) {
-        const size_t p = static_cast<size_t>(y) * image->w + x;
-        for (size_t c = 0; c < 3; ++c) {
-          const double reconstructed = half_to_float(row[static_cast<size_t>(x) * 4u + c]);
-          const double source = lut[expected->rgb[p * 3u + c]] / 203.0;
-          const double error = std::abs(reconstructed - source);
-          squared_error += static_cast<long double>(error) * error;
-          max_error = std::max(max_error, error);
-          ++sample_count;
-        }
-      }
-    }
-    v.reconstruction_rmse = sample_count
-        ? std::sqrt(static_cast<double>(squared_error / sample_count)) : 0.0;
-    v.reconstruction_max_abs_error = max_error;
-  }
-  if (expected_stats) attach_hdr_stats(v, *expected_stats);
+  if (expected_stats) attach_hdr_stats(v, *expected_stats, true);
   v.checks.push_back("libultrahdr detected gain-map JPEG");
 #ifdef __ANDROID__
   v.checks.push_back(base_width == v.width && base_height == v.height
@@ -376,7 +381,7 @@ Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
     v.checks.push_back(capacity_matches
         ? "gain-map capacity matches measured target peak"
         : "gain-map capacity does not match chosen target peak");
-    v.checks.push_back("linear-light source reconstruction RMSE recorded");
+    if (!v.reconstruction_space.empty()) v.checks.push_back("linear Rec.2020 source reconstruction RMSE recorded");
   }
   // Black is a valid image. Only reject a black reconstruction when the
   // encoder was actually given non-black pixels.
@@ -396,18 +401,11 @@ Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
                std::max(0.02, expected_capacity * 0.02);
   }
   if (expected && expected_options) {
-    const uint32_t expected_gain_width = expected->info.width /
-        static_cast<uint32_t>(expected_options->gainmap_scale);
-    const uint32_t expected_gain_height = expected->info.height /
-        static_cast<uint32_t>(expected_options->gainmap_scale);
-    const uint32_t expected_channels = expected_options->multi_channel_gainmap ? 3u : 1u;
-    const bool layout_matches = v.gain_map_width == expected_gain_width &&
-                                v.gain_map_height == expected_gain_height &&
-                                v.gain_map_channels == expected_channels;
-    v.checks.push_back(layout_matches
-        ? "gain-map resolution and channel mode match requested options"
-        : "gain-map layout does not match requested options");
-    v.passed = v.passed && layout_matches;
+    check_ultrahdr_scale(v, expected_options->gainmap_scale);
+    const bool channels_match = v.gain_map_channels == (expected_options->multi_channel_gainmap ? 3u : 1u);
+    v.checks.push_back(channels_match ? "gain-map channel mode matches requested options"
+                                     : "gain-map channel mode does not match requested options");
+    v.passed = v.passed && channels_match;
   }
   return v;
 }

@@ -47,7 +47,12 @@ std::wstring extension_for_mode(const std::wstring& mode,
   throw std::runtime_error("unknown output mode");
 }
 
-std::filesystem::path resolve_output_path(const NamingRequest& request) {
+void validate_output_suffix(const std::wstring& suffix) {
+  validate_component(suffix, "suffix", true);
+}
+
+std::filesystem::path resolve_output_path(const NamingRequest& request,
+                                          std::filesystem::path* proposed) {
   if (request.source.empty()) throw std::runtime_error("source path is missing");
   const auto folder = request.use_source_folder ? request.source.parent_path()
                                                  : request.selected_folder;
@@ -61,6 +66,11 @@ std::filesystem::path resolve_output_path(const NamingRequest& request) {
       ? request.gainmap_default_export_extension
       : extension_for_mode(request.mode, request.gainmap_export_format, request.source);
   auto candidate = folder / (base + suffix + extension);
+  if (proposed) {
+    *proposed = candidate;
+    if (request.mode == L"gainmap-extract" && request.gainmap_export_format == L"original" &&
+        request.gainmap_default_export_extension.empty()) return candidate;
+  }
   const auto normalized_source = std::filesystem::absolute(request.source).lexically_normal();
   const auto normalized_candidate = std::filesystem::absolute(candidate).lexically_normal();
   if (request.collision == CollisionPolicy::overwrite &&

@@ -36,9 +36,10 @@ HdrStats measure_hdr(const DecodedImage& decoded) {
       count, [&](size_t worker, size_t begin, size_t end) {
         auto& partial = partials[worker];
         for (size_t p = begin; p < end; ++p) {
-          const double r = lut[decoded.rgb[p * 3u]];
-          const double g = lut[decoded.rgb[p * 3u + 1u]];
-          const double b = lut[decoded.rgb[p * 3u + 2u]];
+          const double alpha = decoded.alpha.empty() ? 1.0 : decoded.alpha[p] / 65535.0;
+          const double r = alpha * lut[decoded.rgb[p * 3u]];
+          const double g = alpha * lut[decoded.rgb[p * 3u + 1u]];
+          const double b = alpha * lut[decoded.rgb[p * 3u + 2u]];
           const double channel = std::max({r, g, b});
           const double luminance = std::max(
               0.0, 0.2627 * r + 0.6780 * g + 0.0593 * b);
@@ -75,31 +76,37 @@ HdrStats measure_hdr(const DecodedImage& decoded) {
     stats.chosen_target_nits = std::ceil(std::clamp(robust, 203.0, 10000.0));
     stats.reason = "99.99-percentile guard excluded sparse hot pixels from capacity selection";
   }
-  stats.chosen_target_nits = std::clamp(stats.chosen_target_nits, 203.0, 10000.0);
+  if (stats.chosen_target_nits <= 203.0) {
+    stats.chosen_target_nits = 204.0;
+    stats.reason += "; adjusted to 204 nits for Ultra HDR capacity above 1.0";
+  }
   std::vector<uint64_t> clipped_parts(default_worker_count());
   const size_t clipped_workers = parallel_indexed_blocks(
       count, [&](size_t worker, size_t begin, size_t end) {
         uint64_t clipped = 0;
         for (size_t p = begin; p < end; ++p) {
-          if (lut[decoded.rgb[p * 3u]] > stats.chosen_target_nits ||
-              lut[decoded.rgb[p * 3u + 1u]] > stats.chosen_target_nits ||
-              lut[decoded.rgb[p * 3u + 2u]] > stats.chosen_target_nits) ++clipped;
+          const double alpha = decoded.alpha.empty() ? 1.0 : decoded.alpha[p] / 65535.0;
+          if (alpha * lut[decoded.rgb[p * 3u]] > stats.chosen_target_nits ||
+              alpha * lut[decoded.rgb[p * 3u + 1u]] > stats.chosen_target_nits ||
+              alpha * lut[decoded.rgb[p * 3u + 2u]] > stats.chosen_target_nits) ++clipped;
         }
         clipped_parts[worker] = clipped;
       });
   const uint64_t clipped = std::accumulate(
       clipped_parts.begin(), clipped_parts.begin() + clipped_workers, uint64_t{0});
-  stats.clipped_fraction = count ? static_cast<double>(clipped) / static_cast<double>(count) : 0.0;
+  stats.above_capacity_fraction = count ? static_cast<double>(clipped) / static_cast<double>(count) : 0.0;
   return stats;
 }
 
-void attach_hdr_stats(Verification& verification, const HdrStats& stats) {
+void attach_hdr_stats(Verification& verification, const HdrStats& stats, bool capacity) {
+  verification.hdr_stats_measured = true;
   verification.max_channel_nits = stats.max_channel_nits;
   verification.max_luminance_nits = stats.max_luminance_nits;
   verification.percentile_99_9_nits = stats.p999_nits;
   verification.percentile_99_99_nits = stats.p9999_nits;
+  if (!capacity) return;
   verification.chosen_target_peak_nits = stats.chosen_target_nits;
-  verification.clipped_pixel_fraction = stats.clipped_fraction;
+  verification.above_capacity_fraction = stats.above_capacity_fraction;
   verification.peak_choice_reason = stats.reason;
 }
 

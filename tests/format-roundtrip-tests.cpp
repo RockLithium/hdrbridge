@@ -218,6 +218,14 @@ int main() {
                       std::string(c.mode) == "jxr-scrgb-fp16"))
         require(result.verification.exact_roundtrip, std::string(c.name) + " full pixel roundtrip");
       if (c.gain) {
+        const auto standalone = hdrbridge::verify(path, c.mode);
+        require(standalone.passed && standalone.reconstruction_space.empty(),
+                "standalone gain-map verification cannot measure source error");
+        require(standalone.range_measured && result.verification.range_measured && standalone.max_value > 0 &&
+                standalone.min_value == result.verification.min_value &&
+                standalone.max_value == result.verification.max_value, "gain-map ranges differ");
+        require(!result.verification.reconstruction_space.empty(), "missing reconstruction measurement");
+        require(!hdrbridge::verify(path, c.mode, {"gainmap", 4}).passed, "wrong map scale accepted");
         require(result.verification.gain_map_width == (width + c.scale - 1) / c.scale &&
                 result.verification.gain_map_height == (height + c.scale - 1) / c.scale &&
                 result.verification.gain_map_channels == 3, std::string(c.name) + " gain map metadata");
@@ -232,6 +240,8 @@ int main() {
                 std::string(c.name) + " native AVIF base signal");
       }
       if (std::string(c.mode) == "ultrahdr") {
+        require(hdrbridge::verify(path, c.mode, {"gainmap", 2}).passed &&
+                !hdrbridge::verify(path, c.mode, {"gainmap", 4}).passed, "Ultra HDR gain-map scale");
         const auto info = hdrbridge::inspect(path);
         require(info.icc_present && info.icc_primaries == 12 && info.primaries == 12 &&
                 info.resolved_signaling_source == "ICC" && !info.base_color_space.empty() &&
@@ -261,6 +271,23 @@ int main() {
     require(oriented_result.verification.passed && oriented_result.verification.exact_roundtrip &&
             oriented_result.verification.width == height && oriented_result.verification.height == width,
             "EXIF orientation roundtrip");
+    {
+      const auto path = dir / "exif-only.avif";
+      oriented_options.mode = "avif-pq10";
+      hdrbridge::convert(dir / "oriented.png", path, oriented_options);
+      std::ifstream input(path, std::ios::binary);
+      std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+      input.close();
+      // Change only the little-endian EXIF orientation, leaving the AVIF plane unchanged.
+      constexpr uint8_t normal[]{0x12, 1, 3, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+      auto entry = std::search(bytes.begin(), bytes.end(), std::begin(normal), std::end(normal));
+      require(entry != bytes.end(), "missing AVIF EXIF orientation");
+      entry[8] = 6;
+      std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+      const auto verified = hdrbridge::verify(path, "avif-pq10");
+      require(verified.passed && verified.width == width && verified.height == height,
+              "EXIF-only AVIF verification dimensions");
+    }
     for (int mask = 0; mask < 4; ++mask) {
       const bool copy_exif = (mask & 1) != 0;
       const bool copy_xmp = (mask & 2) != 0;
@@ -290,6 +317,33 @@ int main() {
     hdrbridge::ConversionOptions icc_options; icc_options.mode = "png-pq16"; icc_options.diagnostic_icc_only = true;
     require(hdrbridge::convert(src, dir / "icc.png", icc_options).verification.passed, "ICC-only output");
     require(hdrbridge::inspect(dir / "icc.png").asset_kind == "direct-hdr", "ICC-only classification");
+    hdrbridge::ConversionOptions direct;
+    direct.mode = "png-pq16";
+    direct.embed_hdr_icc = false;
+    const auto no_icc = dir / "no-icc.png";
+    const auto plain = hdrbridge::convert(src, no_icc, direct);
+    require(plain.verification.chosen_target_peak_nits == 0 && hdrbridge::verify(no_icc, direct.mode).passed,
+            "cICP-only PNG verification or direct-output diagnostics");
+    hdrbridge::VerificationRequirements strict;
+    strict.png_icc = hdrbridge::VerificationRequirements::PngIcc::required;
+    require(!hdrbridge::verify(no_icc, direct.mode, strict).passed, "required PNG ICC missing");
+    direct.overwrite = true;
+    for (const auto& source : {src, dir / "gain-half.jxl"}) {
+      direct.mode = source == src ? "png-pq16" : "gainmap-extract";
+      auto check_protected = [&](const std::filesystem::path& target) {
+        bool rejected = false;
+        try { hdrbridge::convert(source, target, direct); }
+        catch (const std::exception& e) {
+          rejected = std::string(e.what()).find("overwrite the source") != std::string::npos;
+        }
+        require(rejected, "input protection failed");
+      };
+      check_protected(source);
+      const auto alias = dir / ("alias-" + source.filename().string());
+      std::error_code ec;
+      std::filesystem::create_hard_link(source, alias, ec);
+      if (!ec) check_protected(alias);
+    }
     const auto map = hdrbridge::gainmap::extract_gain_map(dir / "gain-half.jxl", nullptr, true);
     for (const char* format : {"original", "png", "tiff", "jpeg"}) {
       hdrbridge::ConversionOptions options; options.mode = "gainmap-extract"; options.gainmap_export_format = format;

@@ -1,3 +1,4 @@
+#include "codecs/verification_stats.h"
 #include "codecs/avif.h"
 #include "codecs/heif_helpers.h"
 #include "codecs/gainmap/avif.h"
@@ -8,7 +9,6 @@
 #include "color/signaling.h"
 #include "infrastructure/files.h"
 #include "infrastructure/pixel_workers.h"
-#include "metadata/exif_output.h"
 #include "metadata/exif_payload.h"
 #include "hdrbridge_threads.h"
 #include <avif/avif.h>
@@ -112,7 +112,7 @@ void encode_avif(const std::filesystem::path& path, const DecodedImage& decoded,
                "encode direct PQ AVIF");
   HandlePtr handle(raw_handle);
   if (options.copy_exif && !decoded.exif.empty()) {
-    const auto exif = exif_tiff_payload(decoded.exif);
+    const auto exif = exif_tiff_payload(decoded.exif, decoded.info.width, decoded.info.height);
     if (!exif.empty()) {
       if (exif.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("Exif metadata too large for AVIF");
@@ -306,7 +306,7 @@ void encode_gainmap_avif_from_pair(const std::filesystem::path& path,
   base->gainMap = gain.release();
 
   if (options.copy_exif && !metadata_source.exif.empty()) {
-    const auto exif = exif_tiff_payload(metadata_source.exif);
+    const auto exif = exif_tiff_payload(metadata_source.exif, width, height);
     if (!exif.empty()) avifImageSetMetadataExif(base.get(), exif.data(), exif.size());
   }
   if (options.copy_xmp && !metadata_source.xmp.empty()) {
@@ -352,6 +352,7 @@ Verification decode_avif(const std::filesystem::path& path,
                          bool expect_icc_only) {
   auto opened = open_heif(path);
   SourceInfo info = inspect_opened(path, opened);
+  if (info.original_orientation >= 5) std::swap(info.width, info.height);
   Verification v;
   v.width = info.width; v.height = info.height; v.bit_depth = info.bit_depth;
   v.pixel_format = info.chroma == "4:4:4" ? "AV1 10-bit 4:4:4" : "AV1 " + info.chroma;
@@ -378,35 +379,43 @@ Verification decode_avif(const std::filesystem::path& path,
                                  heif_chroma_interleaved_RRGGBB_LE, options.get()), "decode direct PQ AVIF verification pixels");
   ImagePtr image(raw);
   int stride = 0; const uint8_t* plane = heif_image_get_plane_readonly(image.get(), heif_channel_interleaved, &stride);
-  if (!plane) throw std::runtime_error("direct PQ AVIF verification plane missing");
-  long double squared_error = 0.0; double max_error = 0.0; uint64_t samples = 0;
-  uint16_t minimum = 65535, maximum = 0;
-  for (uint32_t y = 0; y < info.height; ++y) {
-    const auto* row = reinterpret_cast<const uint16_t*>(plane + static_cast<size_t>(y) * stride);
-    for (size_t i = 0; i < static_cast<size_t>(info.width) * 3u; ++i) {
-      const uint16_t expanded = info.bit_depth < 16
-          ? static_cast<uint16_t>((static_cast<uint32_t>(row[i]) * 65535u + 511u) / 1023u) : row[i];
-      minimum = std::min(minimum, expanded); maximum = std::max(maximum, expanded);
-      if (expected && expected->size() == static_cast<size_t>(info.width) * info.height * 3u) {
-        const size_t index = static_cast<size_t>(y) * info.width * 3u + i;
-        const double error = (static_cast<double>(expanded) - (*expected)[index]) / 65535.0;
-        squared_error += static_cast<long double>(error) * error;
-        max_error = std::max(max_error, std::abs(error)); ++samples;
-      }
+  const int bits = heif_image_get_bits_per_pixel_range(image.get(), heif_channel_interleaved);
+  // libheif applies container transforms but leaves an EXIF-only orientation to the caller.
+  const int width = heif_image_handle_get_width(opened.handle.get());
+  const int height = heif_image_handle_get_height(opened.handle.get());
+  if (!plane || bits <= 0 || bits > 16 || width <= 0 || height <= 0 ||
+      stride < 0 || uint64_t(stride) < uint64_t(width) * 6 ||
+      heif_image_get_width(image.get(), heif_channel_interleaved) != width ||
+      heif_image_get_height(image.get(), heif_channel_interleaved) != height ||
+      !((width == int(info.width) && height == int(info.height)) ||
+        (info.original_orientation >= 5 && width == int(info.height) && height == int(info.width))))
+    throw std::runtime_error("invalid AVIF verification plane");
+  const uint32_t maximum_code = (1u << bits) - 1u;
+  const bool extent_ok = !expected || expected->size() == uint64_t(width) * height * 3u;
+  const bool measure = measure_reconstruction && expected && extent_ok && !expected->empty();
+  const auto stats = scan_verification_rows(height, width, [&](VerificationStats& local, size_t y) {
+    const auto* row = reinterpret_cast<const uint16_t*>(plane + y * stride);
+    for (size_t i = 0; i < size_t(width) * 3u; ++i) {
+      const double expanded = (std::min<uint32_t>(row[i], maximum_code) * 65535u + maximum_code / 2) / maximum_code;
+      local.minimum = std::min(local.minimum, expanded);
+      local.maximum = std::max(local.maximum, expanded);
+      if (measure) local.compare((expanded - (*expected)[y * size_t(width) * 3u + i]) / 65535.0);
     }
+  });
+  v.range_measured = true;
+  v.min_value = stats.minimum;
+  v.max_value = stats.maximum;
+  if (measure) {
+    v.reconstruction_space = info.transfer == 18 ? "normalized HLG RGB" : "normalized PQ RGB";
+    v.reconstruction_rmse = std::sqrt(double(stats.squared / expected->size()));
+    v.reconstruction_max_abs_error = stats.max_error;
   }
-  v.min_value = minimum; v.max_value = maximum;
-  if (samples) { v.reconstruction_rmse = std::sqrt(static_cast<double>(squared_error / samples)); v.reconstruction_max_abs_error = max_error; }
   v.checks.push_back(info.width && info.height ? "AVIF dimensions parse" : "AVIF dimensions missing");
   v.checks.push_back(info.bit_depth == 10 ? "AV1 high-bit-depth is 10-bit" : "AVIF bit depth is not 10");
   v.checks.push_back(info.chroma == "4:4:4" ? "AV1 chroma is 4:4:4" : "AV1 chroma is not 4:4:4");
-  v.checks.push_back(color_ok
-      ? (hlg ? "BT.2020/HLG/BT.2020-NCL full-range signaling"
-             : expect_icc_only ? "actual embedded PQ ICC; native NCLX absent"
-                               : "BT.2020/PQ/BT.2020-NCL full-range signaling")
-      : "AVIF HDR signaling mismatch");
-  if (expected) v.checks.push_back("lossy RGB16-domain reconstruction error recorded");
-  v.passed = info.width > 0 && info.height > 0 && info.bit_depth == 10 && info.chroma == "4:4:4" && color_ok;
+  v.checks.push_back(v.color_encoding);
+  if (measure) v.checks.push_back("normalized RGB code-value reconstruction error recorded");
+  v.passed = info.width > 0 && info.height > 0 && info.bit_depth == 10 && info.chroma == "4:4:4" && color_ok && extent_ok;
   return v;
 }
 
@@ -414,19 +423,8 @@ Verification verify_gainmap_avif(const std::filesystem::path& path, const Decode
                                  const ConversionOptions& options,
                                 std::atomic_bool* cancel) {
   const auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel);
-  Verification verification;
-  verification.width = reconstructed.info.width;
-  verification.height = reconstructed.info.height;
-  verification.bit_depth = 10;
-  verification.pixel_format = "AV1 base + ISO gain map";
-  verification.color_encoding = "ISO 21496-1 gain-map HDR";
-  verification.gain_map_width = reconstructed.info.gain_map_width;
-  verification.gain_map_height = reconstructed.info.gain_map_height;
-  verification.gain_map_channels = reconstructed.info.gain_map_channels;
-  verify_rgb_gainmap_reconstruction(verification, decoded, reconstructed.rec2020_pq_rgb, options);
-  verification.checks.push_back("AVIF tmap relationship and gain-map metadata parsed");
-  verification.checks.push_back("gain-map HDR reconstruction completed");
-  return verification;
+  return verify_rgb_gainmap(reconstructed, &decoded, options.gainmap_scale, true);
+
 }
 
 }  // namespace hdrbridge::detail
