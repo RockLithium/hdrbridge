@@ -1,3 +1,4 @@
+#include "finite_float.h"
 #include "codecs/gainmap/jxl.h"
 #include "codecs/gainmap/iso_metadata.h"
 #include "codecs/gainmap/decode_support.h"
@@ -344,7 +345,7 @@ SourceInfo inspect_iso_gainmap_jxl(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
-                                              std::atomic_bool* cancel) {
+                                              std::atomic_bool* cancel, bool fp32) {
   const auto begin = Clock::now();
   const auto file = read_file(path);
   const auto bundle = find_jhgm(file);
@@ -362,7 +363,8 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
       base.pixels.size() != static_cast<size_t>(base.width) * base.height * 3u) {
     throw std::runtime_error("unsupported jhgm base/color relationship");
   }
-  output.rec2020_pq_rgb.resize(base.pixels.size());
+  if (fp32) output.linear.resize(base.pixels.size());
+  else output.rec2020_pq_rgb.resize(base.pixels.size());
   const double full_headroom = std::max(metadata.base_hdr_headroom, metadata.alternate_hdr_headroom);
   double weight = metadata.alternate_hdr_headroom == metadata.base_hdr_headroom ? 0.0 :
       std::clamp((full_headroom - metadata.base_hdr_headroom) /
@@ -427,7 +429,8 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
             local.max_nits = std::max(local.max_nits, pixel_max);
             local.sum_nits += pixel_max;
             for (size_t channel = 0; channel < 3; ++channel) {
-              output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
+              if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * 203.0);
+              else output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
                   forward_pq(std::max(rec2020[channel], 0.0) * 203.0) * 65535.0));
             }
           }
@@ -441,8 +444,9 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
   output.max_cll = static_cast<uint16_t>(std::clamp(std::llround(max_nits), 0ll, 65535ll));
   output.max_pall = static_cast<uint16_t>(std::clamp(std::llround(
       static_cast<double>(sum_nits / (static_cast<uint64_t>(base.width) * base.height))), 0ll, 65535ll));
-  const auto oriented = orientation::normalize_rgb16(
-      output.rec2020_pq_rgb, base.width, base.height, base.orientation);
+  const auto oriented = fp32
+      ? orientation::normalize_rgb_float(output.linear, base.width, base.height, base.orientation)
+      : orientation::normalize_rgb16(output.rec2020_pq_rgb, base.width, base.height, base.orientation);
   output.info.width = oriented.width; output.info.height = oriented.height;
   output.info.orientation_normalized = true; output.info.primaries = 9;
   output.info.transfer = 16; output.info.matrix = 0; output.info.full_range = true;

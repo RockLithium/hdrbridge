@@ -6,7 +6,11 @@ project(hdrbridge VERSION ${HDRBRIDGE_VERSION} LANGUAGES CXX)
 include(CTest)
 
 configure_file(cmake/hdrbridge_version.h.in generated/hdrbridge_version.h @ONLY)
-configure_file(desktop/version.rc.in generated/hdrbridge_version.rc @ONLY)
+function(hdrbridge_version_resource name description)
+  configure_file(desktop/version.rc.in "generated/${name}_version.rc" @ONLY)
+endfunction()
+hdrbridge_version_resource(hdrbridge "HDR Bridge")
+hdrbridge_version_resource(hdrbridge-cli "HDR Bridge CLI")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,8 +78,14 @@ target_link_libraries(hdrbridge_core PUBLIC
   windowscodecs ole32 propsys shell32 shlwapi
 )
 
-add_executable(hdrbridge-cli core/src/cli.cpp)
+option(HDRBRIDGE_CLI_DIAGNOSTICS "Enable internal CLI benchmarks and diagnostic encodings" OFF)
+add_executable(hdrbridge-cli core/src/cli.cpp
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/hdrbridge-cli_version.rc")
+if(HDRBRIDGE_CLI_DIAGNOSTICS)
+  target_compile_definitions(hdrbridge-cli PRIVATE HDRBRIDGE_CLI_DIAGNOSTICS)
+endif()
 target_compile_options(hdrbridge-cli PRIVATE /W4 /permissive- /utf-8)
+target_compile_definitions(hdrbridge-cli PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN HDRBRIDGE_VERSION="${HDRBRIDGE_VERSION}")
 target_link_libraries(hdrbridge-cli PRIVATE hdrbridge_core)
 
 add_executable(hdrbridge WIN32
@@ -89,15 +99,22 @@ target_compile_definitions(hdrbridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICOD
 target_compile_options(hdrbridge PRIVATE /W4 /permissive- /utf-8)
 target_link_options(hdrbridge PRIVATE /MANIFEST:NO)
 target_link_libraries(hdrbridge PRIVATE hdrbridge_core comctl32 comdlg32 shell32 dwmapi uxtheme d3d11 dxgi d3dcompiler winhttp bcrypt oleaut32)
-add_custom_command(TARGET hdrbridge POST_BUILD
+add_custom_target(hdrbridge-frame-assets
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" "$<TARGET_FILE_DIR:hdrbridge>/assets/fonts"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" "$<TARGET_FILE_DIR:hdrbridge-cli>/assets/fonts"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/frame-logos" "$<TARGET_FILE_DIR:hdrbridge>/assets/frame-logos")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/frame-logos" "$<TARGET_FILE_DIR:hdrbridge-cli>/assets/frame-logos")
 
-install(TARGETS hdrbridge RUNTIME DESTINATION .)
+add_dependencies(hdrbridge hdrbridge-frame-assets)
+add_dependencies(hdrbridge-cli hdrbridge-frame-assets)
+install(TARGETS hdrbridge hdrbridge-cli RUNTIME DESTINATION .)
+install(FILES docs/CLI.md DESTINATION .)
+install(DIRECTORY assets/fonts assets/frame-logos DESTINATION assets)
 
 if(BUILD_TESTING)
+  add_test(NAME cli-roundtrip COMMAND ${CMAKE_COMMAND}
+    "-DCLI=$<TARGET_FILE:hdrbridge-cli>" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/hdrbridge-logo.png"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli.cmake")
   function(hdrbridge_test name test_name)
     set(target hdrbridge-${name}-tests)
     add_executable(${target} tests/${name}-tests.cpp ${ARGN})

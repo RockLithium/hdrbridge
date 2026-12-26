@@ -33,6 +33,16 @@ int main() {
   hdrbridge::PreviewImage image;
   image.width = image.height = 1;
   image.rgba_fp16.assign(4, 0x3c00);
+  using hdrbridge::desktop::brightness_text;
+  CHECK(brightness_text(500000) == L"500000" && brightness_text(1e6) == L"1E+06");
+  image.linear_fp32 = true;
+  image.rgba_fp32 = {1e34f, 0.f, 0.f, 1.f};
+  image.reference_nits = std::numeric_limits<float>::max();
+  panel.set_image(image);
+  panel.set_params("mult", 1000, 50, .5, 0, false);
+  CHECK(brightness_text(panel.eff_target()) == L"3.4E+38");
+  image.linear_fp32 = false;
+  image.rgba_fp32.clear();
   image.reference_nits = 357.68;
   panel.set_image(image);
   panel.set_params("identity", 1000, 1, .5, 0, false);

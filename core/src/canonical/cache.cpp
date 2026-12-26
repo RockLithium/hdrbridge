@@ -14,6 +14,7 @@ struct CanonicalCacheEntry {
   uintmax_t file_size = 0;
   std::filesystem::file_time_type write_time{};
   SourceRevision revision;
+  DecodeOptions options;
   std::shared_ptr<const DecodedImage> image;
 };
 
@@ -37,7 +38,7 @@ std::shared_ptr<const DecodedImage> decode_input(
     const std::filesystem::path& path,
     const ProgressCallback& progress,
     std::atomic_bool* cancel,
-    TimingDiagnostics& timings) {
+    TimingDiagnostics& timings, DecodeOptions options) {
   auto& cache_state = canonical_cache_state();
   check_cancel(cancel);
   std::lock_guard decode_lock(cache_state.decode_mutex);
@@ -52,7 +53,7 @@ std::shared_ptr<const DecodedImage> decode_input(
     std::lock_guard lock(cache_state.cache_mutex);
     check_cancel(cancel);
     cache_generation = cache_state.generation;
-    if (cache_state.cache.image && cache_state.cache.path == absolute &&
+    if (cache_state.cache.image && cache_state.cache.path == absolute && cache_state.cache.options == options &&
         cache_state.cache.file_size == size && cache_state.cache.write_time == write_time &&
         revision.valid && cache_state.cache.revision == revision) {
       cached = cache_state.cache.image;
@@ -70,7 +71,8 @@ std::shared_ptr<const DecodedImage> decode_input(
     return cached;
   }
   auto decoded = std::make_shared<DecodedImage>(
-      decode_input_uncached(absolute, progress, cancel));
+      decode_input_uncached(absolute, progress, cancel, options));
+  if (options.color != InputColor{}) decoded->info.interpretation = input_color_name(options.color);
   timings = decoded->timings;
   timings.canonical_cache_hit = false;
   if (std::filesystem::file_size(absolute) != size ||
@@ -78,16 +80,49 @@ std::shared_ptr<const DecodedImage> decode_input(
       (revision.valid && source_revision(absolute) != revision)) {
     throw std::runtime_error("Source changed while decoding; reopen the image");
   }
-  if (revision.valid && !decoded->rgb.empty() &&
+  if (revision.valid && decoded->has_pixels() &&
       (decoded->info.asset_kind == "direct-hdr" ||
        decoded->info.asset_kind == "gain-map-hdr" ||
        decoded->info.asset_kind == "non-HDR")) {
     std::lock_guard lock(cache_state.cache_mutex);
     if (cache_generation == cache_state.generation) {
-      cache_state.cache = {absolute, size, write_time, revision, decoded};
+      cache_state.cache = {absolute, size, write_time, revision, options, decoded};
     }
   }
   return decoded;
+}
+
+DecodedImage take_working_image(const std::shared_ptr<const DecodedImage>& input, bool replace_rgb) {
+  auto& state = canonical_cache_state();
+  {
+    std::lock_guard lock(state.cache_mutex);
+    // Only detach the cache when the conversion is its sole reader. Other
+    // previews and exports must continue to see the original pixels.
+    if (state.cache.image == input && input.use_count() == 2) state.cache = {};
+  }
+  if (input.use_count() != 1) {
+    if (!replace_rgb) return *input;
+    // Another reader owns the master. Only copy what survives RGB replacement.
+    DecodedImage result;
+    result.info = input->info;
+    result.measured_reference = input->measured_reference;
+    result.alpha = input->alpha;
+    result.exif = input->exif;
+    result.xmp = input->xmp;
+    return result;
+  }
+  // decode_input allocates a mutable DecodedImage. Keep its source diagnostics
+  // and metadata available through input even if a frame replaces the raster.
+  auto& src = *std::const_pointer_cast<DecodedImage>(input);
+  DecodedImage result;
+  result.rgb = std::move(src.rgb);
+  result.linear = std::move(src.linear);
+  result.alpha = std::move(src.alpha);
+  result.info = src.info;
+  result.measured_reference = src.measured_reference;
+  result.exif = std::move(src.exif);
+  result.xmp = std::move(src.xmp);
+  return result;
 }
 
 }  // namespace detail

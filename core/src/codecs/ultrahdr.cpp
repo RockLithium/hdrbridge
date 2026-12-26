@@ -148,11 +148,12 @@ std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const Conversi
 
 std::vector<uint8_t> encode_ultrahdr_with_base(
     const DecodedImage& hdr_canonical,
-    const std::vector<uint16_t>& hdr_target_pq16,
-    const std::vector<uint16_t>& sdr_base_srgb16,
+    std::vector<uint16_t> converted_hdr,
+    std::vector<uint16_t> sdr_base_srgb16,
     const std::string& sdr_gamut,
     const ConversionOptions& options,
     const HdrStats& stats) {
+  const auto& hdr_target_pq16 = options.output_gamut == "rec2020" ? hdr_canonical.rgb : converted_hdr;
   const uint32_t w = hdr_canonical.info.width;
   const uint32_t h = hdr_canonical.info.height;
   if (!w || !h ||
@@ -165,7 +166,24 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
       sdr_base_srgb16.size() != pixel_count * 3u) {
     throw std::runtime_error("invalid paired SDR/HDR buffers for Ultra HDR encoding");
   }
+  UhdrEncoderPtr encoder(uhdr_create_encoder());
+  if (!encoder) throw std::runtime_error("cannot create Ultra HDR encoder");
+  // libultrahdr copies each input. Release each plane before packing the next.
   auto packed = pack_pq16_to_rgba1010102(hdr_target_pq16, w, h);
+  std::vector<uint16_t>().swap(converted_hdr);
+  uhdr_raw_image_t hdr{};
+  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
+  hdr.cg = uhdr_gamut_from_name(options.output_gamut);
+  hdr.ct = UHDR_CT_PQ;
+  hdr.range = UHDR_CR_FULL_RANGE;
+  hdr.w = w;
+  hdr.h = h;
+  hdr.planes[UHDR_PLANE_PACKED] = packed.data();
+  hdr.stride[UHDR_PLANE_PACKED] = w;
+
+  require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &hdr, UHDR_HDR_IMG), "set Ultra HDR PQ input");
+  std::vector<uint32_t>().swap(packed);
+
   std::vector<uint32_t> sdr_rgba8(pixel_count);
   auto* out_bytes = reinterpret_cast<uint8_t*>(sdr_rgba8.data());
   parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
@@ -177,16 +195,7 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
     }
   });
 
-  uhdr_raw_image_t hdr{};
-  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
-  hdr.cg = uhdr_gamut_from_name(options.output_gamut);
-  hdr.ct = UHDR_CT_PQ;
-  hdr.range = UHDR_CR_FULL_RANGE;
-  hdr.w = w;
-  hdr.h = h;
-  hdr.planes[UHDR_PLANE_PACKED] = packed.data();
-  hdr.stride[UHDR_PLANE_PACKED] = w;
-
+  std::vector<uint16_t>().swap(sdr_base_srgb16);
   uhdr_raw_image_t sdr{};
   sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
   sdr.cg = uhdr_gamut_from_name(sdr_gamut);
@@ -197,10 +206,8 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
   sdr.planes[UHDR_PLANE_PACKED] = sdr_rgba8.data();
   sdr.stride[UHDR_PLANE_PACKED] = w;
 
-  UhdrEncoderPtr encoder(uhdr_create_encoder());
-  if (!encoder) throw std::runtime_error("cannot create Ultra HDR encoder");
-  require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &hdr, UHDR_HDR_IMG), "set Ultra HDR PQ input");
   require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &sdr, UHDR_SDR_IMG), "set Ultra HDR SDR base input");
+  std::vector<uint32_t>().swap(sdr_rgba8);
   configure_uhdr_encoder(encoder.get(), hdr_canonical, options, stats);
   require_uhdr(uhdr_encode(encoder.get()), "encode paired Ultra HDR");
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(encoder.get());

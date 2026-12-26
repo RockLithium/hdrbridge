@@ -7,6 +7,7 @@ namespace hdrbridge::gainmap {
 struct ReconstructedHdr {
   SourceInfo info;
   std::vector<uint16_t> rec2020_pq_rgb;
+  std::vector<float> linear;
   std::vector<uint8_t> exif;
   std::vector<uint8_t> xmp;
   double decode_ms = 0.0;

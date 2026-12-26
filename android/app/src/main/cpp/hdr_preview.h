@@ -1,4 +1,5 @@
 #pragma once
+#include "input_color.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -10,7 +11,7 @@ class Renderer {
   Renderer();
   ~Renderer();
   static int maxTextureSize();
-  bool decode(const std::string&, uint32_t, std::string&);
+  bool decode(const std::string&, uint32_t, std::string&, DecodeOptions);
   uint32_t width() const;
   uint32_t height() const;
   float peakRatio() const;

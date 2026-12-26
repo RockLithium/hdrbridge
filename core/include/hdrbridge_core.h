@@ -1,4 +1,5 @@
 #pragma once
+#include "input_color.h"
 
 #include <atomic>
 #include <array>
@@ -18,9 +19,10 @@ enum class HdrTransfer : uint8_t {
 
 // Straight Rec.2020 linear RGB (cd/m²). Composite alpha after mapping.
 std::array<double, 3> map_preview_rgb(const std::array<double, 3>& rgb,
-                                      double reference, double target, double bias, double boost);
+                                      double reference, double target, double bias, double boost, bool fp32 = false);
 
 struct SourceInfo {
+  std::string interpretation;
   std::filesystem::path path;
   std::string format;
   // Inputs are non-HDR until a direct-HDR or gain-map representation has
@@ -116,6 +118,7 @@ struct SourceInfo {
 };
 
 struct ConversionOptions {
+  DecodeOptions decode;
   std::string mode = "jxl-pq16";
   // Photo-frame output and typography. Empty captions select EXIF-derived text.
   std::string frame_format = "jpeg";
@@ -238,10 +241,13 @@ struct ConversionResult {
 // Preview payload produced from the same canonical HDR master used by output
 // encoders. rgba_fp16 is linear scRGB (1.0 = 80 cd/m²), packed RGBA half-floats.
 struct PreviewImage {
+  bool linear_fp32 = false;
   SourceInfo info;
   uint32_t width = 0;
   uint32_t height = 0;
   std::vector<uint16_t> rgba_fp16;
+  // FP32 uses linear Rec.2020 at 128 nit per unit to leave headroom for filter sums.
+  std::vector<float> rgba_fp32;
   double peak_p9995_nits = 0.0;
   double reference_nits = 0.0;  // SDR white, HDR percentile, or sparse-highlight maximum
   bool is_sdr = false;
@@ -266,7 +272,7 @@ struct PreviewFrameOverlay {
 
 using ProgressCallback = std::function<void(int, const std::string&)>;
 
-SourceInfo inspect(const std::filesystem::path& path);
+SourceInfo inspect(const std::filesystem::path& path, DecodeOptions options = {});
 // Release the cached raster and prevent an in-flight decode from refilling it.
 void clear_input_cache();
 // Invalidate this source only, including any in-flight cache fill.
@@ -279,7 +285,8 @@ ConversionResult convert(const std::filesystem::path& input,
 PreviewImage decode_preview(const std::filesystem::path& input,
                             uint32_t max_dimension = 1920,
                             ProgressCallback progress = {},
-                            std::atomic_bool* cancel = nullptr);
+                            std::atomic_bool* cancel = nullptr,
+                            DecodeOptions decode = {});
 PreviewFrameOverlay render_preview_frame_overlay(
     uint32_t src_w, uint32_t src_h,
     const std::vector<uint8_t>& exif,

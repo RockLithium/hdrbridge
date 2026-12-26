@@ -1,3 +1,4 @@
+#include "finite_float.h"
 #include "codecs/gainmap/tiff.h"
 #include "codecs/gainmap/icc_description.h"
 #include "codecs/gainmap/iso_metadata.h"
@@ -348,7 +349,7 @@ SourceInfo inspect_adobe_gainmap_tiff(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_adobe_gainmap_tiff(
-    const std::filesystem::path& path, std::atomic_bool* cancel) {
+    const std::filesystem::path& path, std::atomic_bool* cancel, bool fp32) {
   if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
   const auto decode_start = Clock::now();
   TiffGainMapData tiff = read_tiff_for_hdr_reconstruction(path, cancel);
@@ -366,7 +367,8 @@ ReconstructedHdr reconstruct_adobe_gainmap_tiff(
     throw std::runtime_error("Adobe gain-map TIFF base dimensions are inconsistent");
   }
   const auto reconstruction_start = Clock::now();
-  output.rec2020_pq_rgb.resize(tiff.base.size());
+  if (fp32) output.linear.resize(tiff.base.size());
+  else output.rec2020_pq_rgb.resize(tiff.base.size());
   const double base_headroom = tiff.metadata.base_hdr_headroom;
   const double alternate_headroom = tiff.metadata.alternate_hdr_headroom;
   const double full_headroom = std::max(base_headroom, alternate_headroom);
@@ -402,7 +404,8 @@ ReconstructedHdr reconstruct_adobe_gainmap_tiff(
       maximum_linear = std::max(maximum_linear, pixel_max);
       sum_max_linear += pixel_max;
       for (size_t channel = 0; channel < 3; ++channel) {
-        output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
+        if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * 203.0);
+        else output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
             forward_pq(std::max(rec2020[channel], 0.0) * 203.0) * 65535.0));
       }
     }
@@ -416,8 +419,9 @@ ReconstructedHdr reconstruct_adobe_gainmap_tiff(
   output.reconstruction_ms = elapsed_ms(reconstruction_start);
 
   const auto orientation_start = Clock::now();
-  const auto transformed = orientation::normalize_rgb16(
-      output.rec2020_pq_rgb, width, height, output.info.original_orientation);
+  const auto transformed = fp32
+      ? orientation::normalize_rgb_float(output.linear, width, height, output.info.original_orientation)
+      : orientation::normalize_rgb16(output.rec2020_pq_rgb, width, height, output.info.original_orientation);
   output.info.width = transformed.width;
   output.info.height = transformed.height;
   output.info.orientation_normalized = true;

@@ -73,7 +73,7 @@ final class HistogramOverlayView extends View {
   }
 
   private static double nitsToPq(double nits) {
-    double y = Math.max(0.0, Math.min(1.0, nits / 10000.0));
+    double y = Math.max(0.0, nits / 10000.0);
     double ym = Math.pow(y, 2610.0 / 16384.0);
     return Math.pow((3424.0 / 4096.0 + (2413.0 / 4096.0 * 32.0) * ym) /
         (1.0 + (2392.0 / 4096.0 * 32.0) * ym), (2523.0 / 4096.0) * 128.0);
@@ -84,7 +84,7 @@ final class HistogramOverlayView extends View {
     if (T > P) {
       double u = Math.max(0.0, Math.min(1.0, x / P));
       double sb = u / (((1.0 / b) - 2.0) * (1.0 - u) + 1.0);
-      return Math.min(1.0, x + (T - P) * sb);
+      return x + (T - P) * sb;
     }
     if (x <= P) {
       double k = 1.0 / b - 2.0;
@@ -106,6 +106,7 @@ final class HistogramOverlayView extends View {
 
     double P = nitsToPq(refPeakNits);
     double T = nitsToPq(targetNits);
+    if (!showCurve) { P = Math.min(P, 1); T = Math.min(T, 1); }
 
     if (showCurve) {
       float padL = dp(28f), padR = dp(10f), padT = dp(10f), padB = dp(18f);
@@ -137,8 +138,8 @@ final class HistogramOverlayView extends View {
       float px = gx + (float) P * gw;
       float ty = gy + gh - (float) T * gh;
       dashPaint.setColor(Color.argb(165, 110, 180, 245));
-      canvas.drawLine(px, gy, px, gy + gh, dashPaint);
-      canvas.drawLine(gx, ty, gx + gw, ty, dashPaint);
+      if (refPeakNits <= 10000) canvas.drawLine(px, gy, px, gy + gh, dashPaint);
+      if (targetNits <= 10000) canvas.drawLine(gx, ty, gx + gw, ty, dashPaint);
 
       path.reset();
       for (int i = 0; i <= 64; i++) {
@@ -150,8 +151,11 @@ final class HistogramOverlayView extends View {
       }
       linePaint.setColor(Color.rgb(110, 195, 255));
       linePaint.setStrokeWidth(dp(1.8f));
+      canvas.save();
+      canvas.clipRect(gx, gy, gx + gw, gy + gh);
       canvas.drawPath(path, linePaint);
-      canvas.drawCircle(px, ty, dp(2.8f), dotPaint);
+      canvas.restore();
+      if (refPeakNits <= 10000 && targetNits <= 10000) canvas.drawCircle(px, ty, dp(2.8f), dotPaint);
     } else {
       float foot = dp(18f);
       float gh = Math.max(dp(12f), h - foot - dp(3f));

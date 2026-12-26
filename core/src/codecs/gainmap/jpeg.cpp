@@ -1,3 +1,4 @@
+#include "finite_float.h"
 #include "codecs/gainmap/jpeg.h"
 #include "codecs/gainmap/decode_support.h"
 #include "codecs/gainmap/extract_support.h"
@@ -1407,7 +1408,7 @@ SourceInfo inspect_jpeg_asset(const std::filesystem::path& path) {
 hdrbridge::detail::DecodedImage decode_jpeg_asset(
     const std::filesystem::path& path,
     const hdrbridge::ProgressCallback& progress,
-    std::atomic_bool* cancel) {
+    std::atomic_bool* cancel, hdrbridge::DecodeOptions options) {
   using hdrbridge::detail::Clock;
   using hdrbridge::detail::elapsed_ms;
   using hdrbridge::detail::check_cancel;
@@ -1426,6 +1427,7 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
     decoded.xmp = std::move(probe.xmp);
 #if defined(_WIN32) || defined(__ANDROID__)
     if (decoded.info.color_model == "CMYK") {
+      hdrbridge::detail::require_auto_cmyk(options);
       if (decoded.info.color_signaling_conflict) {
         throw std::runtime_error("CMYK color model conflicts with PQ/HLG HDR transfer tag");
       }
@@ -1440,7 +1442,7 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
       decoded.info.chroma = chroma;
       decoded.info.pixel_format = "JPEG " + chroma;
       decoded.info.orientation_normalized = false;
-      hdrbridge::detail::convert_cmyk_input(decoded, ink, probe.icc);
+      hdrbridge::detail::convert_cmyk_input(decoded, ink, probe.icc, options);
       decoded.timings.decode_ms = elapsed_ms(decode_start);
       return decoded;
     }
@@ -1451,13 +1453,14 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
       decoded.info.height = sdr_h;
       decoded.info.orientation_normalized = false;
       decoded.rgb = std::move(samples);
-      hdrbridge::detail::convert_sdr_input(decoded, sdr_color);
+      hdrbridge::detail::decode_sdr_rgb(decoded, options, sdr_color);
     }
 #endif
     decoded.timings.decode_ms = elapsed_ms(decode_start);
     return decoded;
   }
 
+  if (options.color != hdrbridge::InputColor{}) throw hdrbridge::UnsupportedInterpretation("Cannot reinterpret gain maps");
   if (session->is_apple) {
     report(progress, 10, "Parsing Apple JPEG base/MPF gain map and ISO metadata");
   }
@@ -1493,7 +1496,10 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
   decoded.timings.decode_ms = elapsed_ms(decode_start);
 
   const auto reconstruction_start = Clock::now();
-  decoded.rgb.resize(checked_gainmap_samples(image->w, image->h, 3u));
+  const bool fp32 = options.working == hdrbridge::WorkingFormat::linear_fp32;
+  const auto size = checked_gainmap_samples(image->w, image->h, 3u);
+  if (fp32) decoded.linear.resize(size);
+  else decoded.rgb.resize(size);
   const auto* pixels = static_cast<const uint16_t*>(image->planes[UHDR_PLANE_PACKED]);
   const uint32_t worker_count = std::min<uint32_t>(codec_worker_count(), image->h);
   std::atomic<uint32_t> next_row{0};
@@ -1523,7 +1529,8 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
                 hdrbridge::detail::kRec709ToRec2020, linear[0], linear[1], linear[2]);
           }
           for (size_t channel = 0; channel < 3; ++channel) {
-            decoded.rgb[pixel * 3u + channel] =
+            if (fp32) decoded.linear[pixel * 3u + channel] = finite_float(rec2020[channel]);
+            else decoded.rgb[pixel * 3u + channel] =
                 static_cast<uint16_t>(std::llround(forward_pq(
                     std::clamp(rec2020[channel], 0.0, 10000.0)) * 65535.0));
           }
@@ -1543,7 +1550,9 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
   decoded.timings.color_conversion_ms = decoded.timings.gain_map_ms;
 
   const auto orientation_start = Clock::now();
-  const auto transformed = orientation::normalize_rgb16(
+  const auto transformed = fp32
+      ? orientation::normalize_rgb_float(decoded.linear, image->w, image->h, info.original_orientation)
+      : orientation::normalize_rgb16(
       decoded.rgb, image->w, image->h, info.original_orientation);
   info.width = transformed.width;
   info.height = transformed.height;

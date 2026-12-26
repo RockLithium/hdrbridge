@@ -12,7 +12,7 @@ cmake --preset windows-release
 cmake --build --preset windows-release
 ```
 
-The GUI is `build-vs\bin\Release\hdrbridge.exe`. The CLI and test executables are developer targets; they are excluded from the Windows distribution.
+The GUI is `build-vs\bin\Release\hdrbridge.exe` and the CLI is `build-vs\bin\Release\hdrbridge-cli.exe`. Test executables are excluded from the Windows distribution.
 
 To create a portable package:
 
@@ -20,7 +20,7 @@ To create a portable package:
 .\scripts\package-windows.ps1
 ```
 
-The archive contains the GUI, runtime DLLs, resources and license texts.
+The archive contains `hdrbridge.exe`, `hdrbridge-cli.exe`, `CLI.md`, shared runtime DLLs, assets and license texts.
 
 ## Android
 
@@ -42,7 +42,7 @@ Web build commands and module configuration are in [web/README.md](../web/README
 
 ## Tests
 
-Windows CTest covers transfer math, orientation, naming, caching, output transactions, format round trips, Photo Frame rendering, preview tiling/mipmap resampling and metadata. Fixtures for these tests are generated at runtime.
+Windows CTest covers transfer math, orientation, naming, caching, output transactions, format and CLI round trips, Photo Frame rendering, preview tiling/mipmap resampling and metadata. Most test fixtures are generated at runtime.
 
 ```powershell
 ctest --test-dir build-vs -C Release --output-on-failure

@@ -10,21 +10,21 @@ An SDR JPEG base plus ISO gain map. The target peak is estimated automatically f
 
 RGB16 (or RGBA16 with alpha) with Rec.2020/PQ by default, optional Display P3/PQ, Rec.2020/HLG or Display P3/HLG. PQ PNG writes cICP `9/16/0/1` and the production `Rec.2100 PQ` ICC; Display P3/PQ uses the corresponding primaries. HLG writes cICP `9/18/0/1` or `12/18/0/1` without a PQ ICC. PNG Deflate is lossless for the target RGB16/RGBA16 buffer.
 
-## Direct HDR TIFF
+## HDR AVIF
 
-RGB16 PQ with Rec.2020 or Display P3, Deflate compression and normalized metadata. Its HDR-aware ICC carries CICP `9/16/0/1` for Rec.2020/PQ or `12/16/0/1` for Display P3/PQ. The image is stored in an application-compatible large-strip layout. Deflate without prediction is the default and is lossless for the target RGB16 buffer; uncompressed output is optional.
+10-bit 4:4:4 PQ or HLG using AV1, with Rec.2020 by default and optional Display P3. PQ is the default. This is a compact lossy HDR output. ISO gain-map AVIF is an alternate representation with Display P3 (default) or Rec.2020 SDR bases. It uses a true RGB gain map only and defaults to full resolution.
 
 ## JPEG XL
 
 RGB16 PQ or HLG. Both transfers support Rec.2020 and Display P3. Native structured color encoding is used. Lossless mode is verified against the RGB16 encoder input, while quality modes permit lossy JXL compression. ISO gain-map output is also available with Display P3 (default) or Rec.2020 SDR bases. Gain-map JPEG XL uses a true RGB map only and defaults to full resolution; mono output is intentionally unavailable.
 
+## Direct HDR TIFF
+
+RGB16 PQ with Rec.2020 or Display P3, Deflate compression and normalized metadata. Its HDR-aware ICC carries CICP `9/16/0/1` for Rec.2020/PQ or `12/16/0/1` for Display P3/PQ. The image is stored in an application-compatible large-strip layout. Deflate without prediction is the default and is lossless for the target RGB16 buffer; uncompressed output is optional.
+
 ## FP16 scRGB JPEG XR
 
 Linear scRGB FP16, encoded through Windows WIC on Windows (or jxrlib on Web and Android), with 1.0 representing 80 nits. It does not expose PQ/HLG or gamut selectors. On Windows, lossless mode is verified against the FP16 encoder representation.
-
-## HDR AVIF
-
-10-bit 4:4:4 PQ or HLG using AV1, with Rec.2020 by default and optional Display P3. PQ is the default. This is a compact lossy HDR output. ISO gain-map AVIF is an alternate representation with Display P3 (default) or Rec.2020 SDR bases. It uses a true RGB gain map only and defaults to full resolution.
 
 ## Gain Map extraction
 

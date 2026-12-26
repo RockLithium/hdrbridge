@@ -23,6 +23,12 @@ enum AdjustmentInput {
   }
 
   String format(double value) {
+    if (value >= 1e6) {
+      String s = String.format(Locale.ROOT, "%.2E", value);
+      int exponent = s.indexOf('E');
+      if (exponent < 0) return s;
+      return new BigDecimal(s.substring(0, exponent)).stripTrailingZeros().toPlainString() + s.substring(exponent);
+    }
     if (this == NITS && value > 0 && value < 1) return String.format(Locale.ROOT, "%.3g", value);
     return String.format(Locale.ROOT, decimal ? "%.2f" : "%.0f", value);
   }

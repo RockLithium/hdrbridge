@@ -17,7 +17,7 @@ Verification decode_tiff(const std::filesystem::path& path,
 SourceInfo inspect_tiff_metadata(const std::filesystem::path& path,
                                  std::vector<uint8_t>* exif = nullptr);
 
-DecodedImage decode_tiff_input(const std::filesystem::path& path);
+DecodedImage decode_tiff_input(const std::filesystem::path& path, DecodeOptions options = {});
 
 void verify_gainmap_tiff(const std::filesystem::path& path,
                         const gainmap::GainMapRaster& raster, size_t channels);

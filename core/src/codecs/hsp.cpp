@@ -1056,12 +1056,12 @@ SourceInfo inspect_hsp_input(const std::filesystem::path& path) {
 
 DecodedImage decode_hsp_input(const std::filesystem::path& path,
                               const ProgressCallback& progress,
-                              std::atomic_bool* cancel) {
+                              std::atomic_bool* cancel, DecodeOptions decode) {
   check_cancel(cancel);
   report(progress, 3, "Reading Panasonic HSP container");
   auto pkg = build_hsp_heif_package(read_file(path));
   check_cancel(cancel);
-  auto decoded = decode_direct_hdr_bytes(path, std::move(pkg.heif), progress, cancel);
+  auto decoded = decode_direct_hdr_bytes(path, std::move(pkg.heif), progress, cancel, decode);
   apply_hsp_source_info(decoded.info, pkg);
   return decoded;
 }

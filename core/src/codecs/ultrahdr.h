@@ -17,8 +17,8 @@ std::vector<uint16_t> build_ultrahdr_sdr_base_srgb16(
 
 std::vector<uint8_t> encode_ultrahdr_with_base(
     const DecodedImage& hdr_canonical,
-    const std::vector<uint16_t>& hdr_target_pq16,
-    const std::vector<uint16_t>& sdr_base_srgb16,
+    std::vector<uint16_t> converted_hdr,
+    std::vector<uint16_t> sdr_base_srgb16,
     const std::string& sdr_gamut,
     const ConversionOptions& options,
     const HdrStats& stats);

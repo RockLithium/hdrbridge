@@ -1,6 +1,9 @@
 #include "hdrbridge_core.h"
+#include "finite_float.h"
 #include "color/luminance_mapping.h"
 #include "color/gamut.h"
+#include "color/input_transform.h"
+#include "image/hdr_stats.h"
 #include "color/pq.h"
 #include <algorithm>
 #include <array>
@@ -17,6 +20,63 @@ static void require(bool ok, const char* message) {
 
 int main() try {
   {
+    std::array<InputColor, 3> draft{{{}, {InputGamut::rec2020, InputTransfer::hlg},
+                                    {InputGamut::rec709, InputTransfer::hlg}}};
+    auto selection = InputSelection::read(draft);
+    require(!selection.transfer && !selection.gamut, "mixed nonpreset selection");
+    selection.gamut = InputGamut::p3_d65;
+    require(selection.update(draft[0]).transfer == InputTransfer::automatic &&
+            selection.update(draft[2]).transfer == InputTransfer::hlg, "preserve mixed transfers");
+    require(input_color_name(draft[2]) == "sRGB / Rec.709 / HLG", "custom input pair");
+    for (const auto& preset : input_presets) {
+      require(input_preset(preset.color) == &preset, "ambiguous preset");
+      if (preset.color == InputColor{}) continue;
+      const detail::InputTransform decode(preset.color);
+      const auto white = decode({1,1,1});
+      const double reference = preset.color.transfer == InputTransfer::st2084 ? 10000 :
+          preset.color.transfer == InputTransfer::hlg ? 1000 :
+          preset.color.transfer == InputTransfer::linear80 ? 80 : 203;
+      for (double c : white) require(std::abs(c - reference) < .001, "input white adaptation");
+    }
+    const detail::InputTransform p3({InputGamut::p3_d65, InputTransfer::srgb});
+    require(p3({1,0,0})[2] < 0, "keep signed P3 residual before storage");
+  }
+  {
+    const float limit = std::numeric_limits<float>::max();
+    const detail::InputTransform hlg({InputGamut::rec2020, InputTransfer::hlg});
+    const detail::InputTransform pq({InputGamut::rec2020, InputTransfer::st2084});
+    require(finite_float(hlg({14,14,14})[0]) == limit &&
+            finite_float(pq({2,-2,0})[1]) == -limit && finite_float(NAN) == 0, "extended transfer overflow");
+    std::vector<float> highlights(3, limit);
+    detail::LuminanceParams lift;
+    lift.mode = "mult";
+    lift.multiplier = 50;
+    require(!detail::apply_linear_luminance_mapping(highlights, lift, limit) &&
+            detail::resolve_target_peak_nits(lift, limit / 2, true) == limit,
+            "multiplier must stop at the FP32 ceiling");
+    require(detail::measure_linear_luminance(highlights, {}).reference() == limit, "saturated FP32 reference");
+  }
+  {
+    std::vector<float> rgb{12000,12000,12000, -5,-2,0};
+    const auto stats = detail::measure_linear_luminance(rgb, {});
+    detail::LuminanceParams params;
+    params.mode = "mult";
+    require(stats.reference() == 12000 && !detail::apply_linear_luminance_mapping(rgb, params, stats.reference()),
+            "linear identity must preserve superwhite");
+    params.multiplier = 2;
+    require(detail::apply_linear_luminance_mapping(rgb, params, stats.reference()) &&
+            rgb[0] == 24000 && rgb[3] == -5 && rgb[4] == -2, "extended PQ and nonpositive Y");
+    detail::DecodedImage image;
+    image.info.width = 2;
+    image.info.height = 1;
+    image.linear = rgb;
+    require(detail::measure_hdr(image).p9999_nits == 24000, "linear percentile clipped to PQ ceiling");
+    rgb = {8000,-1,0};
+    params.color_boost = 1;
+    detail::apply_linear_luminance_mapping(rgb, params, .2627 * 8000 - .678);
+    require(rgb[0] == 16000 && rgb[1] == -2 && rgb[2] == 0, "ICtCp must retain out-of-range residuals");
+  }
+  {
     const auto luma = [](const std::array<double, 3>& c) {
       return .2627 * c[0] + .6780 * c[1] + .0593 * c[2];
     };
@@ -26,6 +86,9 @@ int main() try {
     const auto clipped = map_preview_rgb(orange, ref, 2 * ref, .5, 0);
     require(clipped[0] == 10000 && std::abs(clipped[1] - 6000) < 1e-6 &&
             std::abs(clipped[2] - 3000) < 1e-6, "overexposure must clip channels independently");
+    const auto over = map_preview_rgb(orange, ref / 2, 10000, .5, 0);
+    require(over[0] == 10000 && over[1] == 10000 && over[2] > 7000,
+            "super-peak brightness must scale RGB before channel clipping");
     const auto red = map_preview_rgb({1000,0,0}, 1000, 2000, .5, 1);
     const auto plain = map_preview_rgb({1000,0,0}, 1000, 2000, .5, 0);
     require(std::abs(red[0] - plain[0]) < 1e-6 && red[1] == 0 && red[2] == 0,

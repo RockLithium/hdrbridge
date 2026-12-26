@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace hdrbridge::transfer {
 namespace {
@@ -61,18 +62,25 @@ double extended_pq_to_nits(double encoded) {
   constexpr double c2 = 2413.0 / 128.0;
   constexpr double c3 = 2392.0 / 128.0;
   const double p = std::pow(std::abs(encoded), 1.0 / m2);
-  const double nits = std::pow(std::max(p - c1, 0.0) / std::max(c2 - c3 * p, 1e-12),
+  const double denominator = c2 - c3 * p;
+  if (denominator <= 0.0)
+    return std::copysign(std::numeric_limits<double>::infinity(), encoded);
+  const double nits = std::pow(std::max(p - c1, 0.0) / denominator,
                                1.0 / m1) * 10000.0;
   return std::copysign(nits, encoded);
 }
 
 double nits_to_pq(double nits) {
+  return extended_nits_to_pq(std::clamp(nits, 0.0, 10000.0));
+}
+
+double extended_nits_to_pq(double nits) {
   constexpr double m1 = 2610.0 / 16384.0;
   constexpr double m2 = 2523.0 / 32.0;
   constexpr double c1 = 3424.0 / 4096.0;
   constexpr double c2 = 2413.0 / 128.0;
   constexpr double c3 = 2392.0 / 128.0;
-  const double y = std::pow(std::clamp(nits / 10000.0, 0.0, 1.0), m1);
+  const double y = std::pow(std::max(nits / 10000.0, 0.0), m1);
   return std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
 }
 

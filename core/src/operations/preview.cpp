@@ -1,4 +1,6 @@
 #include "canonical/cache.h"
+#include "infrastructure/pixel_workers.h"
+#include "infrastructure/progress.h"
 #include "image/alpha.h"
 #include "image/resize.h"
 #include "color/luminance_mapping.h"
@@ -17,21 +19,21 @@ using namespace detail;
 PreviewImage decode_preview(const std::filesystem::path& input,
                             uint32_t max_dimension,
                             ProgressCallback progress,
-                            std::atomic_bool* cancel) {
+                            std::atomic_bool* cancel, DecodeOptions decode) {
   if (max_dimension == 0) throw std::runtime_error("preview dimensions must be non-zero");
   TimingDiagnostics timings;
-  const auto decoded = decode_input(input, progress, cancel, timings);
-  const bool is_sdr = decoded->info.asset_kind != "direct-hdr" &&
-                      decoded->info.asset_kind != "gain-map-hdr";
+  const auto decoded = decode_input(input, progress, cancel, timings, decode);
+  const bool is_sdr = decoded->is_sdr();
 #if !defined(_WIN32) && !defined(__ANDROID__)
   if (is_sdr) {
     throw std::runtime_error("No HDR data");
   }
 #endif
-  if (decoded->rgb.empty()) {
+  if (!decoded->has_pixels()) {
     throw std::runtime_error("Input image could not be decoded for preview");
   }
   PreviewImage result;
+  result.linear_fp32 = !decoded->linear.empty();
   result.info = decoded->info;
   result.is_sdr = is_sdr;
   result.timings = timings;
@@ -40,8 +42,18 @@ PreviewImage decode_preview(const std::filesystem::path& input,
                                   max_dimension / static_cast<double>(decoded->info.height));
     result.info.width = std::max(1u, static_cast<uint32_t>(std::lround(decoded->info.width * scale)));
     result.info.height = std::max(1u, static_cast<uint32_t>(std::lround(decoded->info.height * scale)));
-    result.rgba_fp16 = resize_preview_scrgb(*decoded, result.info.width, result.info.height,
-                                            max_dimension, progress, cancel);
+    resize_preview(*decoded, result, max_dimension, progress, cancel);
+  } else if (result.linear_fp32) {
+    const size_t pixels = decoded->linear.size() / 3;
+    result.rgba_fp32.resize(pixels * 4);
+    parallel_pixel_blocks(pixels, [&](size_t begin, size_t end) {
+      check_cancel(cancel);
+      for (size_t i = begin; i < end; ++i) {
+        for (int c = 0; c < 3; ++c)
+          result.rgba_fp32[4*i+c] = decoded->linear[3*i+c] / 128.f;
+        result.rgba_fp32[4*i+3] = decoded->alpha.empty() ? 1.f : decoded->alpha[i] / 65535.f;
+      }
+    });
   } else {
     // pq2020_to_scrgb_half already writes straight RGB + exact straight FP16 alpha
     // via detail::float_to_half so preview shaders apply nonlinear luminance mapping
@@ -54,7 +66,8 @@ PreviewImage decode_preview(const std::filesystem::path& input,
   if (is_sdr) {
     result.peak_p9995_nits = result.reference_nits = kBt2408WhiteNits;
   } else {
-    const auto stats = measure_hdr_luminance(*decoded, cancel);
+    const auto stats = decoded->linear.empty() ? measure_hdr_luminance(*decoded, cancel)
+        : measure_linear_luminance(decoded->linear, decoded->alpha, cancel);
     result.peak_p9995_nits = stats.p9995;
     result.reference_nits = stats.reference();
   }

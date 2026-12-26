@@ -21,7 +21,7 @@ Verification decode_png(const std::vector<uint8_t>& bytes,
                         bool expect_icc_only = false,
                         const std::vector<uint16_t>* expected_alpha = nullptr);
 
-DecodedImage decode_png_input(const std::filesystem::path& path);
+DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options = {});
 
 void verify_gainmap_png(const std::vector<uint8_t>& actual,
                         const gainmap::GainMapRaster& raster, size_t channels);

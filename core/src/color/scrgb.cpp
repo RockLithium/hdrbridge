@@ -15,12 +15,15 @@ std::vector<uint16_t> pq2020_to_scrgb_half(const DecodedImage& decoded,
   std::vector<uint16_t> rgba(pixels * 4u);
   report(progress, 44, "Transforming Rec.2020/PQ to linear FP16 scRGB");
   const auto& lut = pq_nits_lut();
+  const auto sample_nits = [&](size_t i) -> double {
+    return decoded.linear.empty() ? lut[decoded.rgb[i]] : static_cast<double>(decoded.linear[i]);
+  };
   parallel_pixel_blocks(pixels, [&](size_t begin, size_t end) {
     check_cancel(cancel);
     for (size_t p = begin; p < end; ++p) {
-      const double r = lut[decoded.rgb[p * 3u]] / 80.0;
-      const double g = lut[decoded.rgb[p * 3u + 1u]] / 80.0;
-      const double b = lut[decoded.rgb[p * 3u + 2u]] / 80.0;
+      const double r = sample_nits(p * 3u) / 80.0;
+      const double g = sample_nits(p * 3u + 1u) / 80.0;
+      const double b = sample_nits(p * 3u + 2u) / 80.0;
       const auto scrgb = apply_gamut_matrix(kRec2020ToRec709, r, g, b);
       const float sr = static_cast<float>(std::clamp(scrgb[0], -65504.0, 65504.0));
       const float sg = static_cast<float>(std::clamp(scrgb[1], -65504.0, 65504.0));

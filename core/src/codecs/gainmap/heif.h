@@ -10,7 +10,7 @@ GainMapAuxiliaryProbe probe_heif_gainmap(const std::filesystem::path& path);
 SourceInfo inspect_heif_gainmap(const std::filesystem::path& path);
 ReconstructedHdr reconstruct_heif_gainmap(
     const std::filesystem::path& path,
-    std::atomic_bool* cancel = nullptr);
+    std::atomic_bool* cancel = nullptr, bool fp32 = false);
 GainMapRaster extract_heif_gainmap(const std::filesystem::path& path,
                                    std::atomic_bool* cancel, bool decode_pixels = true);
 

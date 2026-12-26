@@ -1,6 +1,8 @@
 #pragma once
 
 #include "hdrbridge_core.h"
+#include "finite_float.h"
+#include <format>
 #include "hdr_preview_tiles.h"
 #include "lucide_icons.h"
 #include "ui_language.h"
@@ -31,6 +33,26 @@
 
 namespace hdrbridge::desktop {
 
+inline void theme_combo_list(HWND combo, bool dark) {
+  COMBOBOXINFO info{sizeof(info)};
+  if (GetComboBoxInfo(combo, &info) && info.hwndList)
+    SetWindowTheme(info.hwndList, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+}
+
+inline std::wstring brightness_text(double value, bool decimal = false) {
+  if (std::abs(value) >= 1e6 && std::isfinite(value)) {
+    auto s = std::format(L"{:.2E}", value);
+    const auto exponent = s.find(L'E');
+    auto end = exponent;
+    while (s[end - 1] == L'0') --end;
+    if (s[end - 1] == L'.') --end;
+    return s.erase(end, exponent - end);
+  }
+  if (decimal) return std::format(L"{:.2f}", value);
+  if (value > 0 && value < 1) return std::format(L"{:.3g}", value);
+  return std::format(L"{:.0f}", value);
+}
+
 // Paint each border pixel once to keep translucent edges and corners equally opaque.
 inline void draw_plot_border(Gdiplus::Graphics& g, int w, int h, Gdiplus::Color color) {
   if (w < 2 || h < 2) return;
@@ -46,8 +68,8 @@ inline void draw_plot_border(Gdiplus::Graphics& g, int w, int h, Gdiplus::Color 
   g.SetSmoothingMode(smoothing);
 }
 
-inline double ep_nits_to_pq(double nits) {
-  const double y = std::clamp(nits / 10000.0, 0.0, 1.0);
+inline double ep_nits_to_pq(double nits, bool extended = false) {
+  const double y = extended ? std::max(0.0, nits / 10000.0) : std::clamp(nits / 10000.0, 0.0, 1.0);
   const double ym = std::pow(y, 2610.0 / 16384.0);
   return std::pow((3424.0 / 4096.0 + (2413.0 / 4096.0 * 32.0) * ym) /
                       (1.0 + (2392.0 / 4096.0 * 32.0) * ym),
@@ -60,7 +82,7 @@ inline double ep_schlick_bias(double u, double b) {
 }
 inline double ep_map_pq(double x, double P, double T, double b) {
   if (T == P) return x;
-  if (T > P) return std::min(x + (T - P) * ep_schlick_bias(std::clamp(x / P, 0.0, 1.0), b), 1.0);
+  if (T > P) return x + (T - P) * ep_schlick_bias(std::clamp(x / P, 0.0, 1.0), b);
   if (x <= P) {
     const double bc = std::clamp(b, 0.005, 0.995);
     const double k = 1.0 / bc - 2.0;
@@ -285,6 +307,7 @@ class EditWorkbench {
     for (auto* st : {&st_nits_, &st_mult_, &st_bias_, &st_color_}) { st->dark = dark; st->bg = bg; }
     if (zoom_combo_) {
       SetWindowTheme(zoom_combo_, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+      theme_combo_list(zoom_combo_, dark);
       InvalidateRect(zoom_combo_, nullptr, TRUE);
     }
     if (zoom_edit_) {
@@ -359,6 +382,7 @@ class EditWorkbench {
   void set_image(const hdrbridge::PreviewImage& img,
                  std::vector<hdrbridge::preview::MipLevel> mips = {}) {
     finish_value_edit(false);
+    fp32_ = img.linear_fp32;
     img_w_ = img.width;
     img_h_ = img.height;
     reference_nits_ = img.reference_nits;
@@ -372,8 +396,12 @@ class EditWorkbench {
     cap_srv_.Reset();
     hist_dirty_ = true;
     fit_ = true; zoom_ = 1.0f; pan_x_ = pan_y_ = 0.0f;
-    compute_source_histogram(img.rgba_fp16, img.width, img.height);
-    upload_texture(img.rgba_fp16, img.width, img.height, mips);
+    auto upload = [&](const auto& pixels) {
+      compute_source_histogram(pixels, img.width, img.height);
+      upload_texture(pixels, img.width, img.height, mips);
+    };
+    if (fp32_) upload(img.rgba_fp32);
+    else upload(img.rgba_fp16);
     if (frame_on_) { ensure_frame_overlay(); rebuild_frame_bg(); }
     sync_controls();
     sync_zoom_combo();
@@ -451,7 +479,7 @@ class EditWorkbench {
     const double ref = ref_peak();
     if (ref <= 0.0) return 0.0;
     if (mode_ == "nits") return std::clamp(target_nits_, 0.0, 10000.0);
-    if (mode_ == "mult") return std::clamp(ref * mult_, 0.0, 10000.0);
+    if (mode_ == "mult") return fp32_ ? std::min(ref * mult_, double(std::numeric_limits<float>::max())) : std::clamp(ref * mult_, 0.0, 10000.0);
     return ref;
   }
 
@@ -654,24 +682,21 @@ class EditWorkbench {
     update_sl(sl_bias_, st_bias_, b_val);
     update_sl(sl_color_, st_color_, c_val);
     wchar_t buf[160]{};
-    const auto nit_text = [](double value) {
-      wchar_t text[32]{};
-      swprintf_s(text, value > 0.0 && value < 1.0 ? L"%.3g" : L"%.0f", value);
-      return std::wstring(text);
-    };
     const auto source = is_sdr_ ? L"SDR" : sparse_highlights_ ? L"Max" : L"P99.95";
-    swprintf_s(buf, L"%s %s → %s nit (%.2f×)", source, nit_text(ref).c_str(), nit_text(tgt).c_str(), m);
+    const auto ratio = brightness_text(m, true);
+    const auto target = brightness_text(tgt);
+    const auto summary = std::format(L"{} {} → {} nit ({}×)", source, brightness_text(ref), target, ratio);
     const bool extraction_label = img_w_ && extracting_;
     const HFONT top_font = extraction_label ? label_font_ : font_;
     if (top_font && SendMessageW(readout_top_, WM_GETFONT, 0, 0) != reinterpret_cast<LRESULT>(top_font))
       SendMessageW(readout_top_, WM_SETFONT, reinterpret_cast<WPARAM>(top_font), TRUE);
     set_text_if_changed(readout_top_, !img_w_ ? L"" : extracting_
-        ? i18n::render(HB_UI("Extract Gain Map")).c_str() : buf);
-    std::wstring nt = nit_text(tgt) + L" nit";
+        ? i18n::render(HB_UI("Extract Gain Map")).c_str() : summary.c_str());
+    std::wstring nt = target + L" nit";
     if (tgt > st_nits_.max_v) nt += L"↑";
     set_text_if_changed(readout_nits_, nt.c_str());
-    swprintf_s(buf, L"%.2f×%s", m, m > st_mult_.max_v ? L"↑" : L"");
-    set_text_if_changed(readout_mult_, buf);
+    const auto multiplier = ratio + (m > st_mult_.max_v ? L"×↑" : L"×");
+    set_text_if_changed(readout_mult_, multiplier.c_str());
     swprintf_s(buf, L"%.2f", bias_);
     set_text_if_changed(readout_bias_, buf);
     swprintf_s(buf, L"%d%%", static_cast<int>(std::llround(color_boost_ * 100.0)));
@@ -760,18 +785,20 @@ class EditWorkbench {
       SamplerState smp0 : register(s0);
       cbuffer CB : register(b0) { float4 map0; float4 map1; float4 rect; float4 fbox; float4 fprm; float4 hrect; float4 uv0; float4 uv1; float4 lod; };
       float nits_to_pq(float nits) {
-        float y = clamp(nits / 10000.0, 0.0, 1.0);
+        float y = lod.w > 0.5 ? max(nits / 10000.0, 0.0) : saturate(nits / 10000.0);
         if (y <= 0.0) return 0.0;
         float ym = pow(y, 0.1593017578125);
         return pow((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym), 78.84375);
       }
       float pq_to_nits(float pq) {
-        float p = clamp(pq, 0.0, 1.0);
+        float p = max(pq, 0.0);
         if (p <= 0.0) return 0.0;
         float pm = pow(p, 1.0 / 78.84375);
         float num = max(pm - 0.8359375, 0.0);
         if (num <= 0.0) return 0.0;
-        return pow(num / max(18.8515625 - 18.6875 * pm, 1e-6), 1.0 / 0.1593017578125) * 10000.0;
+        float den = 18.8515625 - 18.6875 * pm;
+        if (den <= 0.0) return 3.4028234e38;
+        return min(pow(max(num / den, 0.0), 1.0 / 0.1593017578125) * 10000.0, 3.4028234e38);
       }
       float3 to20(float3 c) {
         return float3(dot(c,float3(0.627403896,0.329283038,0.043313066)),
@@ -802,29 +829,33 @@ class EditWorkbench {
                       dot(lms,float3(-0.79132956,1.98360045,-0.19227090)),
                       dot(lms,float3(-0.02594990,-0.09891371,1.12486361)));
       }
-      float3 map_sc(float3 sc) {
+      float3 map_sc(float3 sampleRGB) {
+        float3 sc = lod.w > 0.5 ? clamp(to709(sampleRGB) * 1.6, -65504.0, 65504.0) : sampleRGB;
         // Wide-gamut colors can have negative scRGB components.
         if (map1.x > 0.5) return sc;
         float p_n = map0.x, t_n = map0.y;
         float bias = clamp(map0.z, 0.005, 0.995), boost = max(map0.w, 0.0);
         if (p_n <= 0.0 || t_n == p_n) return sc;
-        float3 c20 = max(to20(sc) * 80.0, 0.0);
+        float3 c20 = lod.w > 0.5 ? clamp(sampleRGB * 128.0, -3.4028234e38, 3.4028234e38) : to20(sc) * 80.0;
+        if (lod.w < 0.5) c20 = max(c20, 0.0);
         float y = dot(c20, float3(0.2627, 0.6780, 0.0593));
-        if (y <= 0.0) return float3(0,0,0);
+        if (y <= 0.0) return lod.w > 0.5 ? sc : float3(0,0,0);
         float y_out = y, dp = 0.0;
         {
           float P = nits_to_pq(p_n), T = nits_to_pq(t_n), x = nits_to_pq(y), y_pq = x;
           if (t_n > p_n) {
             float u = clamp(x / P, 0.0, 1.0);
-            y_pq = min(x + (T - P) * (u / (((1.0/bias)-2.0)*(1.0-u)+1.0)), 1.0);
+            y_pq = x + (T - P) * (u / (((1.0/bias)-2.0)*(1.0-u)+1.0));
           } else if (x <= P) {
             float k = 1.0/bias - 2.0, A = T*k, Q = P + (T+x)*k, C = x*(k+1.0);
             float u = (2.0*C) / max(Q + sqrt(max(Q*Q - 4.0*A*C, 0.0)), 1e-6);
             y_pq = T * clamp(u, 0.0, 1.0);
-          } else y_pq = clamp(x - (P - T), 0.0, 1.0);
+          } else y_pq = max(x - (P - T), 0.0);
           dp = y_pq - x; y_out = pq_to_nits(y_pq);
         }
-        float3 m = clamp(c20 * (y_out / y), 0.0, 10000.0);
+        float3 original = clamp(c20 * min(y_out / y, 3.4028234e38), -3.4028234e38, 3.4028234e38);
+        float3 bounded = clamp(original, 0.0, 10000.0);
+        float3 m = bounded;
         if (boost > 0.0 && dp > 0.0) {
           float3 ic = to_ictcp(m); float g = 1.0 + boost * 4.0 * dp; ic.yz *= g;
           float3 er = max(from_ictcp(ic), 0.0);
@@ -832,7 +863,10 @@ class EditWorkbench {
           float ey = dot(er, weights);
           if (ey > 0.0) m = min(er * (dot(m, weights) / ey), 10000.0);
         }
-        return to709(m) / 80.0;
+        if (lod.w < 0.5) return to709(m) / 80.0;
+        float3 rgb = original + (m - bounded);
+        float3 display = any(abs(rgb) > 1e38) ? to709(rgb / 80.0) : to709(rgb) / 80.0;
+        return clamp(display, -65504.0, 65504.0);
       }
       float rounded_sdf(float2 p, float2 half_sz, float r) {
         float2 q = abs(p) - (half_sz - r);
@@ -916,7 +950,7 @@ class EditWorkbench {
         float d = rounded_sdf(p, half_sz, rad);
         float shadow = 0.40 * exp(-max(d, 0.0) * max(d, 0.0) / (2.0 * sig * sig));
         bg *= (1.0 - shadow);
-        return float4(bg, 1.0);
+        return float4(clamp(bg, -65504.0, 65504.0), 1.0);
       })";
     Microsoft::WRL::ComPtr<ID3DBlob> vsb, psb, eb;
     if (FAILED(D3DCompile(kVS, std::strlen(kVS), "vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsb, &eb))) return;
@@ -951,7 +985,8 @@ class EditWorkbench {
     if (SUCCEEDED(sc_->GetBuffer(0, IID_PPV_ARGS(&bb)))) dev_->CreateRenderTargetView(bb.Get(), nullptr, &rtv_);
   }
 
-  bool upload_level_tiles(uint32_t w, uint32_t h, const std::vector<uint16_t>& rgba, MipTexLevel& out) {
+  template<class T>
+  bool upload_level_tiles(uint32_t w, uint32_t h, const std::vector<T>& rgba, MipTexLevel& out) {
     constexpr uint32_t kMaxTex = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     out.width = w; out.height = h;
     out.cols = hdrbridge::preview::split_texture_axis(w, kMaxTex);
@@ -963,10 +998,11 @@ class EditWorkbench {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = x.sample_length; td.Height = y.sample_length;
         td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+        td.Format = fp32_ ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        const uint16_t* ptr = rgba.data() + (static_cast<size_t>(y.sample_offset) * w + x.sample_offset) * 4u;
-        D3D11_SUBRESOURCE_DATA init{ptr, w * 8u, 0};
+        const T* ptr = rgba.data() + (static_cast<size_t>(y.sample_offset) * w + x.sample_offset) * 4u;
+        D3D11_SUBRESOURCE_DATA init{ptr, UINT(w * 4u * sizeof(T)), 0};
         Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
         if (FAILED(dev_->CreateTexture2D(&td, &init, &tex)) ||
             FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &tt.srv))) {
@@ -978,7 +1014,8 @@ class EditWorkbench {
     return true;
   }
 
-  void upload_texture(const std::vector<uint16_t>& rgba, uint32_t w, uint32_t h,
+  template<class T>
+  void upload_texture(const std::vector<T>& rgba, uint32_t w, uint32_t h,
                       std::vector<hdrbridge::preview::MipLevel>& mips) {
     srv_.Reset(); levels_.clear(); level_extents_.clear();
     upload_error_.clear();
@@ -997,9 +1034,9 @@ class EditWorkbench {
     levels_.push_back(std::move(base));
     level_extents_.push_back({w, h});
     // Use background-generated mip levels; do not block the UI thread building them.
-    for (const auto& m : mips) {
+    for (auto& m : mips) {
       MipTexLevel lvl;
-      if (!upload_level_tiles(m.width, m.height, m.rgba_fp16, lvl)) break;
+      if (!upload_level_tiles(m.width, m.height, m.pixels<T>(), lvl)) break;
       if (!srv_ && lvl.textures.size() == 1) srv_ = lvl.textures[0].srv;
       level_extents_.push_back({m.width, m.height});
       levels_.push_back(std::move(lvl));
@@ -1108,7 +1145,7 @@ class EditWorkbench {
       if (SUCCEEDED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
         auto* cb = static_cast<ShaderCB*>(ms.pData);
         cb->map0[0] = static_cast<float>(ref_peak());
-        cb->map0[1] = static_cast<float>(eff_target());
+        cb->map0[1] = finite_float(eff_target());
         cb->map0[2] = static_cast<float>(bias_);
         cb->map0[3] = bypass_color_ ? 0.0f : static_cast<float>(color_boost_);
         cb->map1[0] = (bypass_lift_ || mode_ == "identity") ? 1.0f : 0.0f;
@@ -1143,7 +1180,7 @@ class EditWorkbench {
         }
         cb->uv0[0] = cb->uv0[1] = 1.0f; cb->uv0[2] = cb->uv0[3] = 0.0f;
         cb->uv1[0] = cb->uv1[1] = 1.0f; cb->uv1[2] = cb->uv1[3] = 0.0f;
-        cb->lod[0] = cb->lod[1] = cb->lod[2] = cb->lod[3] = 0.0f;
+        cb->lod[0] = cb->lod[1] = cb->lod[2] = 0.0f; cb->lod[3] = fp32_ ? 1.0f : 0.0f;
         ctx_->Unmap(cb_.Get(), 0);
       }
       ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1206,7 +1243,7 @@ class EditWorkbench {
             if (SUCCEEDED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms2))) {
               auto* cb = static_cast<ShaderCB*>(ms2.pData);
               cb->map0[0] = static_cast<float>(ref_peak());
-              cb->map0[1] = static_cast<float>(eff_target());
+              cb->map0[1] = finite_float(eff_target());
               cb->map0[2] = static_cast<float>(bias_);
               cb->map0[3] = bypass_color_ ? 0.0f : static_cast<float>(color_boost_);
               cb->map1[0] = (bypass_lift_ || mode_ == "identity") ? 1.0f : 0.0f;
@@ -1230,7 +1267,7 @@ class EditWorkbench {
               cb->uv1[1] = tvp.Height / sh1;
               cb->uv1[2] = (left - (layer_dx + static_cast<float>(t1.tile.x.sample_offset) * sx1)) / sw1;
               cb->uv1[3] = (top - (layer_dy + static_cast<float>(t1.tile.y.sample_offset) * sy1)) / sh1;
-              cb->lod[0] = sel.blend; cb->lod[1] = 1.0f; cb->lod[2] = rounded_frame_fg ? 1.0f : 0.0f; cb->lod[3] = 0.0f;
+              cb->lod[0] = sel.blend; cb->lod[1] = 1.0f; cb->lod[2] = rounded_frame_fg ? 1.0f : 0.0f; cb->lod[3] = fp32_ ? 1.0f : 0.0f;
               ctx_->Unmap(cb_.Get(), 0);
             }
             ID3D11ShaderResourceView* srvs[5] = {
@@ -1389,10 +1426,12 @@ class EditWorkbench {
     constexpr float kInvHrSq = (203.0f / 10000.0f) * (203.0f / 10000.0f);
     for (size_t i = 0; i < n; ++i) {
       const auto& src = bg_src_20_[i];
-      const auto m = hdrbridge::map_preview_rgb({src[0], src[1], src[2]}, ref, bypass ? ref : tgt, bias_, boost);
+      const auto m = hdrbridge::map_preview_rgb({src[0], src[1], src[2]}, ref, bypass ? ref : tgt, bias_, boost, fp32_);
       const float r = static_cast<float>(m[0] / 203.0), g = static_cast<float>(m[1] / 203.0), b = static_cast<float>(m[2] / 203.0);
       const float mh = std::max({r, g, b});
-      const float ms = mh * (1.0f + mh * kInvHrSq) / (1.0f + mh);
+      const float ms = mh > 1e19f
+          ? mh * ((1.0f + mh * kInvHrSq) / (1.0f + mh))
+          : mh * (1.0f + mh * kInvHrSq) / (1.0f + mh);
       const float s = mh > 0.0f ? (ms / mh) * 0.8f * (203.0f / 80.0f) * static_cast<float>(src[3]) : 0.0f;
       buf[i * 3u] = r * s; buf[i * 3u + 1] = g * s; buf[i * 3u + 2] = b * s;
     }
@@ -1441,7 +1480,8 @@ class EditWorkbench {
     }
   }
 
-  void compute_source_histogram(const std::vector<uint16_t>& rgba, uint32_t w, uint32_t h) {
+  template<class T>
+  void compute_source_histogram(const std::vector<T>& rgba, uint32_t w, uint32_t h) {
     sample_20_.clear(); bg_src_20_.clear(); bg_w_ = bg_h_ = 0; has_hist_ = false;
     bg_gen_++;
     bg_cache_valid_ = false;
@@ -1452,15 +1492,22 @@ class EditWorkbench {
     bg_h_ = std::max(4, static_cast<int>(std::lround(h * s)));
     bg_src_20_.resize(static_cast<size_t>(bg_w_) * bg_h_);
     const auto sample = [&](size_t idx) -> std::array<double, 4> {
-      // The preview worker already premultiplied this texture for filtering.
-      const double a = std::clamp(double(ep_half_to_float(rgba[idx + 3])), 0.0, 1.0);
-      if (a == 0) return {};
-      const double r = ep_half_to_float(rgba[idx]) * 80.0 / a;
-      const double g = ep_half_to_float(rgba[idx + 1]) * 80.0 / a;
-      const double b = ep_half_to_float(rgba[idx + 2]) * 80.0 / a;
-      return {std::max(0.627403896 * r + 0.329283038 * g + 0.043313066 * b, 0.0),
-              std::max(0.069097289 * r + 0.919540395 * g + 0.011362316 * b, 0.0),
-              std::max(0.016391439 * r + 0.088013308 * g + 0.895595253 * b, 0.0), a};
+      if constexpr (std::is_same_v<T, float>) {
+        const double alpha = rgba[idx + 3];
+        if (alpha <= 0) return {};
+        const double scale = 128.0 / alpha;
+        return {rgba[idx]*scale, rgba[idx+1]*scale, rgba[idx+2]*scale, alpha};
+      } else {
+        const double a = std::clamp(double(ep_half_to_float(rgba[idx + 3])), 0.0, 1.0);
+        if (a == 0) return {};
+        const double r = ep_half_to_float(rgba[idx]) * 80.0 / a;
+        const double g = ep_half_to_float(rgba[idx + 1]) * 80.0 / a;
+        const double b = ep_half_to_float(rgba[idx + 2]) * 80.0 / a;
+        const auto component = [&](double v) { return fp32_ ? v : std::max(0.0, v); };
+        return {component(0.627403896 * r + 0.329283038 * g + 0.043313066 * b),
+                component(0.069097289 * r + 0.919540395 * g + 0.011362316 * b),
+                component(0.016391439 * r + 0.088013308 * g + 0.895595253 * b), a};
+      }
     };
     for (int y = 0; y < bg_h_; ++y) {
       const uint32_t sy = std::min(h - 1u, static_cast<uint32_t>((y + 0.5) * h / bg_h_));
@@ -1517,11 +1564,13 @@ class EditWorkbench {
     Gdiplus::Pen diag(dark_ ? Color(110, 190, 198, 212) : Color(110, 43, 57, 74), 1.0f);
     diag.SetDashStyle(Gdiplus::DashStyleDot);
     g.DrawLine(&diag, gx, gy + gh, gx + gw, gy);
-    const double P = ep_nits_to_pq(ref_peak()), T = ep_nits_to_pq(eff_target());
+    const double P = ep_nits_to_pq(ref_peak(), fp32_), T = ep_nits_to_pq(eff_target(), fp32_);
     Gdiplus::Pen guide(dark_ ? Color(165, 110, 180, 245) : Color(165, 22, 96, 165), 1.0f);
     guide.SetDashStyle(Gdiplus::DashStyleDash);
-    const float px = gx + static_cast<float>(P) * gw, ty = gy + gh - static_cast<float>(T) * gh;
-    g.DrawLine(&guide, px, gy, px, gy + gh); g.DrawLine(&guide, gx, ty, gx + gw, ty);
+    const float px = gx + std::min(1.f, static_cast<float>(P)) * gw;
+    const float ty = gy + gh - std::min(1.f, static_cast<float>(T)) * gh;
+    if (ref_peak() <= 10000) g.DrawLine(&guide, px, gy, px, gy + gh);
+    if (eff_target() <= 10000) g.DrawLine(&guide, gx, ty, gx + gw, ty);
     std::vector<Gdiplus::PointF> pts(129);
     for (int i = 0; i <= 128; ++i) {
       const double x = static_cast<double>(i) / 128.0;
@@ -1530,10 +1579,13 @@ class EditWorkbench {
     }
     Gdiplus::Pen cp(dark_ ? Color(255, 110, 195, 255) : Color(255, 0, 94, 160),
                     static_cast<Gdiplus::REAL>(MulDiv(2, dpi_, 96)));
+    auto clip = g.Save();
+    g.SetClip(Gdiplus::RectF(gx, gy, gw, gh));
     g.DrawLines(&cp, pts.data(), static_cast<INT>(pts.size()));
+    g.Restore(clip);
     Gdiplus::SolidBrush dot(dark_ ? Color(255, 255, 200, 175) : Color(255, 145, 45, 0));
     const float dr = static_cast<float>(MulDiv(3, dpi_, 96));
-    g.FillEllipse(&dot, px - dr, ty - dr, dr * 2, dr * 2);
+    if (ref_peak() <= 10000 && eff_target() <= 10000) g.FillEllipse(&dot, px - dr, ty - dr, dr * 2, dr * 2);
     draw_plot_border(g, rc.right - rc.left, rc.bottom - rc.top,
                      dark_ ? Color(140, 110, 120, 138) : Color(140, 115, 128, 146));
   }
@@ -1568,7 +1620,7 @@ class EditWorkbench {
       const double ref = ref_peak(), boost = bypass_color_ ? 0.0 : color_boost_;
       const bool bypass = bypass_lift_ || mode_ == "identity";
       for (const auto& c20 : sample_20_) {
-        const auto m = hdrbridge::map_preview_rgb({c20[0], c20[1], c20[2]}, ref, bypass ? ref : tgt, bias_, boost);
+        const auto m = hdrbridge::map_preview_rgb({c20[0], c20[1], c20[2]}, ref, bypass ? ref : tgt, bias_, boost, fp32_);
         for (int c = 0; c < 3; ++c) {
           const double pq = ep_nits_to_pq(m[c] * c20[3]);
           const int ob = std::clamp(static_cast<int>(pq * (kBins - 1)), 0, kBins - 1);
@@ -2337,6 +2389,7 @@ class EditWorkbench {
   int dpi_ = 96;
   bool show_hist_ = false, left_collapsed_ = false, right_collapsed_ = false, sliders_collapsed_ = false;
   bool extracting_ = false;
+  bool fp32_ = false;
   bool bypass_lift_ = false, bypass_color_ = false, frame_on_ = false, is_sdr_ = false, has_hist_ = false;
   std::wstring upload_error_, gpu_error_;
   bool fit_ = true, dragging_ = false, fullscreen_ = false;

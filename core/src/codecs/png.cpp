@@ -438,7 +438,7 @@ static void read_png_rgb_alpha16(png_structp png, DecodedImage& decoded,
   }
 }
 
-DecodedImage decode_png_input(const std::filesystem::path& path) {
+DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options) {
   const auto bytes = read_file(path);
   std::array<uint8_t, 4> cicp{};
   std::string cicp_error;
@@ -702,7 +702,7 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
     png_checked(png, [&] { png_read_end(png, info); });
     read_xmp();
     png_destroy_read_struct(&png, &info, nullptr);
-    convert_sdr_input(decoded, input_color);
+    decode_sdr_rgb(decoded, options, input_color);
     return decoded;
 #else
     // Match release behavior on non-Win/Android (Web/WASM): validate the complete
@@ -773,6 +773,19 @@ DecodedImage decode_png_input(const std::filesystem::path& path) {
   read_xmp();
   png_destroy_read_struct(&png, &info, nullptr);
   const bool narrow_range = (has_cicp && cicp[3] == 0) || (!has_cicp && !decoded.info.full_range);
+#if defined(_WIN32) || defined(__ANDROID__)
+  if (options != DecodeOptions{}) {
+    SdrColorEncoding signal;
+    signal.primaries = decoded.info.primaries;
+    signal.transfer = decoded.info.transfer;
+    signal.xy = custom_hdr_xy;
+    signal.icc = hdr_icc_bytes;
+    std::array<int, 3> depths{};
+    if (narrow_range) depths.fill(bit_depth);
+    interpret_rgb(decoded, options, signal, {}, depths);
+    return decoded;
+  }
+#endif
   if (narrow_range) {
     const auto cp = decoded.info.primaries;
     auto weights = luminance_weights_for_primaries(cp);

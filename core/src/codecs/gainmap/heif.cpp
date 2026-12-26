@@ -1,3 +1,4 @@
+#include "finite_float.h"
 #include "codecs/gainmap/heif.h"
 #include "codecs/gainmap/bmff_items.h"
 #include "codecs/gainmap/icc_description.h"
@@ -1257,7 +1258,7 @@ SourceInfo inspect_heif_gainmap(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_heif_gainmap(
-    const std::filesystem::path& path, std::atomic_bool* cancel) {
+    const std::filesystem::path& path, std::atomic_bool* cancel, bool fp32) {
   const auto decode_start = Clock::now();
   GainMapAsset asset = extract_heif_gainmap_asset(path, cancel);
   ReconstructedHdr output;
@@ -1286,7 +1287,8 @@ ReconstructedHdr reconstruct_heif_gainmap(
   const uint32_t width = asset.storage_width;
   const uint32_t height = asset.storage_height;
   const uint32_t map_channels = asset.info.gain_map_channels == 3u ? 3u : 1u;
-  output.rec2020_pq_rgb.resize(asset.base_rgb16.size());
+  if (fp32) output.linear.resize(asset.base_rgb16.size());
+  else output.rec2020_pq_rgb.resize(asset.base_rgb16.size());
   const double base_headroom = output.info.base_hdr_headroom;
   const double alternate_headroom = output.info.alternate_hdr_headroom;
   const double full_headroom = std::max(base_headroom, alternate_headroom);
@@ -1399,7 +1401,8 @@ ReconstructedHdr reconstruct_heif_gainmap(
           state.maximum_linear = std::max(state.maximum_linear, pixel_max);
           state.sum_max_linear += pixel_max;
           for (size_t channel = 0; channel < 3; ++channel) {
-            output.rec2020_pq_rgb[pixel * 3u + channel] =
+            if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * asset.reference_white_nits);
+            else output.rec2020_pq_rgb[pixel * 3u + channel] =
                 static_cast<uint16_t>(std::llround(forward_pq(
                     std::clamp(rec2020[channel] * asset.reference_white_nits,
                                0.0, 10000.0)) * 65535.0));
@@ -1444,11 +1447,13 @@ ReconstructedHdr reconstruct_heif_gainmap(
               asset.reference_white_nits),
       0ll, 65535ll));
   const auto orientation_start = Clock::now();
-  asset.crop.apply(output.rec2020_pq_rgb, width, 3);
+  if (fp32) asset.crop.apply(output.linear, width, 3);
+  else asset.crop.apply(output.rec2020_pq_rgb, width, 3);
   const auto visible_map = asset.crop.scaled(width, height, asset.map_storage_width, asset.map_storage_height);
   update_gainmap_geometry(output.info, visible_map.width, visible_map.height, map_channels);
-  const auto transformed = orientation::normalize_rgb16(
-      output.rec2020_pq_rgb, asset.crop.width, asset.crop.height, output.info.original_orientation);
+  const auto transformed = fp32
+      ? orientation::normalize_rgb_float(output.linear, asset.crop.width, asset.crop.height, output.info.original_orientation)
+      : orientation::normalize_rgb16(output.rec2020_pq_rgb, asset.crop.width, asset.crop.height, output.info.original_orientation);
   output.info.width = transformed.width;
   output.info.height = transformed.height;
   output.info.orientation_normalized = true;

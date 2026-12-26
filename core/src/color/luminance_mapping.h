@@ -49,7 +49,15 @@ double map_luminance_nits(double y_nits, double ref_peak_nits, double target_pea
                           double midtone_follow, double& out_delta_pq);
 
 // Resolves the authoritative target peak in nits for a given source reference peak.
-double resolve_target_peak_nits(const LuminanceParams& params, double ref_peak_nits);
+double resolve_target_peak_nits(const LuminanceParams& params, double ref_peak_nits, bool fp32 = false);
+
+// Interleaved signed Rec.2020, one unit per nit.
+HdrLuminance measure_linear_luminance(const std::vector<float>& rgb, const std::vector<uint16_t>& alpha,
+                                      std::atomic_bool* cancel = nullptr);
+double linear_luminance_percentile(const std::vector<float>& rgb, const std::vector<uint16_t>& alpha,
+                                   double percentile, std::atomic_bool* cancel = nullptr, double* maximum = nullptr);
+bool apply_linear_luminance_mapping(std::vector<float>& rgb, const LuminanceParams& params,
+                                    double reference, std::atomic_bool* cancel = nullptr);
 
 // Applies luminance mapping + optional BT.2100 ICtCp color boost in-place on
 // canonical Rec.2020/PQ RGB16 pixels. Returns true if pixels were modified,

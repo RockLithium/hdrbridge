@@ -30,6 +30,15 @@ final class UiStrings {
   static {
     add("Switch to English", "切换为 English");
     add("Switch to Simplified Chinese", "切换为简体中文");
+    add("Working format", "工作格式"); add("Interpret Image", "解释素材");
+    add("Separate color gamut and transfer function", "独立设置色域和传递函数");
+    add("Settings", "设置"); add("Language", "语言"); add("Discard", "不保存");
+    add("Save changes to settings?", "保存设置更改？");
+    add("Appearance", "外观"); add("System", "跟随系统"); add("Light", "浅色"); add("Dark", "深色");
+    add("Third-party licenses", "第三方许可");
+    add("16-bit PQ pixels use less memory.", "使用 16 位 PQ 工作像素，内存占用较低。");
+    add("Retains negative and extended RGB values. Working pixels use twice the memory.",
+        "保留负值和超范围 RGB，工作像素占用双倍内存。");
     add("Reset settings", "重置设置");
     add("OUTPUT", "输出"); add("FILES", "文件"); add("TASKS", "任务");
     add("LOOK", "画面"); add("EXPORT", "导出");
@@ -245,6 +254,10 @@ final class UiStrings {
         || "MY".equalsIgnoreCase(region);
   }
   static synchronized String language(Context context) {
+    if (context instanceof MainActivity) {
+      String preview = ((MainActivity) context).previewLanguage;
+      if (preview != null) return preview;
+    }
     SharedPreferences prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     String saved = prefs.getString(LANGUAGE, "");
     if ("zh-CN".equals(saved) || "en".equals(saved)) return saved;

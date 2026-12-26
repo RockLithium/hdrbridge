@@ -9,7 +9,7 @@ bool is_iso_gainmap_jxl(const std::filesystem::path& path);
 SourceInfo inspect_iso_gainmap_jxl(const std::filesystem::path& path);
 ReconstructedHdr reconstruct_iso_gainmap_jxl(
     const std::filesystem::path& path,
-    std::atomic_bool* cancel = nullptr);
+    std::atomic_bool* cancel = nullptr, bool fp32 = false);
 
 GainMapRaster extract_jxl_gainmap(const std::filesystem::path& path,
                                   std::atomic_bool* cancel,

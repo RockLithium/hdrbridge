@@ -9,6 +9,6 @@ inline bool is_raster_input(std::string_view format) {
   return format == "webp" || format == "bmp" || format == "gif";
 }
 
-DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_view format);
+DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_view format, hdrbridge::DecodeOptions options = {});
 
 }  // namespace hdrbridge::detail

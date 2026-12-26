@@ -237,6 +237,12 @@
         "representation": { "type": "string" }
       }
     },
+    "inputInterpretation": {
+      "description": "Display name of the selected input color override. Omitted when both primaries and transfer are Auto.",
+      "type": "string",
+      "minLength": 1,
+      "examples": ["Rec.2020 ST2084", "Display P3"]
+    },
     "colorModel": {
       "type": "string"
     },

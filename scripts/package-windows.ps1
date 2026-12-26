@@ -18,6 +18,8 @@ if (Test-Path -LiteralPath $Destination) {
 [System.IO.Directory]::CreateDirectory((Join-Path $Destination "licenses")) | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $BuildDirectory "hdrbridge.exe") -Destination $Destination
+Copy-Item -LiteralPath (Join-Path $BuildDirectory "hdrbridge-cli.exe") -Destination $Destination
+Copy-Item -LiteralPath (Join-Path $repo "docs/CLI.md") -Destination $Destination
 Get-ChildItem -LiteralPath $BuildDirectory -Filter "*.dll" | Copy-Item -Destination $Destination
 New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'assets') | Out-Null
 foreach ($resource in 'fonts','frame-logos') {
@@ -80,17 +82,20 @@ performs no preview decode until opened.
 Primary outputs:
 - Ultra HDR JPEG
 - RGB16 PQ/HLG PNG
-- RGB16 PQ/HLG JPEG XL
-- RGB gain-map JPEG XL
-- FP16 linear scRGB JPEG XR
 - 10-bit 4:4:4 PQ/HLG AVIF
 - RGB gain-map AVIF
+- RGB16 PQ/HLG JPEG XL
+- RGB gain-map JPEG XL
 - RGB16 PQ TIFF
+- FP16 linear scRGB JPEG XR
 - Embedded Gain Map extraction (original, PNG, TIFF or JPEG)
 
 Optional Frame overlay (blurred border, camera logo and caption) and luminance
 adjustment (target peak/multiplier, midtone follow, color boost) apply to
 standard outputs.
+
+For command-line inspection, conversion and verification, run hdrbridge-cli.exe --help.
+See CLI.md for usage and examples.
 
 The application is unsigned. Windows may show a SmartScreen or unknown-
 publisher warning.

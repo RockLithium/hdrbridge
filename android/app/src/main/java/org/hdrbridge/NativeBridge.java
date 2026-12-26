@@ -11,14 +11,15 @@ public final class NativeBridge {
     void onProgress(int percent, String message);
   }
   public static native String nativeVersion();
-  public static native String inspect(String path);
+  public static String inspect(String path) { return inspectWithColor(path, 0); }
+  static native String inspectWithColor(String path, int decode);
   public static native String convert(
       String source, String output, String optionsJson, Progress callback);
   public static native void resetCancel();
   public static native void cancel();
   public static native void clearCache();
   public static native int previewMaxTextureSize();
-  public static native long previewDecode(String path, int maxDimension);
+  public static native long previewDecode(String path, int maxDimension, int decode);
   public static native float[] previewStats(long handle);
   public static native void previewSetLuma(long handle, int mode, float targetNits, float mult, float bias, float colorBoost, int bypass);
   public static native int[] previewHistogram(long handle);

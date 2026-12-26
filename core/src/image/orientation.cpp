@@ -104,12 +104,12 @@ RasterTransformResult normalize_rgb16(std::vector<uint16_t>& rgb,
 }
 
 RasterTransformResult normalize_rgb_float(std::vector<float>& rgb,
-                                          uint32_t width,
-                                          uint32_t height,
-                                          uint8_t exif_orientation) {
+                                      uint32_t width,
+                                      uint32_t height,
+                                      uint8_t exif_orientation) {
   if (width == 0 || height == 0 ||
       rgb.size() != static_cast<size_t>(width) * height * 3u) {
-    throw std::runtime_error("invalid float RGB raster for orientation normalization");
+    throw std::runtime_error("invalid FP32 raster for orientation normalization");
   }
   if (exif_orientation == 0) exif_orientation = 1;
   if (exif_orientation == 1) return {width, height, false};

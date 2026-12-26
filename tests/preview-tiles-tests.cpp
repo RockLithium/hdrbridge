@@ -53,11 +53,11 @@ int main() {
       std::vector<uint16_t> edge{one, 0, 0, one, 0, 0, one, 0};
       premultiply_for_upload(edge);
       require(edge[6] == 0, "a hidden blue texel must not contaminate bilinear filtering");
-      const auto mip = downsample_2x_rgba_fp16(2, 1, edge.data(), nullptr, true);
+      const auto mip = downsample_2x_rgba(2, 1, edge.data(), nullptr, true);
       require(mip.rgba_fp16 == std::vector<uint16_t>({0x3800, 0, 0, 0x3800}),
               "premultiplied odd-sized mip after GPU reattach");
       edge.insert(edge.end(), {one, 0, 0, one, 0, 0, 0, 0});
-      const auto even = downsample_2x_rgba_fp16(2, 2, edge.data(), nullptr, true);
+      const auto even = downsample_2x_rgba(2, 2, edge.data(), nullptr, true);
       require(even.rgba_fp16 == mip.rgba_fp16, "even mip matches odd mip");
     }
 
@@ -92,7 +92,12 @@ int main() {
     for (size_t i = 0; i < 4u; ++i) fast_2x2[i * 4u] = 0x0002u;
     fast_2x2[1] = 0x7c00u;  // +Inf
     fast_2x2[2] = 0xfc00u;  // -Inf
-    const auto fast_down = downsample_2x_rgba_fp16(2u, 2u, fast_2x2.data());
+    const std::vector<float> extended{1e34f, -1e32f, 0, 1, 0, 0, 0, 0};
+    auto linear = downsample_2x_rgba(2, 1, extended.data());
+    premultiply_for_upload(linear.rgba_fp32);
+    require(linear.rgba_fp32[0] == extended[0] * .5f && linear.rgba_fp32[1] == extended[1] * .5f &&
+            linear.rgba_fp32[3] == .5f, "FP32 mip preserves extended RGB and alpha");
+    const auto fast_down = downsample_2x_rgba(2u, 2u, fast_2x2.data());
     require(fast_down.rgba_fp16[0] == 0x0002u &&
             approx(lut[fast_down.rgba_fp16[1]], 65504.0f / 4.0f, 32.0f) &&
             approx(lut[fast_down.rgba_fp16[2]], -65504.0f / 4.0f, 32.0f),
@@ -110,7 +115,7 @@ int main() {
       }
     }
     odd_src[0] = 0x7e00u;  // NaN in [0..5/3)x[0..5/3)
-    const auto odd_down = downsample_2x_rgba_fp16(5u, 5u, odd_src.data());
+    const auto odd_down = downsample_2x_rgba(5u, 5u, odd_src.data());
     require(odd_down.width == 3u && odd_down.height == 3u, "Expected 5x5 -> 3x3 downsample");
     require(approx(lut[odd_down.rgba_fp16[0]], 1.28f, 2e-2f) &&
             approx(lut[odd_down.rgba_fp16[1]], -0.5f) &&
@@ -158,7 +163,7 @@ int main() {
           h10, 0, 0, h1,  0, h10, 0, 0,
           h10, 0, 0, h1,  0, h10, 0, 0,
       };
-      const auto me = downsample_2x_rgba_fp16(2u, 2u, even_alpha.data());
+      const auto me = downsample_2x_rgba(2u, 2u, even_alpha.data());
       require(approx(lut[me.rgba_fp16[0]], 10.0f, 1e-2f) &&
                   approx(lut[me.rgba_fp16[1]], 0.0f, 1e-5f) &&
                   approx(lut[me.rgba_fp16[3]], 0.5f, 1e-3f),
@@ -166,7 +171,7 @@ int main() {
       std::vector<uint16_t> odd_alpha(3u * 3u * 4u, 0u);
       for (size_t i = 0; i < 9u; ++i) odd_alpha[i * 4u + 1u] = h10;
       odd_alpha[0] = h10; odd_alpha[1] = 0; odd_alpha[3] = h1;
-      const auto mo = downsample_2x_rgba_fp16(3u, 3u, odd_alpha.data());
+      const auto mo = downsample_2x_rgba(3u, 3u, odd_alpha.data());
       require(approx(lut[mo.rgba_fp16[0]], 10.0f, 1e-2f) &&
                   approx(lut[mo.rgba_fp16[1]], 0.0f, 1e-5f) &&
                   mo.rgba_fp16[12] == 0u && mo.rgba_fp16[13] == 0u && mo.rgba_fp16[15] == 0u,

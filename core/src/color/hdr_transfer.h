@@ -20,6 +20,7 @@ double extended_hlg_scene(double signal);
 double extended_pq_to_nits(double signal);
 double pq_to_nits(double signal);
 double nits_to_pq(double nits);
+double extended_nits_to_pq(double nits);
 
 inline constexpr std::array<double, 3> kRec2020LumaWeights{0.2627, 0.6780, 0.0593};
 inline constexpr std::array<double, 3> kP3D65LumaWeights{

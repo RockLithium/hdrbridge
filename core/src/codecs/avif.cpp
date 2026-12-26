@@ -171,10 +171,10 @@ static void assign_rgb16(avifRGBImage& rgb, const std::vector<uint16_t>& pixels,
   rgb.chromaDownsampling = AVIF_CHROMA_DOWNSAMPLING_BEST_QUALITY;
 }
 
-static void build_simple_gainmap_pair_impl(const DecodedImage& decoded,
-                                           const std::string& output_gamut,
-                                           std::vector<uint16_t>& out_sdr_srgb16,
-                                           std::vector<uint16_t>* out_hdr_pq16) {
+void build_simple_gainmap_pair(const DecodedImage& decoded,
+                               const std::string& output_gamut,
+                               std::vector<uint16_t>& out_sdr_srgb16,
+                               std::vector<uint16_t>* out_hdr_pq16) {
   const auto& lut = pq_nits_lut();
   const bool to_p3 = output_gamut == "p3";
   const bool to_rec709 = output_gamut == "rec709";
@@ -229,13 +229,6 @@ static void build_simple_gainmap_pair_impl(const DecodedImage& decoded,
       }
     }
   });
-}
-
-void build_simple_gainmap_pair(const DecodedImage& decoded,
-                               const std::string& output_gamut,
-                               std::vector<uint16_t>& out_sdr_srgb16,
-                               std::vector<uint16_t>& out_hdr_pq16) {
-  build_simple_gainmap_pair_impl(decoded, output_gamut, out_sdr_srgb16, &out_hdr_pq16);
 }
 
 void encode_gainmap_avif_from_pair(const std::filesystem::path& path,
@@ -336,13 +329,13 @@ void encode_gainmap_avif(const std::filesystem::path& path,
   std::vector<uint16_t> base_pixels;
   const bool needs_gamut = options.output_gamut == "p3" || options.output_gamut == "rec709";
   if (!needs_gamut) {
-    build_simple_gainmap_pair_impl(decoded, options.output_gamut, base_pixels, nullptr);
+    build_simple_gainmap_pair(decoded, options.output_gamut, base_pixels, nullptr);
     encode_gainmap_avif_from_pair(path, decoded.info.width, decoded.info.height,
                                   base_pixels, decoded.rgb, decoded, options);
     return;
   }
   std::vector<uint16_t> alternate_pixels;
-  build_simple_gainmap_pair_impl(decoded, options.output_gamut, base_pixels, &alternate_pixels);
+  build_simple_gainmap_pair(decoded, options.output_gamut, base_pixels, &alternate_pixels);
   encode_gainmap_avif_from_pair(path, decoded.info.width, decoded.info.height,
                                 base_pixels, alternate_pixels, decoded, options);
 }

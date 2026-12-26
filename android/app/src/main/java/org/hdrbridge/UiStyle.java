@@ -9,11 +9,23 @@ import android.graphics.drawable.RippleDrawable;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.Spinner;
 import android.widget.TextView;
 
 final class UiStyle {
   private UiStyle() {}
+
+  static void applyAppearance(android.app.Activity activity, Context base) {
+    int mode = base.getSharedPreferences(UiStrings.PREFERENCES, 0).getInt("appearance", 0);
+    applyAppearance(activity, mode);
+  }
+
+  static void applyAppearance(android.app.Activity activity, int mode) {
+    if (mode == 0) return;
+    android.content.res.Configuration override = new android.content.res.Configuration();
+    override.uiMode = mode == 2 ? android.content.res.Configuration.UI_MODE_NIGHT_YES
+                               : android.content.res.Configuration.UI_MODE_NIGHT_NO;
+    activity.applyOverrideConfiguration(override);
+  }
 
   static int dp(View v, int n) {
     return Math.round(v.getResources().getDisplayMetrics().density * n);
@@ -50,18 +62,6 @@ final class UiStyle {
     b.setLetterSpacing(0);
   }
 
-  static void spinner(Spinner s) {
-    Context c = s.getContext();
-    boolean dark = c instanceof HdrPreviewActivity;
-    int accent = c.getColor(dark ? R.color.preview_primary : R.color.primary);
-    int fill = c.getColor(dark ? R.color.preview_surface_container_high : R.color.card_surface);
-    s.setBackground(ripple(s, fill, accent, 10));
-    s.setPadding(0, 0, 0, 0);
-    s.setMinimumHeight(dp(s, 40));
-    s.setPopupBackgroundDrawable(shape(s, c.getColor(dark
-        ? R.color.preview_surface_container_highest : R.color.dialog_surface), 14));
-  }
-
   static void selection(TextView t) {
     t.setSingleLine();
     t.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -70,6 +70,13 @@ final class UiStyle {
     t.setPaddingRelative(dp(t, 10), 0, dp(t, 6), 0);
     t.setGravity(android.view.Gravity.CENTER_VERTICAL);
     t.setTextSize(15);
+  }
+
+  static void formField(EditText e, boolean landscape) {
+    field(e);
+    int height = Math.max(dp(e, landscape ? 32 : 36), e.getPaint().getFontMetricsInt(null) + dp(e, 6));
+    e.setMinimumHeight(height);
+    e.setMinHeight(height);
   }
 
   static void field(EditText e) {

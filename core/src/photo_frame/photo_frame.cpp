@@ -1,3 +1,4 @@
+#include "finite_float.h"
 #include "photo_frame/photo_frame.h"
 #include "photo_frame/frame_composite.h"
 #include "photo_frame/frame_exif.h"
@@ -23,14 +24,6 @@
 #include <cstring>
 #include <mutex>
 #include <limits>
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__ANDROID__)
-#include <fstream>
-#endif
 #include <stdexcept>
 #include <jpeglib.h>
 #include <ultrahdr/ultrahdrcommon.h>
@@ -46,7 +39,6 @@ namespace hdrbridge::detail {
 
 struct FramePair {
   DecodedImage hdr;
-  std::vector<frame::Pixel> sdr; // linear Rec.2020, in units of 203 nits
   int origin_x=0, origin_y=0, source_w=0, source_h=0;
   unsigned interior_error=0, decoration_error=0;
 };
@@ -172,34 +164,6 @@ struct FrameLayout {
   float cw = 0.0f;
 };
 
-// The layout preserves subject resolution and aspect ratio even for long
-// panoramas. Check the actual working set before allocating full-size planes.
-static void check_frame_storage(int w, int h, int ow, int oh, bool paired) {
-  uint64_t available = std::numeric_limits<size_t>::max();
-#ifdef _WIN32
-  MEMORYSTATUSEX mem{};
-  mem.dwLength = sizeof(mem);
-  if (GlobalMemoryStatusEx(&mem))
-    available = std::min<uint64_t>(available, std::min(mem.ullAvailPageFile, mem.ullAvailVirtual));
-#elif defined(__ANDROID__)
-  std::ifstream mem("/proc/meminfo");
-  std::string key, units;
-  uint64_t kb;
-  while (mem >> key >> kb >> units) {
-    if (key == "MemAvailable:") {
-      available = std::min<uint64_t>(available, kb * 1024);
-      break;
-    }
-  }
-#endif
-  // Background, mask, shadow, working SDR and one or three RGB16 outputs.
-  const uint64_t dst_bytes = 2 * sizeof(frame::Pixel) + 2 * sizeof(float) + (paired ? 18 : 6);
-  const uint64_t src_bytes = 2 * sizeof(frame::Pixel);
-  const uint64_t src = uint64_t(w) * h, dst = uint64_t(ow) * oh;
-  if (src > available / src_bytes || dst > (available - src * src_bytes) / dst_bytes)
-    throw std::runtime_error("insufficient memory for Photo Frame layout");
-}
-
 static void resolve_caption_glyph(const stbtt_fontinfo& font, int& c, bool automatic) {
   if (stbtt_FindGlyphIndex(&font, c)) return;
   // Camera strings can contain symbols outside the bundled font. Use the
@@ -305,6 +269,8 @@ static FrameLayout compute_frame_layout(int w, int h,
     throw std::runtime_error("Photo Frame dimensions exceed the supported range");
   layout.ow = int(std::floor(raww));
   layout.oh = int(std::floor(rawh));
+  if (size_t(layout.ow) > std::numeric_limits<size_t>::max() / sizeof(frame::Pixel) / size_t(layout.oh))
+    throw std::runtime_error("Photo Frame dimensions exceed the supported range");
   layout.contentx = int(std::floor(pad + (raww - a) / 2));
   layout.oy = int(std::floor(pad + (rawh - z) / 2));
   layout.ox = layout.contentx + int(std::floor((layout.cw - w) / 2));
@@ -357,6 +323,35 @@ static void draw_frame_overlay(const FrameLayout& layout, int h, BlendFn&& blend
   }
 }
 
+struct FrameStroke { int x; float alpha; };
+
+struct FrameLayers {
+  int w, h, ox, oy;
+  std::vector<float> shadow;
+  std::vector<std::vector<FrameStroke>> strokes;
+
+  float coverage(int x, int y) const {
+    return frame::coverage(x + .5f, y + .5f, float(ox), float(oy), float(w), float(h));
+  }
+
+  FrameLayers(const FrameLayout& layout, int width, int height, std::atomic_bool* cancel)
+      : w(width), h(height), ox(layout.ox), oy(layout.oy), strokes(layout.oh) {
+    const int ow = layout.ow, oh = layout.oh;
+    std::vector<float> mask(size_t(ow) * oh);
+    parallel_row_blocks(oh, ow, [&](size_t begin, size_t end) {
+      for (size_t y = begin; y < end; ++y) {
+        if (!(y % 32)) check_cancel(cancel);
+        for (int x = 0; x < ow; ++x) mask[y * ow + x] = coverage(x, int(y));
+      }
+    });
+    shadow = frame::shadow(std::move(mask), ow, oh, .025f * h, cancel);
+    // Preserve the original blending order for overlapping glyphs and logos.
+    draw_frame_overlay(layout, h, [&](size_t i, float alpha) {
+      strokes[i / ow].push_back({int(i % ow), alpha});
+    });
+  }
+};
+
 static void resolve_frame_assets(const DecodedImage& source,
                                  const ConversionOptions& options,
                                  std::vector<uint8_t>& font_bytes,
@@ -395,102 +390,108 @@ static FramePair frame_compose_hdr(const DecodedImage& source,
                             const FrameLogo& logo, const ConversionOptions& options) {
   const int w = static_cast<int>(source.info.width);
   const int h = static_cast<int>(source.info.height);
-  if (w <= 0 || h <= 0 || source.rgb.size() != size_t(w)*h*3)
+  const bool fp32 = !source.linear.empty();
+  if (w <= 0 || h <= 0 || (fp32 ? source.linear.size() : source.rgb.size()) != size_t(w)*h*3)
     throw std::runtime_error("invalid HDR frame source");
 
   const auto layout = compute_frame_layout(w, h, font_bytes, caption1, caption2, logo, options);
-  check_frame_storage(w, h, layout.ow, layout.oh, false);
   // Exact 3-line Reinhard tone-map matching libultrahdr (linear Rec.2020 in 203-nit units).
   const auto& pq_lut = pq_nits_lut();
+  const auto nits = [&](size_t i) -> double {
+    return fp32 ? static_cast<double>(source.linear[i]) : pq_lut[source.rgb[i]];
+  };
   constexpr float kHeadroom = 10000.0f / 203.0f;
   constexpr float kInvHeadroomSq = 1.0f / (kHeadroom * kHeadroom);
-  std::vector<frame::Pixel> base(size_t(w) * h), flattened(base.size());
-  parallel_pixel_blocks(base.size(), [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      const float r = static_cast<float>(pq_lut[source.rgb[i * 3u + 0u]] / 203.0);
-      const float g = static_cast<float>(pq_lut[source.rgb[i * 3u + 1u]] / 203.0);
-      const float bl = static_cast<float>(pq_lut[source.rgb[i * 3u + 2u]] / 203.0);
-      const float max_hdr = std::max({r, g, bl});
-      const float max_sdr = max_hdr * (1.0f + max_hdr * kInvHeadroomSq) / (1.0f + max_hdr);
-      const float s = max_hdr > 0.0f ? max_sdr / max_hdr : 0.0f;
-      base[i] = {r * s, g * s, bl * s};
-      const float a = source.alpha.empty() ? 1.f : source.alpha[i] / 65535.f;
-      flattened[i] = {base[i].r * a, base[i].g * a, base[i].b * a};
-    }
-  });
+  const auto base = [&](size_t i) {
+    const float r = static_cast<float>(std::max(0.0, nits(i * 3u)) / 203.0);
+    const float g = static_cast<float>(std::max(0.0, nits(i * 3u + 1u)) / 203.0);
+    const float b = static_cast<float>(std::max(0.0, nits(i * 3u + 2u)) / 203.0);
+    const float max_hdr = std::max({r, g, b});
+    const float max_sdr = max_hdr > 1e19f
+          ? max_hdr * ((1.0f + max_hdr * kInvHeadroomSq) / (1.0f + max_hdr))
+          : max_hdr * (1.0f + max_hdr * kInvHeadroomSq) / (1.0f + max_hdr);
+    const float s = max_hdr > 0.0f ? max_sdr / max_hdr : 0.0f;
+    return frame::Pixel{r * s, g * s, b * s};
+  };
+  const auto flattened = [&](size_t i) {
+    const auto q = base(i);
+    const float a = source.alpha.empty() ? 1.f : source.alpha[i] / 65535.f;
+    return frame::Pixel{q.r * a, q.g * a, q.b * a};
+  };
   check_cancel(cancel);
   report(progress,48,"Rendering frame background");
   const int ow = layout.ow, oh = layout.oh, ox = layout.ox, oy = layout.oy;
-  auto background=frame::background(flattened,w,h,ow,oh,cancel);
+  const auto background = frame::background(flattened, w, h, ow, oh, cancel);
   check_cancel(cancel);
-  std::vector<float> mask(size_t(ow)*oh);
-  parallel_row_blocks(static_cast<size_t>(oh), static_cast<size_t>(ow), [&](size_t begin, size_t end) {
-    for (size_t y = begin; y < end; ++y) {
-      for (int x = 0; x < ow; ++x) {
-        mask[y * ow + x] = frame::coverage(x + .5f, float(y) + .5f, float(ox), float(oy), float(w), float(h));
-      }
-    }
-  });
-  auto shadow=frame::shadow(mask,ow,oh,.025f*h,cancel);
+  const FrameLayers layers(layout, w, h, cancel);
   FramePair result;
   result.origin_x=ox;result.origin_y=oy;result.source_w=w;result.source_h=h;
   result.hdr.info=source.info; result.hdr.exif=source.exif; result.hdr.xmp=source.xmp;
-  const auto& lut = pq_nits_lut();
+
   result.hdr.info.width=ow; result.hdr.info.height=oh;
-  result.hdr.alpha.clear(); result.hdr.rgb.resize(size_t(ow)*oh*3);
-  result.sdr.resize(size_t(ow)*oh);
-  parallel_row_blocks(static_cast<size_t>(oh), static_cast<size_t>(ow), [&](size_t begin, size_t end) {
-    for (size_t y = begin; y < end; ++y) {
-      if (!(y % 32)) check_cancel(cancel);
-      for (int x = 0; x < ow; ++x) {
-        const size_t dst = y * ow + x;
-        auto bg = background[dst];
-        const float factor = 1.f - shadow[dst];
-        bg = {bg.r * factor, bg.g * factor, bg.b * factor};
-        auto d = bg;
-        float m = 0.f;
-        size_t src = 0;
-        if (x >= ox && x < ox + w && int(y) >= oy && int(y) < oy + h) {
-          src = size_t(int(y) - oy) * w + (x - ox);
-          m = mask[dst] * (source.alpha.empty() ? 1.f : source.alpha[src] / 65535.f);
-          d = frame::mix(bg, base[src], m);
-        }
-        result.sdr[dst] = d;
-        for (int c = 0; c < 3; ++c) {
-          if (m == 1.f) {
-            result.hdr.rgb[dst * 3 + c] = source.rgb[src * 3 + c];
-          } else {
-            float v = c == 0 ? bg.r : c == 1 ? bg.g : bg.b;
-            if (m > 0.f) {
-              const double hv = lut[source.rgb[src * 3 + c]] / 203.0;
-              v = float(v * (1.f - m) + hv * m);
-            }
-            result.hdr.rgb[dst * 3 + c] = encode_pq16_from_203(v);
-          }
-        }
-      }
-    }
-  });
-  draw_frame_overlay(layout, h, [&](size_t i, float alpha) {
-    auto& q = result.sdr[i];
-    q = frame::mix(q, {1, 1, 1}, alpha);
-    for (int c = 0; c < 3; ++c)
-      result.hdr.rgb[i * 3 + c] = encode_pq16_from_203(c == 0 ? q.r : c == 1 ? q.g : q.b);
-  });
+  if (fp32) result.hdr.linear.resize(size_t(ow)*oh*3);
+  else result.hdr.rgb.resize(size_t(ow)*oh*3);
+  const auto write = [&](size_t i, float v) {
+    if (fp32) result.hdr.linear[i] = finite_float(v * 203.0);
+    else result.hdr.rgb[i] = encode_pq16_from_203(v);
+  };
   struct ErrorAccum { unsigned interior = 0, decoration = 0; };
   std::vector<ErrorAccum> accums(std::max<size_t>(1u, default_worker_count()));
   const size_t check_workers = parallel_indexed_row_blocks(
       static_cast<size_t>(oh), static_cast<size_t>(ow),
       [&](size_t worker, size_t y_begin, size_t y_end) {
     auto& local = accums[worker];
+    std::vector<frame::Pixel> row(ow);
+    std::vector<float> coverage(ow);
     for (size_t y = y_begin; y < y_end; ++y) {
+      if (!(y % 32)) check_cancel(cancel);
+      for (int x = 0; x < ow; ++x) {
+        coverage[x] = layers.coverage(x, int(y));
+        const size_t dst = y * ow + x;
+        auto bg = background(x, int(y));
+        const float factor = 1.f - layers.shadow[dst];
+        bg = {bg.r * factor, bg.g * factor, bg.b * factor};
+        auto d = bg;
+        float m = 0.f;
+        size_t src = 0;
+        if (x >= ox && x < ox + w && int(y) >= oy && int(y) < oy + h) {
+          src = size_t(int(y) - oy) * w + (x - ox);
+          m = coverage[x] * (source.alpha.empty() ? 1.f : source.alpha[src] / 65535.f);
+          d = frame::mix(bg, base(src), m);
+        }
+        row[x] = d;
+        for (int c = 0; c < 3; ++c) {
+          if (m == 1.f) {
+            if (fp32) result.hdr.linear[dst * 3 + c] = source.linear[src * 3 + c];
+            else result.hdr.rgb[dst * 3 + c] = source.rgb[src * 3 + c];
+          } else {
+            float v = c == 0 ? bg.r : c == 1 ? bg.g : bg.b;
+            if (m > 0.f) {
+              const double hv = nits(src * 3 + c) / 203.0;
+              v = float(v * (1.f - m) + hv * m);
+            }
+            write(dst * 3 + c, v);
+          }
+        }
+      }
+      for (const auto& [x, alpha] : layers.strokes[y]) {
+        const size_t i = y * ow + x;
+        auto& q = row[x];
+        q = frame::mix(q, {1, 1, 1}, alpha);
+        for (int c = 0; c < 3; ++c)
+          write(i * 3 + c, c == 0 ? q.r : c == 1 ? q.g : q.b);
+      }
       for (int x = 0; x < ow; ++x) {
         const size_t i = y * ow + x;
-        const float m = mask[i];
+        const float m = coverage[x];
         if (x >= ox && x < ox + w && int(y) >= oy && int(y) < oy + h) {
           const size_t src = size_t(int(y) - oy) * w + (x - ox);
           if (m == 1.f && (source.alpha.empty() || source.alpha[src] == 65535)) {
             for (int c = 0; c < 3; ++c) {
+              if (fp32) {
+                if (result.hdr.linear[i * 3 + c] != source.linear[src * 3 + c]) local.interior = 1;
+                continue;
+              }
               local.interior = std::max(
                   local.interior,
                   unsigned(std::abs(int(result.hdr.rgb[i * 3 + c]) - int(source.rgb[src * 3 + c]))));
@@ -498,9 +499,13 @@ static FramePair frame_compose_hdr(const DecodedImage& source,
           }
         }
         if (m == 0.f) {
-          const auto q = result.sdr[i];
+          const auto q = row[x];
           const float v[3]{q.r, q.g, q.b};
           for (int c = 0; c < 3; ++c) {
+            if (fp32) {
+              if (result.hdr.linear[i * 3 + c] != v[c] * 203.f) local.decoration = 2;
+              continue;
+            }
             const int expected = int(encode_pq16_from_203(v[c]));
             local.decoration = std::max(
                 local.decoration,
@@ -542,36 +547,25 @@ GainMapFramePair compose_gainmap_photo_frame_pair(
   const auto layout = compute_frame_layout(w, h, font_bytes, c1, c2, logo, options);
   if (options.mode == "ultrahdr" && (layout.ow > 65500 || layout.oh > 65500))
     throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
-  check_frame_storage(w, h, layout.ow, layout.oh, true);
   // Decode the unframed SDR base (already produced by the target format's normal
   // Gain Map export path) to linear light in sdr_gamut (203-nit units).
-  std::vector<frame::Pixel> sdr_linear(src_count), flattened_sdr(src_count);
-  parallel_pixel_blocks(src_count, [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      const float r = decode_srgb16(unframed_sdr_srgb16[i * 3u + 0u]);
-      const float g = decode_srgb16(unframed_sdr_srgb16[i * 3u + 1u]);
-      const float b = decode_srgb16(unframed_sdr_srgb16[i * 3u + 2u]);
-      sdr_linear[i] = {r, g, b};
-      const float a = canonical_hdr.alpha.empty() ? 1.f : canonical_hdr.alpha[i] / 65535.f;
-      flattened_sdr[i] = {r * a, g * a, b * a};
-    }
-  });
+  const auto sdr_linear = [&](size_t i) {
+    return frame::Pixel{decode_srgb16(unframed_sdr_srgb16[i * 3u]),
+                        decode_srgb16(unframed_sdr_srgb16[i * 3u + 1u]),
+                        decode_srgb16(unframed_sdr_srgb16[i * 3u + 2u])};
+  };
+  const auto flattened_sdr = [&](size_t i) {
+    const auto q = sdr_linear(i);
+    const float a = canonical_hdr.alpha.empty() ? 1.f : canonical_hdr.alpha[i] / 65535.f;
+    return frame::Pixel{q.r * a, q.g * a, q.b * a};
+  };
   check_cancel(cancel);
   report(progress, 48, "Rendering paired SDR/HDR frame background");
   const int ow = layout.ow, oh = layout.oh, ox = layout.ox, oy = layout.oy;
   const size_t dst_count = static_cast<size_t>(ow) * oh;
-  auto background = frame::background(flattened_sdr, w, h, ow, oh, cancel);
+  const auto background = frame::background(flattened_sdr, w, h, ow, oh, cancel);
   check_cancel(cancel);
-  std::vector<float> mask(dst_count);
-  parallel_row_blocks(static_cast<size_t>(oh), static_cast<size_t>(ow), [&](size_t begin, size_t end) {
-    for (size_t y = begin; y < end; ++y) {
-      for (int x = 0; x < ow; ++x) {
-        mask[y * ow + x] = frame::coverage(x + .5f, float(y) + .5f, float(ox), float(oy), float(w), float(h));
-      }
-    }
-  });
-  auto shadow = frame::shadow(mask, ow, oh, .025f * h, cancel);
-
+  const FrameLayers layers(layout, w, h, cancel);
   GainMapFramePair result;
   result.origin_x = ox; result.origin_y = oy; result.source_w = w; result.source_h = h;
   result.hdr.info = canonical_hdr.info;
@@ -581,34 +575,42 @@ GainMapFramePair compose_gainmap_photo_frame_pair(
   result.hdr.exif.clear();
   result.hdr.xmp.clear();
   result.hdr.rgb.resize(dst_count * 3u);
-  result.hdr_rgb.resize(dst_count * 3u);
+  if (hdr_gamut != "rec2020") result.converted_hdr.resize(dst_count * 3u);
   result.sdr_rgb.resize(dst_count * 3u);
-  std::vector<frame::Pixel> sdr_work(dst_count);
 
   const auto& lut = pq_nits_lut();
   const bool hdr_eq_rec2020 = hdr_gamut == "rec2020";
   const bool hdr_eq_sdr = hdr_gamut == sdr_gamut;
   const bool sdr_eq_rec2020 = sdr_gamut == "rec2020";
 
-  parallel_row_blocks(static_cast<size_t>(oh), static_cast<size_t>(ow), [&](size_t begin, size_t end) {
-    for (size_t y = begin; y < end; ++y) {
+  struct ErrorAccum { unsigned hdr_int = 0, sdr_int = 0, deco = 0; };
+  std::vector<ErrorAccum> accums(default_worker_count());
+  const size_t check_workers = parallel_indexed_row_blocks(
+      static_cast<size_t>(oh), static_cast<size_t>(ow),
+      [&](size_t worker, size_t y_begin, size_t y_end) {
+    auto& local = accums[worker];
+    std::vector<frame::Pixel> row(ow);
+    std::vector<float> coverage(ow);
+    for (size_t y = y_begin; y < y_end; ++y) {
       if (!(y % 32)) check_cancel(cancel);
       for (int x = 0; x < ow; ++x) {
+        coverage[x] = layers.coverage(x, int(y));
         const size_t dst = y * ow + x;
-        const float factor = 1.f - shadow[dst];
-        const frame::Pixel bg_s{background[dst].r * factor, background[dst].g * factor, background[dst].b * factor};
+        const float factor = 1.f - layers.shadow[dst];
+        const auto bg = background(x, int(y));
+        const frame::Pixel bg_s{bg.r * factor, bg.g * factor, bg.b * factor};
         float m = 0.f;
         size_t src = 0;
         const bool inside = x >= ox && x < ox + w && int(y) >= oy && int(y) < oy + h;
         if (inside) {
           src = static_cast<size_t>(int(y) - oy) * w + (x - ox);
-          m = mask[dst] * (canonical_hdr.alpha.empty() ? 1.f : canonical_hdr.alpha[src] / 65535.f);
+          m = coverage[x] * (canonical_hdr.alpha.empty() ? 1.f : canonical_hdr.alpha[src] / 65535.f);
         }
         if (m == 1.f) {
-          sdr_work[dst] = sdr_linear[src];
+          row[x] = sdr_linear(src);
           for (size_t c = 0; c < 3u; ++c) {
             result.sdr_rgb[dst * 3u + c] = unframed_sdr_srgb16[src * 3u + c];
-            result.hdr_rgb[dst * 3u + c] = unframed_hdr_pq16[src * 3u + c];
+            if (!hdr_eq_rec2020) result.converted_hdr[dst * 3u + c] = unframed_hdr_pq16[src * 3u + c];
             result.hdr.rgb[dst * 3u + c] = canonical_hdr.rgb[src * 3u + c];
           }
         } else {
@@ -619,8 +621,8 @@ GainMapFramePair compose_gainmap_photo_frame_pair(
               ? std::array<float, 3>{bg_s.r, bg_s.g, bg_s.b}
               : hdr_eq_rec2020 ? bg_h
               : gamut_convert_linear_203(bg_s.r, bg_s.g, bg_s.b, sdr_gamut, "rec2020");
-          const frame::Pixel d_s = m > 0.f ? frame::mix(bg_s, sdr_linear[src], m) : bg_s;
-          sdr_work[dst] = d_s;
+          const frame::Pixel d_s = m > 0.f ? frame::mix(bg_s, sdr_linear(src), m) : bg_s;
+          row[x] = d_s;
           result.sdr_rgb[dst * 3u + 0u] = encode_srgb16(d_s.r);
           result.sdr_rgb[dst * 3u + 1u] = encode_srgb16(d_s.g);
           result.sdr_rgb[dst * 3u + 2u] = encode_srgb16(d_s.b);
@@ -633,54 +635,40 @@ GainMapFramePair compose_gainmap_photo_frame_pair(
               vh = vh * (1.f - m) + sh * m;
               vc = vc * (1.f - m) + sc * m;
             }
-            result.hdr_rgb[dst * 3u + c] = encode_pq16_from_203(vh);
-            result.hdr.rgb[dst * 3u + c] = hdr_eq_rec2020
-                ? result.hdr_rgb[dst * 3u + c]
-                : encode_pq16_from_203(vc);
+            if (!hdr_eq_rec2020) result.converted_hdr[dst * 3u + c] = encode_pq16_from_203(vh);
+            result.hdr.rgb[dst * 3u + c] = encode_pq16_from_203(hdr_eq_rec2020 ? vh : vc);
           }
         }
       }
-    }
-  });
-
-  draw_frame_overlay(layout, h, [&](size_t i, float alpha) {
-    auto& q = sdr_work[i];
-    q = frame::mix(q, {1.f, 1.f, 1.f}, alpha);
-    result.sdr_rgb[i * 3u + 0u] = encode_srgb16(q.r);
-    result.sdr_rgb[i * 3u + 1u] = encode_srgb16(q.g);
-    result.sdr_rgb[i * 3u + 2u] = encode_srgb16(q.b);
-    const auto qh = hdr_eq_sdr
-        ? std::array<float, 3>{q.r, q.g, q.b}
-        : gamut_convert_linear_203(q.r, q.g, q.b, sdr_gamut, hdr_gamut);
-    const auto qc = sdr_eq_rec2020
-        ? std::array<float, 3>{q.r, q.g, q.b}
-        : hdr_eq_rec2020 ? qh
-        : gamut_convert_linear_203(q.r, q.g, q.b, sdr_gamut, "rec2020");
-    for (size_t c = 0; c < 3u; ++c) {
-      result.hdr_rgb[i * 3u + c] = encode_pq16_from_203(qh[c]);
-      result.hdr.rgb[i * 3u + c] = hdr_eq_rec2020
-          ? result.hdr_rgb[i * 3u + c]
-          : encode_pq16_from_203(qc[c]);
-    }
-  });
-
-  struct ErrorAccum { unsigned hdr_int = 0, sdr_int = 0, deco = 0; };
-  std::vector<ErrorAccum> accums(default_worker_count());
-  const size_t check_workers = parallel_indexed_row_blocks(
-      static_cast<size_t>(oh), static_cast<size_t>(ow),
-      [&](size_t worker, size_t y_begin, size_t y_end) {
-    auto& local = accums[worker];
-    for (size_t y = y_begin; y < y_end; ++y) {
+      for (const auto& [x, alpha] : layers.strokes[y]) {
+        const size_t i = y * ow + x;
+        auto& q = row[x];
+        q = frame::mix(q, {1.f, 1.f, 1.f}, alpha);
+        result.sdr_rgb[i * 3u + 0u] = encode_srgb16(q.r);
+        result.sdr_rgb[i * 3u + 1u] = encode_srgb16(q.g);
+        result.sdr_rgb[i * 3u + 2u] = encode_srgb16(q.b);
+        const auto qh = hdr_eq_sdr
+            ? std::array<float, 3>{q.r, q.g, q.b}
+            : gamut_convert_linear_203(q.r, q.g, q.b, sdr_gamut, hdr_gamut);
+        const auto qc = sdr_eq_rec2020
+            ? std::array<float, 3>{q.r, q.g, q.b}
+            : hdr_eq_rec2020 ? qh
+            : gamut_convert_linear_203(q.r, q.g, q.b, sdr_gamut, "rec2020");
+        for (size_t c = 0; c < 3u; ++c) {
+          if (!hdr_eq_rec2020) result.converted_hdr[i * 3u + c] = encode_pq16_from_203(qh[c]);
+          result.hdr.rgb[i * 3u + c] = encode_pq16_from_203(hdr_eq_rec2020 ? qh[c] : qc[c]);
+        }
+      }
       for (int x = 0; x < ow; ++x) {
         const size_t i = y * ow + x;
-        const float m = mask[i];
+        const float m = coverage[x];
         if (x >= ox && x < ox + w && int(y) >= oy && int(y) < oy + h) {
           const size_t src = static_cast<size_t>(int(y) - oy) * w + (x - ox);
           if (m == 1.f && (canonical_hdr.alpha.empty() || canonical_hdr.alpha[src] == 65535)) {
             for (size_t c = 0; c < 3u; ++c) {
               local.hdr_int = std::max(
                   local.hdr_int,
-                  unsigned(std::abs(int(result.hdr_rgb[i * 3u + c]) - int(unframed_hdr_pq16[src * 3u + c]))));
+                  unsigned(std::abs(int(result.target_hdr()[i * 3u + c]) - int(unframed_hdr_pq16[src * 3u + c]))));
               local.sdr_int = std::max(
                   local.sdr_int,
                   unsigned(std::abs(int(result.sdr_rgb[i * 3u + c]) - int(unframed_sdr_srgb16[src * 3u + c]))));
@@ -688,7 +676,7 @@ GainMapFramePair compose_gainmap_photo_frame_pair(
           }
         }
         if (m == 0.f) {
-          const auto q = sdr_work[i];
+          const auto q = row[x];
           const auto qc = sdr_eq_rec2020
               ? std::array<float, 3>{q.r, q.g, q.b}
               : gamut_convert_linear_203(q.r, q.g, q.b, sdr_gamut, "rec2020");

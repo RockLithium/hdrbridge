@@ -27,7 +27,7 @@ SourceInfo inspect_hsp_input(const std::filesystem::path& path);
 
 DecodedImage decode_hsp_input(const std::filesystem::path& path,
                               const ProgressCallback& progress,
-                              std::atomic_bool* cancel);
+                              std::atomic_bool* cancel, DecodeOptions decode = {});
 
 // Exposed for unit tests exercising malformed inputs, SPS VUI/cropping, and
 // EXIF/XMP/orientation preservation directly from memory.

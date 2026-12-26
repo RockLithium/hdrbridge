@@ -19,16 +19,17 @@
 
 namespace {
 
-enum class Signal { untagged, gamma, icc, cicp_over_icc, narrow_cicp, limited_hlg, invalid_cicp_matrix };
+enum class Signal { untagged, gamma, icc, gray_icc, cicp_over_icc, narrow_cicp, limited_hlg, invalid_cicp_matrix };
 
 void write_sdr_png(const std::filesystem::path& path, Signal signal) {
   std::vector<uint8_t> icc;
-  if (signal == Signal::icc || signal == Signal::cicp_over_icc) {
+  const bool gray = signal == Signal::gray_icc;
+  if (gray || signal == Signal::icc || signal == Signal::cicp_over_icc) {
     const cmsCIExyY white{.3127, .3290, 1.0};
     const cmsCIExyYTRIPLE primaries{{.6400, .3300, 1.0}, {.3000, .6000, 1.0}, {.1500, .0600, 1.0}};
     cmsToneCurve* linear = cmsBuildGamma(nullptr, 1.0);
     cmsToneCurve* curves[]{linear, linear, linear};
-    cmsHPROFILE profile = cmsCreateRGBProfile(&white, &primaries, curves);
+    cmsHPROFILE profile = gray ? cmsCreateGrayProfile(cmsD50_xyY(), linear) : cmsCreateRGBProfile(&white, &primaries, curves);
     cmsFreeToneCurve(linear);
     cmsUInt32Number size = 0;
     cmsSaveProfileToMem(profile, nullptr, &size);
@@ -56,14 +57,14 @@ void write_sdr_png(const std::filesystem::path& path, Signal signal) {
   }
 #pragma warning(pop)
   png_init_io(png, file);
-  png_set_IHDR(png, info, 3, 1, 8, PNG_COLOR_TYPE_RGBA,
+  png_set_IHDR(png, info, 3, 1, 8, gray ? PNG_COLOR_TYPE_GRAY_ALPHA : PNG_COLOR_TYPE_RGBA,
                PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
                PNG_FILTER_TYPE_DEFAULT);
   if (signal == Signal::gamma) {
     png_set_gAMA(png, info, 1.0);
     png_set_cHRM(png, info, .3127, .3290, .68, .32, .265, .69, .15, .06);
   }
-  if (!icc.empty()) png_set_iCCP(png, info, "Linear RGB", PNG_COMPRESSION_TYPE_BASE,
+  if (!icc.empty()) png_set_iCCP(png, info, "Linear", PNG_COMPRESSION_TYPE_BASE,
                                 icc.data(), static_cast<png_uint_32>(icc.size()));
   png_write_info(png, info);
   if (signal == Signal::limited_hlg) {
@@ -345,8 +346,21 @@ int main() {
       }
     }
     {
+      const auto path = path_for(".png");
+      write_sdr_png(path, Signal::gray_icc);
+      using namespace hdrbridge;
+      const auto cg = decode_preview(path, 3, {}, nullptr, {{InputGamut::dci_p3, InputTransfer::automatic}});
+      const auto tc = decode_preview(path, 3, {}, nullptr, {{InputGamut::automatic, InputTransfer::linear80}});
+      if (std::abs(nits(cg, 1) - 203 * 128.0 / 255) > .2 || std::abs(nits(tc, 1) - 80 * 128.0 / 255) > .2)
+        throw std::runtime_error("Gray ICC partial override changed the wrong transfer");
+    }
+    {
       const auto cmyk_tiff = path_for(".tif");
       write_tiled_cmyk_tiff(cmyk_tiff);
+      try {
+        hdrbridge::inspect(cmyk_tiff, {{hdrbridge::InputGamut::rec2020}});
+        throw std::runtime_error("CMYK accepted manual interpretation");
+      } catch (const hdrbridge::UnsupportedInterpretation&) {}
       const auto cmyk_preview = hdrbridge::decode_preview(cmyk_tiff, 16);
       if (!cmyk_preview.is_sdr || cmyk_preview.info.color_model != "CMYK" ||
           cmyk_preview.width != 16 || cmyk_preview.height != 16) {

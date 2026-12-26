@@ -6,6 +6,18 @@ import org.json.*;
 /** A detached task snapshot. Keys are also the native core option names. */
 final class Options {
   static final String PREFERENCES = "android_options_v3";
+  private static final int[] DISPLAY_ORDER = {0, 1, 5, 3, 2, 4, 6};
+  static int formatId(int row) { return DISPLAY_ORDER[row]; }
+  static int formatRow(int id) {
+    for (int i = 0; i < DISPLAY_ORDER.length; ++i) if (DISPLAY_ORDER[i] == id) return i;
+    return 0;
+  }
+  static String[] formatLabels() {
+    String[] items = new String[DISPLAY_ORDER.length];
+    for (int i = 0; i < items.length; ++i) items[i] = LABELS[formatId(i)];
+    return items;
+  }
+
   static final String[] MODES = {"ultrahdr", "png-pq16", "tiff-pq16", "jxl-pq16", "jxr-scrgb-fp16",
       "avif-pq10", "gainmap-extract"};
   static final String[] LABELS = {"Ultra HDR JPEG", "HDR PNG", "HDR TIFF", "JPEG XL",

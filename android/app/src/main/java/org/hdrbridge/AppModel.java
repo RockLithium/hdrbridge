@@ -22,6 +22,9 @@ final class AppModel {
   final ExecutorService executor = Executors.newSingleThreadExecutor();
   final ArrayList<Source> sources = new ArrayList<>();
   final ArrayList<Task> tasks = new ArrayList<>();
+  volatile boolean fp32;
+  int workingCode() { return fp32 ? 65536 : 0; }
+
   volatile boolean running, cancelled, updateInstalling;
   volatile Runnable listener;
   interface OpenSource { InputStream open() throws IOException; }
@@ -40,6 +43,7 @@ final class AppModel {
     final File file;
     final Revision revision;
     JSONObject info;
+    int decode;
     private int readers;
     private boolean retired;
     Snapshot(File file, Revision revision) {
@@ -66,6 +70,21 @@ final class AppModel {
     // UI cleanup must not wait for a provider read or native inspection on this source.
     private final Object cacheLock = new Object();
     private Snapshot cached;
+    volatile int color;
+    volatile long version;
+    private Revision lastKnown = Revision.UNKNOWN;
+
+    boolean applyColor(long expectedVersion, int value) {
+      synchronized (cacheLock) {
+        if (expectedVersion != version) return false;
+        JSONObject current = info;
+        if (value != 0 && current != null &&
+            (current.optBoolean("gainMapPresent") || "CMYK".equals(current.optString("colorModel"))))
+          return false;
+        color = value;
+        return true;
+      }
+    }
     volatile JSONObject info;
     String gainMapExtension() {
       JSONObject current = info;
@@ -98,6 +117,13 @@ final class AppModel {
         throw e;
       }
       synchronized (cacheLock) {
+        if ((lastKnown.size >= 0 && revision.size >= 0 && lastKnown.size != revision.size) ||
+            (lastKnown.modified > 0 && revision.modified > 0 && lastKnown.modified != revision.modified)) {
+          color = 0;
+          version++;
+        }
+        lastKnown = new Revision(revision.size >= 0 ? revision.size : lastKnown.size,
+                                 revision.modified > 0 ? revision.modified : lastKnown.modified);
         if (cached != null) cached.retire();
         cached = new Snapshot(staged, revision);
         return cached.acquire();
@@ -136,6 +162,7 @@ final class AppModel {
   }
   AppModel(Context c) {
     context = c;
+    fp32 = c.getSharedPreferences(UiStrings.PREFERENCES, 0).getBoolean("linear_fp32", false);
     try { ConversionWorkspace.cleanupAbandoned(c.getCacheDir()); }
     catch (IOException ignored) { /* Retry cleanup at a later launch. */ }
     File[] files = c.getCacheDir().listFiles();
@@ -155,6 +182,13 @@ final class AppModel {
         s.selected = true;
         return s;
       }
+    for (Task task : tasks) {
+      if (task.source.uri.equals(uri)) {
+        task.source.selected = true;
+        sources.add(task.source);
+        return task.source;
+      }
+    }
     Source s = new Source(uri, name);
     sources.add(s);
     return s;
@@ -213,8 +247,11 @@ final class AppModel {
       try {
         snapshot = s.snapshot(context.getCacheDir(), revision(s.uri),
             () -> context.getContentResolver().openInputStream(s.uri));
-        if (snapshot.info == null)
-          snapshot.info = new JSONObject(NativeBridge.inspect(snapshot.file.getAbsolutePath()));
+        int decode = s.color | workingCode();
+        if (snapshot.info == null || snapshot.decode != decode) {
+          snapshot.info = new JSONObject(NativeBridge.inspectWithColor(snapshot.file.getAbsolutePath(), decode));
+          snapshot.decode = decode;
+        }
         s.info = snapshot.info;
         s.error = "";
         return snapshot;
@@ -285,7 +322,20 @@ final class AppModel {
     changed();
     File output = null;
     ConversionWorkspace workspace = null;
-    try (Snapshot input = inspectNow(t.source)) {
+    final Snapshot lease;
+    final int decode;
+    try {
+      synchronized (t.source) {
+        lease = inspectNow(t.source);
+        decode = lease.decode;
+      }
+    } catch (Exception | OutOfMemoryError e) {
+      t.status = "Failed";
+      t.detail = e.getMessage();
+      changed();
+      return;
+    }
+    try (Snapshot input = lease) {
       if (cancelled)
         throw new InterruptedException("Cancelled");
       if (t.options.format == 6 && !input.info.optBoolean("gainMapPresent", false)) {
@@ -303,6 +353,7 @@ final class AppModel {
       workspace = ConversionWorkspace.create(context.getCacheDir(), extension);
       output = workspace.output();
       JSONObject nativeOptions = t.options.json();
+      if (t.options.format != 6) nativeOptions.put("decode", decode);
       if (t.options.photoFrame && t.options.format != 6) {
         File font = new File(context.getFilesDir(), "Roboto-Bold.ttf");
         try (InputStream in = context.getAssets().open("fonts/Roboto-Bold.ttf");

@@ -7,6 +7,7 @@
 #include "edit_panel.h"
 #include "pixel_list.h"
 #include "ui_language.h"
+#include <map>
 
 #include <Windows.h>
 #include <windowsx.h>
@@ -66,6 +67,7 @@ constexpr UINT WM_APP_TASK_OUTPUT = WM_APP + 9;
 constexpr UINT WM_APP_TASK_REORDER = WM_APP + 20;
 constexpr UINT WM_APP_PREVIEW_READY = WM_APP + 21;
 constexpr UINT WM_APP_PREVIEW_ERROR = WM_APP + 22;
+constexpr UINT WM_APP_CENTER_COMBO = WM_APP + 24;
 constexpr UINT WM_APP_QUEUE_SELECT_ALL = WM_APP + 23;
 constexpr UINT_PTR kProgressResetTimer = 1;
 constexpr UINT_PTR kUpdateCheckTimer = 2;
@@ -74,6 +76,7 @@ constexpr wchar_t kLayoutRegistryPath[] = L"Software\\HDR Bridge\\Desktop";
 constexpr UINT ID_CONTEXT_OPEN = 4001;
 constexpr UINT ID_CONTEXT_FOLDER = 4002;
 constexpr UINT ID_CONTEXT_REMOVE = 4003;
+constexpr UINT ID_INTERPRET_IMAGE = 4099;
 constexpr UINT ID_TASK_CLEAR_STATUS = 4010;
 constexpr UINT ID_TASK_DELETE = 4011;
 constexpr UINT ID_TASK_OPEN_SOURCE = 4012;
@@ -222,6 +225,7 @@ struct PreviewRequest {
   uint64_t generation = 0;
   std::filesystem::path path;
   std::shared_ptr<std::atomic_bool> cancel;
+  hdrbridge::DecodeOptions decode;
 };
 
 struct PreviewWorker {
@@ -236,7 +240,7 @@ struct PreviewWorker {
   ~PreviewWorker() { shutdown(); }
 
   void submit(HWND window, uint64_t generation, std::filesystem::path path,
-              std::shared_ptr<std::atomic_bool> cancel) {
+              std::shared_ptr<std::atomic_bool> cancel, hdrbridge::DecodeOptions decode) {
     {
       std::lock_guard<std::mutex> lock(mutex);
       if (stop) return;
@@ -245,7 +249,7 @@ struct PreviewWorker {
       }
       if (active_cancel) active_cancel->store(true);
       if (has_pending && pending.cancel) pending.cancel->store(true);
-      pending = {generation, std::move(path), std::move(cancel)};
+      pending = {generation, std::move(path), std::move(cancel), decode};
       has_pending = true;
     }
     cv.notify_one();
@@ -291,18 +295,22 @@ struct PreviewWorker {
       if (job.cancel && !job.cancel->load()) {
         try {
           auto image = hdrbridge::decode_preview(
-              job.path, std::numeric_limits<uint32_t>::max(), {}, job.cancel.get());
+              job.path, std::numeric_limits<uint32_t>::max(), {}, job.cancel.get(), job.decode);
           if (!job.cancel->load()) {
             std::vector<hdrbridge::preview::MipLevel> mip_levels;
-            try {
-              mip_levels = hdrbridge::preview::build_2x_mip_levels(
-                  image.width, image.height, image.rgba_fp16, 64u, job.cancel.get());
-            } catch (const std::exception&) {
-              mip_levels.clear();
-            }
-            hdrbridge::preview::premultiply_for_upload(image.rgba_fp16, job.cancel.get());
-            for (auto& level : mip_levels)
-              hdrbridge::preview::premultiply_for_upload(level.rgba_fp16, job.cancel.get());
+            auto prepare = [&]<class T>(std::vector<T>& pixels) {
+              try {
+                mip_levels = hdrbridge::preview::build_2x_mip_levels(
+                    image.width, image.height, pixels, 64u, job.cancel.get());
+              } catch (const std::exception&) {
+                mip_levels.clear();
+              }
+              hdrbridge::preview::premultiply_for_upload(pixels, job.cancel.get());
+              for (auto& level : mip_levels)
+                hdrbridge::preview::premultiply_for_upload(level.pixels<T>(), job.cancel.get());
+            };
+            if (image.linear_fp32) prepare(image.rgba_fp32);
+            else prepare(image.rgba_fp16);
             if (!job.cancel->load()) {
               auto payload = std::make_unique<PreviewPayload>(
                   PreviewPayload{job.generation, std::move(image), std::move(mip_levels)});
@@ -367,7 +375,34 @@ struct InspectedSource {
   hdrbridge::SourceInfo info;
 };
 
+struct SourceColors {
+  std::map<std::filesystem::path, std::pair<SourceStamp, hdrbridge::InputColor>> overrides;
+  hdrbridge::WorkingFormat working = hdrbridge::WorkingFormat::pq16;
+
+  hdrbridge::DecodeOptions get(const std::filesystem::path& path, const SourceStamp& stamp) {
+    auto it = overrides.find(path);
+    if (it != overrides.end() && stamp.revision.valid && stamp != it->second.first) {
+      overrides.erase(it);
+      it = overrides.end();
+    }
+    return {it != overrides.end() ? it->second.second : hdrbridge::InputColor{}, working};
+  }
+};
+
+constexpr int kFormatOrder[] = {0, 1, 5, 3, 2, 4, 6};
+
+int selected_format(HWND combo) {
+  const auto row = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+  return row >= 0 && row < int(std::size(kFormatOrder)) ? kFormatOrder[row] : 0;
+}
+void select_format(HWND combo, int id) {
+  auto row = std::find(std::begin(kFormatOrder), std::end(kFormatOrder), id);
+  SendMessageW(combo, CB_SETCURSEL, row == std::end(kFormatOrder) ? 0 : row - kFormatOrder, 0);
+}
+
 struct AppState {
+  SourceColors colors;
+  std::atomic<hdrbridge::WorkingFormat> task_format{hdrbridge::WorkingFormat::pq16};
   PixelList files_view, tasks_view;
   HWND window = nullptr;
   HWND open = nullptr;
@@ -476,6 +511,11 @@ struct AppState {
   int drag_task = -1;
   std::atomic_bool cancel{false};
   bool running = false;
+  HWND settings_window = nullptr;
+  bool install_after_settings = false;
+  HWND update_owner() const { return settings_window ? settings_window : window; }
+  HWND working_format_control = nullptr;
+  DWORD appearance = 0;
   bool dark = false;
   int right_panel_width = 620;
   int tri_left_width = 500;
@@ -746,15 +786,16 @@ void draw_mixed_multiline(HDC dc, HFONT primary_font, HFONT cjk_font,
 bool draw_combobox_item(const DRAWITEMSTRUCT* draw, HWND window, HFONT primary_font,
                         HFONT cjk_font, bool dark, COLORREF text_color,
                         COLORREF muted_color, COLORREF surface_color) {
-  if (!draw || draw->CtlType != ODT_COMBOBOX ||
-      draw->itemID == static_cast<UINT>(-1)) {
-    return false;
+  if (!draw || draw->CtlType != ODT_COMBOBOX) return false;
+  if (draw->itemState & ODS_COMBOBOXEDIT) {
+    InvalidateRect(draw->hwndItem, nullptr, FALSE);
+    return true;
   }
-  const bool in_edit = (draw->itemState & ODS_COMBOBOXEDIT) != 0;
+  if (draw->itemID == static_cast<UINT>(-1)) return false;
   const bool selected = (draw->itemState & ODS_SELECTED) != 0;
   const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
   COLORREF fg = disabled ? muted_color : text_color;
-  if (!in_edit) {
+  {
     const COLORREF bg = selected
         ? (dark ? RGB(58, 96, 148) : GetSysColor(COLOR_HIGHLIGHT))
         : surface_color;
@@ -774,7 +815,7 @@ bool draw_combobox_item(const DRAWITEMSTRUCT* draw, HWND window, HFONT primary_f
       text.resize(static_cast<size_t>(copied));
       RECT tr = draw->rcItem;
       const UINT dpi = GetDpiForWindow(window);
-      const int pad_x = MulDiv(in_edit ? 3 : 8, dpi, 96);
+      const int pad_x = MulDiv(8, dpi, 96);
       tr.left += pad_x;
       tr.right -= pad_x;
       SetTextColor(draw->hDC, fg);
@@ -816,7 +857,8 @@ void draw_combo_chrome(HDC dc, HWND control, RECT rc, bool dark,
   DeleteObject(bg_brush);
   const bool disabled = !IsWindowEnabled(control);
   const bool dropped = SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) != 0;
-  const bool hot = GetPropW(control, L"HBHot") != nullptr || GetFocus() == control;
+  const bool hot = GetPropW(control, L"HBHot") != nullptr;
+  const bool keyboard = GetFocus() == control && GetPropW(control, L"HBKeyboard");
   const UINT dpi = GetDpiForWindow(control);
   const COLORREF fill_color = disabled
       ? (dark ? RGB(30, 33, 38) : RGB(240, 242, 245))
@@ -825,7 +867,7 @@ void draw_combo_chrome(HDC dc, HWND control, RECT rc, bool dark,
       : surface_color;
   const COLORREF border_color = disabled
       ? (dark ? RGB(58, 63, 70) : RGB(208, 214, 220))
-      : dropped || GetFocus() == control ? outline(dark, true)
+      : dropped || keyboard ? outline(dark, true)
       : hot ? tint(outline(dark), text_color, 25) : outline(dark);
   rounded_box(dc, rc, fill_color, border_color, 4);
   const int cx = rc.right - btn_w / 2 - MulDiv(1, dpi, 96);
@@ -977,6 +1019,21 @@ void refresh_rich_mixed_style(HWND rich, HFONT primary_font, COLORREF bg, COLORR
   set_rich_text_mixed(rich, current, primary_font, fg, true);
 }
 
+constexpr int kComboRows = 7;
+
+void size_combo_items(HWND combo, LRESULT selection, LRESULT item) {
+  SendMessageW(combo, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), selection);
+  SendMessageW(combo, CB_SETITEMHEIGHT, 0, item);
+  SendMessageW(combo, CB_SETMINVISIBLE, kComboRows, 0);
+}
+
+int combo_full_height(HWND combo) {
+  RECT bounds{};
+  GetWindowRect(combo, &bounds);
+  const int item = static_cast<int>(SendMessageW(combo, CB_GETITEMHEIGHT, 0, 0));
+  return static_cast<int>(bounds.bottom - bounds.top) + kComboRows * item + 2 * GetSystemMetrics(SM_CYBORDER);
+}
+
 void apply_fonts(AppState* state) {
   const wchar_t* english_family = ui_english_font_family();
   const wchar_t* cjk_family = ui_cjk_font_family();
@@ -1033,8 +1090,7 @@ void apply_fonts(AppState* state) {
       wchar_t cls[64]{};
       GetClassNameW(child, cls, 64);
       if (_wcsicmp(cls, L"ComboBox") == 0) {
-        SendMessageW(child, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), update->combo_sel_h);
-        SendMessageW(child, CB_SETITEMHEIGHT, 0, update->combo_list_h);
+        size_combo_items(child, update->combo_sel_h, update->combo_list_h);
       }
     }
     return TRUE;
@@ -1067,7 +1123,7 @@ void apply_fonts(AppState* state) {
 }
 
 void apply_theme(AppState* state) {
-  state->dark = system_prefers_dark();
+  state->dark = state->appearance == 0 ? system_prefers_dark() : state->appearance == 2;
   state->background_color = state->dark ? RGB(25, 27, 30) : RGB(243, 245, 247);
   state->surface_color = state->dark ? RGB(34, 37, 42) : RGB(255, 255, 255);
   state->text_color = state->dark ? RGB(235, 239, 243) : RGB(28, 35, 43);
@@ -1089,6 +1145,9 @@ void apply_theme(AppState* state) {
   EnumChildWindows(state->window, [](HWND child, LPARAM parameter) -> BOOL {
     const bool dark = parameter != 0;
     SetWindowTheme(child, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    wchar_t cls[32]{};
+    GetClassNameW(child, cls, 32);
+    if (!_wcsicmp(cls, WC_COMBOBOXW)) hdrbridge::desktop::theme_combo_list(child, dark);
     return TRUE;
   }, state->dark ? 1 : 0);
   refresh_rich_mixed_style(state->inspector, state->font, state->surface_color, state->text_color);
@@ -1453,7 +1512,7 @@ void load_conversion_settings(AppState* state) {
       opt.suffix = default_suffix_for_format(i, opt.transfer);
     }
   }
-  SendMessageW(state->format, CB_SETCURSEL, state->active_format, 0);
+  select_format(state->format, state->active_format);
   SendMessageW(state->use_suffix, BM_SETCHECK,
                state->use_suffix_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
   state->last_encoding_format = -1;
@@ -1469,7 +1528,7 @@ void reset_conversion_settings(AppState* state) {
   state->active_format = 0;
   state->use_suffix_enabled = true;
   state->last_encoding_format = -1;
-  SendMessageW(state->format, CB_SETCURSEL, 0, 0);
+  select_format(state->format, 0);
   SendMessageW(state->use_suffix, BM_SETCHECK, BST_CHECKED, 0);
   state->updating_suffix_ui = true;
   set_rich_editable_text(state, state->name_suffix, L"_ultrahdr");
@@ -1494,7 +1553,7 @@ void save_layout(AppState* state) {
   auto saved_options = state->has_main_backup ? state->backup_format_options : state->format_options;
   const int format_index = state->has_main_backup
       ? state->backup_active_format
-      : std::clamp(static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
+      : std::clamp(selected_format(state->format), 0, 6);
   const bool use_suffix_to_save = state->has_main_backup
       ? state->backup_use_suffix
       : (SendMessageW(state->use_suffix, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1670,7 +1729,13 @@ void paint_button(AppState* s, const NMCUSTOMDRAW& nm) {
     fg = s->muted_text_color;
     edge = tint(s->background_color, edge, 60);
   } else {
-    if (button == s->cancel_button && s->running) {
+    if (s->settings_window && GetDlgCtrlID(button) == IDOK) {
+      fill = edge = dark ? RGB(164, 204, 255) : RGB(29, 93, 161);
+      fg = dark ? RGB(12, 43, 76) : RGB(255, 255, 255);
+    } else if (GetPropW(button, L"SettingsLink")) {
+      fill = edge = s->background_color;
+      fg = dark ? RGB(164, 204, 255) : RGB(29, 93, 161);
+    } else if (button == s->cancel_button && s->running) {
       fill = dark ? RGB(88, 47, 50) : RGB(255, 229, 227);
       edge = dark ? RGB(113, 62, 64) : RGB(244, 200, 197);
       fg = red;
@@ -1805,12 +1870,13 @@ LRESULT CALLBACK mixed_static_subclass(HWND control, UINT message, WPARAM wparam
       text.resize(static_cast<size_t>(len));
       const LONG_PTR style = GetWindowLongPtrW(control, GWL_STYLE);
       const LONG_PTR align = style & SS_TYPEMASK;
-      UINT flags = (control == state->status ? DT_VCENTER : DT_TOP) | (align == SS_CENTER ? DT_CENTER :
+      UINT flags = ((control == state->status || (style & SS_CENTERIMAGE)) ? DT_VCENTER : DT_TOP) | (align == SS_CENTER ? DT_CENTER :
                              align == SS_RIGHT ? DT_RIGHT : DT_LEFT);
       if ((style & SS_PATHELLIPSIS) == SS_PATHELLIPSIS) flags |= DT_PATH_ELLIPSIS;
       else if ((style & SS_ENDELLIPSIS) == SS_ENDELLIPSIS) flags |= DT_END_ELLIPSIS;
       HFONT primary = control == state->title ? state->title_font :
                       control == state->version ? state->version_font : state->font;
+      if (GetPropW(control, L"HBMuted")) SetTextColor(dc, state->muted_text_color);
       draw_mixed_text(dc, primary, state->cjk_font, text, rc, flags);
     }
     EndPaint(control, &ps);
@@ -1819,9 +1885,43 @@ LRESULT CALLBACK mixed_static_subclass(HWND control, UINT message, WPARAM wparam
   return DefSubclassProc(control, message, wparam, lparam);
 }
 
+void combo_notification(WPARAM wp, LPARAM lp) {
+  auto combo = reinterpret_cast<HWND>(lp);
+  if (!combo) return;
+  if (HIWORD(wp) == CBN_DROPDOWN) {
+    // The list is positioned by Win32 after the parent receives CBN_DROPDOWN.
+    PostMessageW(combo, WM_APP_CENTER_COMBO, 0, 0);
+  } else if (HIWORD(wp) == CBN_CLOSEUP || HIWORD(wp) == CBN_SELCHANGE) {
+    InvalidateRect(combo, nullptr, FALSE);
+  }
+}
+
 LRESULT CALLBACK combo_mixed_subclass(HWND control, UINT message, WPARAM wparam,
                                         LPARAM lparam, UINT_PTR, DWORD_PTR data) {
   auto* state = reinterpret_cast<AppState*>(data);
+  if (message == WM_APP_CENTER_COMBO) {
+    COMBOBOXINFO info{sizeof(info)};
+    if (GetComboBoxInfo(control, &info) && IsWindowVisible(info.hwndList)) {
+      RECT list{};
+      GetClientRect(info.hwndList, &list);
+      const int height = static_cast<int>(SendMessageW(control, CB_GETITEMHEIGHT, 0, 0));
+      const int count = static_cast<int>(SendMessageW(control, CB_GETCOUNT, 0, 0));
+      const int index = static_cast<int>(SendMessageW(control, CB_GETCURSEL, 0, 0));
+      const int rows = height > 0 ? list.bottom / height : 0;
+      if (index >= 0 && rows > 0 && count > rows)
+        SendMessageW(control, CB_SETTOPINDEX, std::clamp(index - rows / 2, 0, count - rows), 0);
+    }
+    InvalidateRect(control, nullptr, FALSE);
+    return 0;
+  }
+  if (message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_KEYDOWN ||
+      message == WM_LBUTTONDOWN) {
+    if (message == WM_KEYDOWN || (message == WM_SETFOCUS && !(GetKeyState(VK_LBUTTON) & 0x8000)))
+      SetPropW(control, L"HBKeyboard", reinterpret_cast<HANDLE>(1));
+    else
+      RemovePropW(control, L"HBKeyboard");
+    InvalidateRect(control, nullptr, FALSE);
+  }
   if (message == WM_MOUSEMOVE) {
     if (!GetPropW(control, L"HBHot")) {
       SetPropW(control, L"HBHot", reinterpret_cast<HANDLE>(1));
@@ -1836,9 +1936,13 @@ LRESULT CALLBACK combo_mixed_subclass(HWND control, UINT message, WPARAM wparam,
     return 1;
   } else if (message == WM_PAINT && state && state->font) {
     PAINTSTRUCT ps{};
-    HDC dc = BeginPaint(control, &ps);
+    HDC target = BeginPaint(control, &ps);
     RECT rc{};
     GetClientRect(control, &rc);
+    HDC buffer = CreateCompatibleDC(target);
+    HBITMAP bitmap = buffer ? CreateCompatibleBitmap(target, rc.right, rc.bottom) : nullptr;
+    HGDIOBJ previous = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+    HDC dc = previous ? buffer : target;
     const bool disabled = !IsWindowEnabled(control);
     const UINT dpi = GetDpiForWindow(control);
     const int btn_w = MulDiv(22, dpi, 96);
@@ -1863,12 +1967,26 @@ LRESULT CALLBACK combo_mixed_subclass(HWND control, UINT message, WPARAM wparam,
         }
       }
     }
+    if (previous) {
+      BitBlt(target, 0, 0, rc.right, rc.bottom, buffer, 0, 0, SRCCOPY);
+      SelectObject(buffer, previous);
+    }
+    if (bitmap) DeleteObject(bitmap);
+    if (buffer) DeleteDC(buffer);
     EndPaint(control, &ps);
     return 0;
   } else if (message == WM_NCDESTROY) {
+    RemovePropW(control, L"HBKeyboard");
     RemovePropW(control, L"HBHot");
   }
   return DefSubclassProc(control, message, wparam, lparam);
+}
+
+// On focus changes Win32 fills the selection field before WM_DRAWITEM.
+// Keep the previous frame intact until the buffered WM_PAINT replaces it.
+bool buffered_combo_field(LPARAM control) {
+  DWORD_PTR data{};
+  return GetWindowSubclass(reinterpret_cast<HWND>(control), combo_mixed_subclass, 1, &data) != FALSE;
 }
 
 void update_rich_insets(HWND control) {
@@ -2037,6 +2155,7 @@ std::wstring source_summary(const hdrbridge::SourceInfo& i) {
       << HB_UI("\r\n\r\nCONTAINER\r\n") << widen(i.container_brand)
       << L"\r\n" << widen(i.codec);
 
+  if (!i.interpretation.empty()) out << HB_UI("\r\nInterpretation  ") << widen(i.interpretation);
   if (i.gain_map_present) {
     out << HB_UI("\r\n\r\nBASE RENDITION\r\n")
         << i.base_width << L" × " << i.base_height << L"  •  "
@@ -2314,7 +2433,7 @@ void update_output_preview(AppState* state) {
         : (entered_base.empty() ? preview_source.stem().wstring() : entered_base);
     request.suffix = SendMessageW(state->use_suffix, BM_GETCHECK, 0, 0) == BST_CHECKED
         ? control_text(state->name_suffix) : L"";
-    const int format_index = static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0));
+    const int format_index = selected_format(state->format);
     request.mode = mode_for_index(format_index);
     const int gainmap_format = static_cast<int>(SendMessageW(
         state->gainmap_export_format, CB_GETCURSEL, 0, 0));
@@ -2360,7 +2479,7 @@ void update_luma_summary(AppState* state) {
 TaskOptions capture_task_options(AppState* state) {
   TaskOptions captured;
   const int index = std::clamp(
-      static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
+      selected_format(state->format), 0, 6);
   const auto& opt = state->format_options[static_cast<size_t>(index)];
   captured.mode = mode_for_index(index);
   auto& options = captured.conversion;
@@ -2525,7 +2644,7 @@ void restore_main_options_after_edit(AppState* state) {
         state->luma_midtone_follow, state->luma_color_boost, state->photo_frame_enabled);
   }
   update_luma_summary(state);
-  SendMessageW(state->format, CB_SETCURSEL, state->active_format, 0);
+  select_format(state->format, state->active_format);
   SendMessageW(state->source_folder, BM_SETCHECK,
                state->use_source_folder ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(state->collision, CB_SETCURSEL, std::clamp(state->backup_collision, 0, 1), 0);
@@ -2614,7 +2733,7 @@ void add_or_update_task(AppState* state) {
 
 void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   const int index = std::clamp(
-      static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
+      selected_format(state->format), 0, 6);
   state->active_format = index;
   auto& opt = state->format_options[static_cast<size_t>(index)];
 
@@ -2833,7 +2952,7 @@ void layout(AppState* s, int width, int height) {
   const bool show_left = !tri || (!s->left_collapsed && (!single || s->prefer_left));
   const bool show_right = !tri || (!s->right_collapsed && (!single || !s->prefer_left));
 
-  const int format_index = static_cast<int>(SendMessageW(s->format, CB_GETCURSEL, 0, 0));
+  const int format_index = selected_format(s->format);
   const auto& opt = s->format_options[static_cast<size_t>(std::clamp(format_index, 0, 6))];
   const bool rep_out = format_index == 3 || format_index == 5;
   const int tr_idx = std::clamp(opt.transfer, 0, rep_out ? 2 : 1);
@@ -3007,17 +3126,17 @@ void layout(AppState* s, int width, int height) {
     ShowWindow(s->gamut, (uhdr_out || sel_gamut) ? SW_SHOW : SW_HIDE);
 
     defer_move(s->output_label, right_x, exp_top + 3, right_width, section_height);
-    defer_move(s->format, right_x, format_y, right_width, 220);
-    defer_move(s->representation, right_x, color_row_y, right_width, 150);
+    defer_move(s->format, right_x, format_y, right_width, combo_full_height(s->format));
+    defer_move(s->representation, right_x, color_row_y, right_width, combo_full_height(s->representation));
     const int gainmap_option_gap = 8;
     const int gainmap_option_width = (right_width - gainmap_option_gap) / 2;
-    defer_move(s->gamut, right_x, color_row_y, right_width, 150);
-    defer_move(s->transfer, right_x, transfer_row_y, right_width, 170);
-    defer_move(s->gainmap_resolution, right_x, parameter_row_y, gainmap_option_width, 150);
+    defer_move(s->gamut, right_x, color_row_y, right_width, combo_full_height(s->gamut));
+    defer_move(s->transfer, right_x, transfer_row_y, right_width, combo_full_height(s->transfer));
+    defer_move(s->gainmap_resolution, right_x, parameter_row_y, gainmap_option_width, combo_full_height(s->gainmap_resolution));
     defer_move(s->gainmap_channels, right_x + gainmap_option_width + gainmap_option_gap,
-               parameter_row_y, right_width - gainmap_option_width - gainmap_option_gap, 150);
-    defer_move(s->tiff_compression, right_x, parameter_row_y, right_width, 150);
-    defer_move(s->gainmap_export_format, right_x, color_row_y, right_width, 150);
+               parameter_row_y, right_width - gainmap_option_width - gainmap_option_gap, combo_full_height(s->gainmap_channels));
+    defer_move(s->tiff_compression, right_x, parameter_row_y, right_width, combo_full_height(s->tiff_compression));
+    defer_move(s->gainmap_export_format, right_x, color_row_y, right_width, combo_full_height(s->gainmap_export_format));
     const int option_gap = 6;
     const int option_width = (right_width - option_gap * 3) / 4;
     defer_move(s->lossless, right_x, options_y, option_width, 28);
@@ -3036,7 +3155,7 @@ void layout(AppState* s, int width, int height) {
     defer_move(s->name_suffix, right_x + right_width * 59 / 100, name_y,
                right_width * 41 / 100, name_height);
     const int collision_width = right_width * 70 / 100;
-    defer_move(s->collision, right_x, collision_y, collision_width, 110);
+    defer_move(s->collision, right_x, collision_y, collision_width, combo_full_height(s->collision));
     defer_move(s->use_suffix, right_x + collision_width + 8, collision_y,
                right_width - collision_width - 8, collision_height);
     const int action_gap = 10;
@@ -3095,7 +3214,7 @@ void request_preview(AppState* state, const std::filesystem::path& path) {
   state->preview_source = path;
   const auto cancel = std::make_shared<std::atomic_bool>(false);
   state->preview_cancel = cancel;
-  state->preview_worker.submit(state->window, generation, path, cancel);
+  state->preview_worker.submit(state->window, generation, path, cancel, state->colors.get(path, source_stamp(path)));
 }
 
 size_t source_index(const AppState* state, const std::filesystem::path& path) {
@@ -3131,7 +3250,7 @@ hdrbridge::SourceInfo inspect_for_display(AppState* state, const std::filesystem
   const auto stamp = source_stamp(path);
   const bool hit = stamp.revision.valid && index < state->input_infos.size() &&
       state->input_infos[index] && state->input_infos[index]->stamp == stamp;
-  auto info = hit ? state->input_infos[index]->info : hdrbridge::inspect(path);
+  auto info = hit ? state->input_infos[index]->info : hdrbridge::inspect(path, state->colors.get(path, stamp));
   if (!hit) store_inspection(state, {path, stamp, info});
   set_inspector_text(state, source_summary(info), true);
   if (force_preview || !hit || state->preview_source != path) request_preview(state, path);
@@ -3257,11 +3376,10 @@ void choose_source(AppState* state) {
     return;
   }
   const COMDLG_FILTERSPEC canonical_filters[] = {
-      {HB_UI("All supported images"), L"*.avif;*.bmp;*.gif;*.webp;*.heif;*.heic;*.hif;*.hsp;*.jpg;*.jpeg;*.jpe;*.jfif;*.jxl;*.jxr;*.wdp;*.hdp;*.png;*.tif;*.tiff"},
+      {HB_UI("All supported images"), L"*.avif;*.bmp;*.gif;*.heif;*.heic;*.hif;*.hsp;*.jpg;*.jpeg;*.jpe;*.jfif;*.jxl;*.jxr;*.wdp;*.hdp;*.png;*.tif;*.tiff;*.webp"},
       {L"AVIF (*.avif)", L"*.avif"},
       {L"BMP (*.bmp)", L"*.bmp"},
       {L"GIF (*.gif)", L"*.gif"},
-      {L"WebP (*.webp)", L"*.webp"},
       {L"HEIF (*.heif;*.heic;*.hif)", L"*.heif;*.heic;*.hif"},
       {L"Panasonic HLG Photo (*.hsp)", L"*.hsp"},
       {L"JPEG (*.jpg;*.jpeg;*.jpe;*.jfif)", L"*.jpg;*.jpeg;*.jpe;*.jfif"},
@@ -3269,6 +3387,7 @@ void choose_source(AppState* state) {
       {L"JPEG XR (*.jxr;*.wdp;*.hdp)", L"*.jxr;*.wdp;*.hdp"},
       {L"PNG (*.png)", L"*.png"},
       {L"TIFF (*.tif;*.tiff)", L"*.tif;*.tiff"},
+      {L"WebP (*.webp)", L"*.webp"},
       {HB_UI("All files (*.*)"), L"*.*"}};
   DWORD options = 0;
   dialog->GetOptions(&options);
@@ -3423,6 +3542,7 @@ void clear_sources(AppState* state) {
 
 void set_running(AppState* state, bool running) {
   state->running = running;
+  if (state->working_format_control) EnableWindow(state->working_format_control, !running);
   EnableWindow(state->open, !running);
   EnableWindow(state->format, !running);
   EnableWindow(state->gamut, !running);
@@ -3475,7 +3595,7 @@ void start_task_queue(AppState* state,
     return;
   }
   const HWND window = state->window;
-  std::thread([state, window, tasks, runnable] {
+  std::thread([state, window, tasks, runnable, colors = state->colors]() mutable {
     try {
       std::vector<hdrbridge::ConversionResult> results;
       size_t succeeded = 0, skipped = 0, failed = 0;
@@ -3492,14 +3612,17 @@ void start_task_queue(AppState* state,
             if (PostMessageW(window, WM_APP_SOURCE_INFO, success, reinterpret_cast<LPARAM>(inspected.get())))
               inspected.release();
           };
-          hdrbridge::SourceInfo info;
+          auto conversion = tasks[index].options.conversion;
+          auto decode = colors.get(source, inspected->stamp);
+          decode.working = state->task_format.load();
+          if (conversion.mode != "gainmap-extract") conversion.decode = decode;
           try {
-            info = hdrbridge::inspect(source);
+            inspected->info = hdrbridge::inspect(source, decode);
           } catch (...) {
             publish(false);
             throw;
           }
-          inspected->info = info;
+          const auto info = inspected->info;
           publish(true);
           if (tasks[index].options.mode == L"gainmap-extract" && !info.gain_map_present) {
             ++skipped;
@@ -3522,7 +3645,7 @@ void start_task_queue(AppState* state,
                   index, resolved_output}));
           auto result = hdrbridge::convert(
               tasks[index].source, resolved_output,
-              tasks[index].options.conversion,
+              conversion,
               [window, index, ordinal, count = runnable.size()](int value, const std::string& stage) {
                 const int overall = static_cast<int>(
                     (ordinal * 100u + static_cast<size_t>(value)) / count);
@@ -3599,6 +3722,20 @@ void set_update_available_indicator(AppState* state, bool available) {
   layout(state, client.right, client.bottom);
 }
 
+void launch_ready_update(AppState* state) {
+  if (!state->ready_installer || state->running) return;
+  if (state->settings_window) {
+    state->install_after_settings = true;
+    SendMessageW(state->settings_window, WM_CLOSE, 0, 0);
+    return;
+  }
+  std::string error;
+  if (!hdrbridge::app_update::launch_installer(*state->ready_installer, &error)) {
+    state->ready_installer.reset();
+    ui::message_box(state->window, widen(error).c_str(), HB_UI("Update failed"), MB_OK | MB_ICONERROR);
+  } else PostMessageW(state->window, WM_CLOSE, 0, 0);
+}
+
 void start_update_check(AppState* state, bool manual) {
   if (state->update_busy || state->update_prompt_open) {
     if (manual) {
@@ -3618,23 +3755,14 @@ void start_update_check(AppState* state, bool manual) {
       state->ready_installer.reset();
     } else {
       if (state->running) {
-        ui::message_box(state->window, HB_UI("Finish the current conversion before installing."), HB_UI("Update ready"), MB_OK | MB_ICONINFORMATION);
+        ui::message_box(state->update_owner(), HB_UI("Finish the current conversion before installing."), HB_UI("Update ready"), MB_OK | MB_ICONINFORMATION);
       } else {
-        const auto installer = *state->ready_installer;
         state->update_prompt_open = true;
         const int choice = ui::message_box(
-            state->window, HB_UI("The installer was verified. Launch it now?"),
+            state->update_owner(), HB_UI("The installer was verified. Launch it now?"),
             HB_UI("Update ready"), MB_YESNO | MB_ICONQUESTION);
         state->update_prompt_open = false;
-        if (choice == IDYES) {
-          std::string error;
-          if (!hdrbridge::app_update::launch_installer(installer, &error)) {
-            state->ready_installer.reset();
-            ui::message_box(state->window, widen(error).c_str(), HB_UI("Update failed"), MB_OK | MB_ICONERROR);
-          } else {
-            PostMessageW(state->window, WM_CLOSE, 0, 0);
-          }
-        }
+        if (choice == IDYES) launch_ready_update(state);
       }
       return;
     }
@@ -3657,7 +3785,7 @@ void start_update_check(AppState* state, bool manual) {
       const auto wait_text = HB_UI("Please wait ") + std::to_wstring(seconds) +
           HB_UI(" seconds before checking again.");
       append_log(state, wait_text);
-      ui::message_box(state->window, wait_text.c_str(), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
+      ui::message_box(state->update_owner(), wait_text.c_str(), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
     }
     schedule_update_check_timer(state);
     return;
@@ -3674,12 +3802,40 @@ void start_update_check(AppState* state, bool manual) {
   }).detach();
 }
 
+void change_language(AppState* state, bool chinese) {
+  HWND window = state->window;
+  if (chinese == ui::chinese) return;
+  ui::chinese = chinese;
+  ui::apply_dialog_language();
+  ui::refresh();
+  apply_fonts(state);
+  refresh_inspector(state);
+  refresh_activity(state);
+  set_base_name_cue(state, state->inputs.size() > 1u ? HB_UI("Per-source base names")
+                                                         : HB_UI("Base name"));
+  RECT client{};
+  GetClientRect(window, &client);
+  layout(state, client.right, client.bottom);
+  RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+  RedrawWindow(state->title, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+}
+
+}  // namespace
+#include "input_dialog.h"
+namespace {
+
 LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   auto* state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
   if (message == WM_CREATE) {
     LoadLibraryW(L"msftedit.dll");
     auto owned = std::make_unique<AppState>();
     ui::load_language();
+    DWORD fp32 = 0, bytes = sizeof(fp32);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\HDR Bridge\\Desktop", L"LinearFP32",
+                     RRF_RT_REG_DWORD, nullptr, &fp32, &bytes) == ERROR_SUCCESS && fp32)
+      owned->colors.working = hdrbridge::WorkingFormat::linear_fp32;
+    owned->appearance = std::min<DWORD>(2, read_layout_value(L"Appearance").value_or(0));
+    owned->task_format.store(owned->colors.working);
     owned->window = window;
     owned->title = add_control(window, L"STATIC", L"HDR Bridge", SS_LEFT | SS_NOTIFY, IDC_TITLE);
     owned->version = add_control(window, L"STATIC", HDRBRIDGE_VERSION_WIDE, SS_NOTIFY, IDC_VERSION);
@@ -3779,16 +3935,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     configure_rich(owned->inspector, false);
     constexpr DWORD kComboStyle = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL;
     owned->format = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_FORMAT);
-    for (const wchar_t* item : {L"Ultra HDR JPEG",
-                                L"HDR PNG",
-                                L"HDR TIFF",
-                                L"JPEG XL",
-                                L"JPEG XR FP16",
-                                L"HDR AVIF",
-                                HB_UI("Extract Gain Map")}) {
-      ui::send(owned->format, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
-    }
-    SendMessageW(owned->format, CB_SETCURSEL, 0, 0);
+    const wchar_t* format_labels[] = {L"Ultra HDR JPEG", L"HDR PNG", L"HDR TIFF", L"JPEG XL",
+                                      L"JPEG XR FP16", L"HDR AVIF", HB_UI("Extract Gain Map")};
+    for (int id : kFormatOrder)
+      ui::send(owned->format, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format_labels[id]));
+    select_format(owned->format, 0);
     owned->gamut = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_GAMUT);
     owned->transfer = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_TRANSFER);
     owned->representation = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_REPRESENTATION);
@@ -3978,7 +4129,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         auto* info = reinterpret_cast<NMTTDISPINFOW*>(lparam);
         static std::wstring tooltip;
         tooltip = ui::render(info->hdr.idFrom == reinterpret_cast<UINT_PTR>(state->title)
-            ? HB_UI("Switch to Simplified Chinese") : HB_UI("Check for updates"));
+            ? HB_UI("Settings") : HB_UI("Check for updates"));
         info->lpszText = tooltip.data();
         return 0;
       }
@@ -4043,13 +4194,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       state->update_manual_requested = false;
       if (!result->release) {
         schedule_update_check_timer(state);
-        if (result->manual) ui::message_box(window, widen(result->error).c_str(), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
+        if (result->manual) ui::message_box(state->update_owner(), widen(result->error).c_str(), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
         return 0;
       }
       const auto comparison = hdrbridge::app_update::compare_versions(result->release->version, HDRBRIDGE_VERSION_STRING);
       if (!comparison) {
         schedule_update_check_timer(state);
-        if (result->manual) ui::message_box(window, HB_UI("The release version could not be compared."), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
+        if (result->manual) ui::message_box(state->update_owner(), HB_UI("The release version could not be compared."), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
         return 0;
       }
       if (result->from_network) {
@@ -4062,7 +4213,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         write_layout_utf8(L"UpdateCachedRelease", "");
         set_update_available_indicator(state, false);
         schedule_update_check_timer(state);
-        if (result->manual) ui::message_box(window, HB_UI("You have the latest version."), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
+        if (result->manual) ui::message_box(state->update_owner(), HB_UI("You have the latest version."), HB_UI("Update check"), MB_OK | MB_ICONINFORMATION);
         return 0;
       }
       if (state->ready_installer &&
@@ -4079,6 +4230,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       set_update_available_indicator(state, true);
       schedule_update_check_timer(state);
       if (!result->manual) {
+        if (state->settings_window) return 0;
         if (state->offered_update_version == result->release->version) return 0;
         state->offered_update_version = result->release->version;
         if (state->running) {
@@ -4091,7 +4243,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       if (state->update_prompt_open) return 0;
       const auto prompt = HB_UI("Version ") + widen(result->release->version) + HB_UI(" is available. Download the installer?");
       state->update_prompt_open = true;
-      const int download_choice = ui::message_box(window, prompt.c_str(), HB_UI("Update available"), MB_YESNO | MB_ICONQUESTION);
+      const int download_choice = ui::message_box(state->update_owner(), prompt.c_str(), HB_UI("Update available"), MB_YESNO | MB_ICONQUESTION);
       state->update_prompt_open = false;
       if (download_choice != IDYES) return 0;
       state->ready_installer.reset();
@@ -4112,7 +4264,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         write_layout_qword(L"UpdateCheckedOkMs", 0);
         write_layout_qword(L"UpdateAttemptedMs", now_epoch_ms());
         schedule_update_check_timer(state);
-        ui::message_box(window, widen(result->error).c_str(), HB_UI("Update download failed"), MB_OK | MB_ICONERROR);
+        ui::message_box(state->update_owner(), widen(result->error).c_str(), HB_UI("Update download failed"), MB_OK | MB_ICONERROR);
         return 0;
       }
       schedule_update_check_timer(state);
@@ -4123,17 +4275,9 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return 0;
       }
       state->update_prompt_open = true;
-      const int launch_choice = ui::message_box(window, HB_UI("The installer was verified. Launch it now?"), HB_UI("Update ready"), MB_YESNO | MB_ICONQUESTION);
+      const int launch_choice = ui::message_box(state->update_owner(), HB_UI("The installer was verified. Launch it now?"), HB_UI("Update ready"), MB_YESNO | MB_ICONQUESTION);
       state->update_prompt_open = false;
-      if (launch_choice == IDYES) {
-        std::string error;
-        if (!hdrbridge::app_update::launch_installer(installer, &error)) {
-          state->ready_installer.reset();
-          ui::message_box(window, widen(error).c_str(), HB_UI("Update failed"), MB_OK | MB_ICONERROR);
-        } else {
-          PostMessageW(window, WM_CLOSE, 0, 0);
-        }
-      }
+      if (launch_choice == IDYES) launch_ready_update(state);
       return 0;
     }
     case WM_APP_TASK_REORDER: {
@@ -4167,6 +4311,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         state->files_view.select(selected, false, state->files_view.selected(selected));
         if (static_cast<size_t>(selected) >= state->inputs.size()) return 0;
         HMENU menu = CreatePopupMenu();
+        const auto selection = state->files_view.selection();
+        const bool interpretable = !state->running && !selection.empty();
+        ui::append_menu(menu, interpretable ? MF_STRING : MF_STRING | MF_GRAYED,
+                        ID_INTERPRET_IMAGE, HB_UI("Interpret Image…"));
+        ui::append_menu(menu, MF_SEPARATOR, 0, nullptr);
         ui::append_menu(menu, MF_STRING, ID_CONTEXT_OPEN, HB_UI("Open file"));
         ui::append_menu(menu, MF_STRING, ID_CONTEXT_FOLDER, HB_UI("Open containing folder"));
         ui::append_menu(menu, MF_SEPARATOR, 0, nullptr);
@@ -4175,6 +4324,45 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                             point.x, point.y, 0, window, nullptr);
         DestroyMenu(menu);
+        if (command == ID_INTERPRET_IMAGE && interpretable) {
+          hdrbridge::desktop::InputDialog dialog;
+          dialog.state = state;
+          std::vector<SourceStamp> stamps;
+          for (int i : selection) {
+            const auto& path = state->inputs[i];
+            stamps.push_back(source_stamp(path));
+            dialog.draft.push_back(state->colors.get(path, stamps.back()).color);
+          }
+          if (!dialog.show(window)) return 0;
+          bool refresh = false;
+          for (size_t k = 0; k < selection.size(); ++k) {
+            const auto& path = state->inputs[selection[k]];
+            const auto stamp = source_stamp(path);
+            if (!stamp.revision.valid || stamp != stamps[k]) {
+              if (state->input == path) refresh = true;
+              continue;
+            }
+            auto decode = state->colors.get(path, stamp);
+            if (decode.color == dialog.draft[k]) continue;
+            const auto& cached = state->input_infos[selection[k]];
+            if (cached && cached->stamp == stamp &&
+                (cached->info.gain_map_present || cached->info.color_model == "CMYK")) continue;
+            decode.color = dialog.draft[k];
+            try {
+              auto info = hdrbridge::inspect(path, decode);
+              if (decode.color == hdrbridge::InputColor{}) state->colors.overrides.erase(path);
+              else state->colors.overrides[path] = {stamp, decode.color};
+              store_inspection(state, {path, stamp, std::move(info)});
+              if (state->input == path) refresh = true;
+            } catch (const hdrbridge::UnsupportedInterpretation&) {
+              continue;
+            } catch (const std::exception& e) {
+              append_log(state, path.filename().wstring() + L"  " + ui::mark_known(widen(e.what())));
+            }
+          }
+          if (refresh) refresh_current_source(state, true);
+          return 0;
+        }
         if (command == ID_CONTEXT_REMOVE) {
           remove_selected_source(state);
           return 0;
@@ -4436,7 +4624,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_HSCROLL:
       if (reinterpret_cast<HWND>(lparam) == state->quality) {
         const int format_index = std::clamp(
-            static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
+            selected_format(state->format), 0, 6);
         auto& opt = state->format_options[static_cast<size_t>(format_index)];
         const bool compression = is_compression_slider(format_index, opt);
         const int value = std::clamp(
@@ -4448,33 +4636,32 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       }
       return 0;
     case WM_COMMAND:
+      combo_notification(wparam, lparam);
       switch (LOWORD(wparam)) {
         case IDC_TITLE:
           if (HIWORD(wparam) == STN_CLICKED) {
-            HMENU menu = CreatePopupMenu();
-            if (!menu) return 0;
-            AppendMenuW(menu, MF_STRING | (!ui::chinese ? MF_CHECKED : 0), 1, L"English");
-            AppendMenuW(menu, MF_STRING | (ui::chinese ? MF_CHECKED : 0), 2, L"简体中文");
-            RECT title_rect{};
-            GetWindowRect(state->title, &title_rect);
-            const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
-                                               title_rect.left, title_rect.bottom, 0, window, nullptr);
-            DestroyMenu(menu);
-            if (choice == 0 || (choice == 2) == ui::chinese) return 0;
-            ui::chinese = choice == 2;
-            ui::save_language();
-            ui::apply_dialog_language();
-            ui::refresh();
-            apply_fonts(state);
-            refresh_inspector(state);
-            refresh_activity(state);
-            set_base_name_cue(state, state->inputs.size() > 1u ? HB_UI("Per-source base names")
-                                                               : HB_UI("Base name"));
-            RECT client{};
-            GetClientRect(window, &client);
-            layout(state, client.right, client.bottom);
-            RedrawWindow(window, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
-            RedrawWindow(state->title, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+            hdrbridge::desktop::InputDialog dialog;
+            dialog.settings = true;
+            dialog.state = state;
+            dialog.working = state->colors.working;
+            const bool saved = dialog.show(window);
+            if (saved && !state->running && dialog.working != state->colors.working) {
+              state->colors.working = dialog.working;
+              state->task_format.store(dialog.working);
+              const DWORD value = dialog.working == hdrbridge::WorkingFormat::linear_fp32;
+              RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\HDR Bridge\\Desktop", L"LinearFP32",
+                              REG_DWORD, &value, sizeof(value));
+              refresh_current_source(state, true);
+            }
+            if (state->install_after_settings) {
+              state->install_after_settings = false;
+              launch_ready_update(state);
+            } else if (!state->update_busy && state->pending_release &&
+                       state->offered_update_version != state->pending_release->version) {
+              auto offer = std::make_unique<UpdateCheckPayload>();
+              offer->release = state->pending_release;
+              if (PostMessageW(window, WM_APP_UPDATE_CHECK, 0, reinterpret_cast<LPARAM>(offer.get()))) offer.release();
+            }
           }
           return 0;
         case IDC_VERSION:
@@ -4641,7 +4828,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             opt.suffix = task.options.suffix;
             state->use_suffix_enabled = task.options.use_suffix;
             state->last_encoding_format = -1;
-            SendMessageW(state->format, CB_SETCURSEL, format_index, 0);
+            select_format(state->format, format_index);
             SendMessageW(state->collision, CB_SETCURSEL,
                          task.options.collision == hdrbridge::desktop::CollisionPolicy::overwrite ? 1 : 0, 0);
             state->use_source_folder = task.options.use_source_folder;
@@ -4692,7 +4879,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           if (HIWORD(wparam) == CBN_SELCHANGE) {
             const int prev_format = state->active_format;
             const int next_format = std::clamp(
-                static_cast<int>(SendMessageW(state->format, CB_GETCURSEL, 0, 0)), 0, 6);
+                selected_format(state->format), 0, 6);
             if (prev_format >= 0 && prev_format < 7 && prev_format != next_format) {
               state->format_options[static_cast<size_t>(prev_format)].suffix =
                   control_text(state->name_suffix);
@@ -4938,6 +5125,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_APP_SOURCE_INFO: {
       std::unique_ptr<InspectedSource> source(reinterpret_cast<InspectedSource*>(lparam));
       if (source_stamp(source->path) != source->stamp) return 0;
+      state->colors.get(source->path, source->stamp);
       if (!wparam) {
         invalidate_inspection(state, source->path);
         return 0;
@@ -4959,12 +5147,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       append_log(state, line.str());
       if (v.hdr_stats_measured) {
         std::wostringstream diagnostics;
-        diagnostics.setf(std::ios::fixed); diagnostics.precision(2);
-        diagnostics << HB_UI("HDR NUMBERS  max channel ") << v.max_channel_nits << HB_UI(" nit  •  max luminance ")
-                    << v.max_luminance_nits << L" nit  •  P99.9 " << v.percentile_99_9_nits
-                    << L" nit  •  P99.99 " << v.percentile_99_99_nits;
+        using hdrbridge::desktop::brightness_text;
+        diagnostics << HB_UI("HDR NUMBERS  max channel ") << brightness_text(v.max_channel_nits, true) << HB_UI(" nit  •  max luminance ")
+                    << brightness_text(v.max_luminance_nits, true) << L" nit  •  P99.9 " << brightness_text(v.percentile_99_9_nits, true)
+                    << L" nit  •  P99.99 " << brightness_text(v.percentile_99_99_nits, true);
         if (v.chosen_target_peak_nits > 0)
-          diagnostics << HB_UI(" nit  •  chosen peak ") << v.chosen_target_peak_nits;
+          diagnostics << HB_UI(" nit  •  chosen peak ") << brightness_text(v.chosen_target_peak_nits, true);
         diagnostics << L" nit";
         append_log(state, diagnostics.str());
         if (!v.peak_choice_reason.empty()) append_log(state, HB_UI("PEAK REASON  ") + widen(v.peak_choice_reason));
@@ -5040,6 +5228,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return 0;
       }
       break;
+    case WM_THEMECHANGED:
     case WM_SETTINGCHANGE:
       apply_theme(state);
       break;
@@ -5176,6 +5365,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       return reinterpret_cast<LRESULT>(state->background_brush);
     }
     case WM_CTLCOLOREDIT:
+      if (buffered_combo_field(lparam)) return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
+      [[fallthrough]];
     case WM_CTLCOLORLISTBOX: {
       const auto dc = reinterpret_cast<HDC>(wparam);
       SetBkColor(dc, state->surface_color);

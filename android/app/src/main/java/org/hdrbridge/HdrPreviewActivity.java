@@ -36,7 +36,6 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -152,6 +151,11 @@ public final class HdrPreviewActivity extends Activity {
     d.setColor(color);
     d.setCornerRadius(dp(radiusDp));
     return d;
+  }
+
+  @Override protected void attachBaseContext(android.content.Context base) {
+    super.attachBaseContext(base);
+    UiStyle.applyAppearance(this, base);
   }
 
   @Override public void onCreate(Bundle saved) {
@@ -536,6 +540,8 @@ public final class HdrPreviewActivity extends Activity {
     titleView.setSingleLine(true);
     titleView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
     topTitlesBox.addView(titleView);
+    titleView.setOnClickListener(v -> showInputColor());
+    titleView.setEnabled(false);
 
     frameTopBtn = circleBtn("▢", v -> {
       if (exportDraft.format == 6) return;
@@ -577,13 +583,25 @@ public final class HdrPreviewActivity extends Activity {
     panel.setBackgroundColor(panelColor(196));
     panel.setPadding(dp(14), dp(8), dp(14), dp(14));
 
-    LinearLayout valRow = new LinearLayout(this);
+    LinearLayout valRow = new LinearLayout(this) {
+      @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        if (modeToggleBtn.getVisibility() == VISIBLE) {
+          measureChild(modeToggleBtn, widthSpec, heightSpec);
+          int room = MeasureSpec.getSize(widthSpec) - modeToggleBtn.getMeasuredWidth() - dp(10);
+          int width = Math.max(dp(64), Math.min(dp(208), room));
+          if (width != valueReadout.getMaxWidth()) valueReadout.setMaxWidth(width);
+        }
+        super.onMeasure(widthSpec, heightSpec);
+      }
+    };
     valRow.setOrientation(LinearLayout.HORIZONTAL);
     valRow.setGravity(Gravity.CENTER);
     valueReadout = new TextView(this);
     valueReadout.setTextColor(getColor(R.color.preview_on_surface));
     valueReadout.setTextSize(14);
     valueReadout.setGravity(Gravity.CENTER);
+    valueReadout.setMaxLines(1);
+    valueReadout.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
     valueReadout.setMinWidth(dp(64));
     valueReadout.setMinHeight(dp(32));
     valueReadout.setPadding(dp(9), 0, dp(9), 0);
@@ -1031,7 +1049,7 @@ public final class HdrPreviewActivity extends Activity {
     if (exportDraft.format == 6 || refPeakNits() <= 0.0) return refPeakNits();
     double ref = refPeakNits();
     if ("nits".equals(lumaMode)) return Math.max(0.0, Math.min(10000.0, lumaTargetNits));
-    if ("mult".equals(lumaMode)) return Math.max(0.0, Math.min(10000.0, ref * lumaMult));
+    if ("mult".equals(lumaMode)) return linearWorking ? Math.min(Float.MAX_VALUE, ref * lumaMult) : Math.max(0.0, Math.min(10000.0, ref * lumaMult));
     return ref;
   }
 
@@ -1052,7 +1070,7 @@ public final class HdrPreviewActivity extends Activity {
       if (toolLabels[i] != null) toolLabels[i].setTextColor(fg);
     }
     modeToggleBtn.setVisibility(activeTool == 0 ? View.VISIBLE : View.GONE);
-    valueReadout.setMaxWidth(activeTool == 0 ? dp(160) : Integer.MAX_VALUE);
+    valueReadout.setMaxWidth(activeTool == 0 ? dp(208) : Integer.MAX_VALUE);
     double ref = refPeakNits();
     double tgt = effectiveTargetNits();
     if (activeTool == 0) {
@@ -1479,7 +1497,7 @@ public final class HdrPreviewActivity extends Activity {
     backBtn.setAllCaps(false);
     UiStyle.button(backBtn, R.color.preview_surface_container_highest, R.color.preview_on_surface);
     backBtn.setOnClickListener(v -> closeExport());
-    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(land ? 38 : 42), 1);
+    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(land ? 32 : 36), 1);
     blp.setMarginEnd(dp(8));
     footer.addView(backBtn, blp);
 
@@ -1494,7 +1512,7 @@ public final class HdrPreviewActivity extends Activity {
         android.widget.Toast.makeText(this, AppModel.message(e), android.widget.Toast.LENGTH_LONG).show();
       }
     });
-    footer.addView(queueBtn, new LinearLayout.LayoutParams(0, dp(land ? 38 : 42), 1));
+    footer.addView(queueBtn, new LinearLayout.LayoutParams(0, dp(land ? 32 : 36), 1));
 
     if (land) {
       LinearLayout cols = new LinearLayout(this);
@@ -1541,10 +1559,11 @@ public final class HdrPreviewActivity extends Activity {
 
       TextView fmtLbl = darkLabel(UiStrings.get(this, "Format"));
       formTop.addView(fmtLbl);
-      Spinner fmt = darkSpinner(Options.LABELS, f);
+      Spinner fmt = new ChoiceSpinner(this, Options.formatLabels(), Options.formatRow(f));
       fmt.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
         @Override public void onNothingSelected(AdapterView<?> p) {}
         @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+          pos = Options.formatId(pos);
           if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.format) return;
           Options previous = exportDraft;
           exportDrafts.put(previous.format, previous);
@@ -1567,7 +1586,7 @@ public final class HdrPreviewActivity extends Activity {
         String[] choices = (f == 3 || f == 5) ? new String[]{"PQ / ST2084", "HLG", "Gain Map"}
                                               : new String[]{"PQ / ST2084", "HLG"};
         formTop.addView(darkLabel(UiStrings.get(this, "Transfer / representation")));
-        Spinner tr = darkSpinner(choices, Math.min(exportDraft.transfer, choices.length - 1));
+        Spinner tr = new ChoiceSpinner(this, choices, Math.min(exportDraft.transfer, choices.length - 1));
         tr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -1587,7 +1606,7 @@ public final class HdrPreviewActivity extends Activity {
         formTop.addView(darkLabel(UiStrings.get(this, "Color gamut")));
         int sel = 0;
         for (int i = 0; i < codes.length; i++) if (codes[i].equals(exportDraft.gamut)) sel = i;
-        Spinner gam = darkSpinner(labels, sel);
+        Spinner gam = new ChoiceSpinner(this, labels, sel);
         gam.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -1600,7 +1619,7 @@ public final class HdrPreviewActivity extends Activity {
       if (gm) {
         formTop.addView(darkLabel(UiStrings.get(this, "Gain map resolution")));
         int scIdx = exportDraft.scale == 4 ? 0 : exportDraft.scale == 1 ? 2 : 1;
-        Spinner sc = darkSpinner(new String[]{UiStrings.get(this, "Quarter"), UiStrings.get(this, "Half"), UiStrings.get(this, "Full")}, scIdx);
+        Spinner sc = new ChoiceSpinner(this, new String[]{UiStrings.get(this, "Quarter"), UiStrings.get(this, "Half"), UiStrings.get(this, "Full")}, scIdx);
         sc.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -1610,7 +1629,7 @@ public final class HdrPreviewActivity extends Activity {
         formTop.addView(sc);
         if (f == 0) {
           formTop.addView(darkLabel(UiStrings.get(this, "Gain map channels")));
-          Spinner ch = darkSpinner(new String[]{UiStrings.get(this, "Mono"), "RGB"}, exportDraft.channels);
+          Spinner ch = new ChoiceSpinner(this, new String[]{UiStrings.get(this, "Mono"), "RGB"}, exportDraft.channels);
           ch.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onNothingSelected(AdapterView<?> p) {}
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -1624,7 +1643,7 @@ public final class HdrPreviewActivity extends Activity {
       if (f == 2) {
         formTop.addView(darkLabel(UiStrings.get(this, "TIFF compression")));
         int cpCur = exportDraft.compressed ? 0 : 1;
-        Spinner cp = darkSpinner(new String[]{"Deflate", UiStrings.get(this, "None")}, cpCur);
+        Spinner cp = new ChoiceSpinner(this, new String[]{"Deflate", UiStrings.get(this, "None")}, cpCur);
         cp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -1639,7 +1658,7 @@ public final class HdrPreviewActivity extends Activity {
 
       if (f == 6) {
         formTop.addView(darkLabel(UiStrings.get(this, "Gain map export")));
-        Spinner ex = darkSpinner(new String[]{UiStrings.get(this, "Original"), "PNG", "TIFF", "JPEG"}, exportDraft.extraction);
+        Spinner ex = new ChoiceSpinner(this, new String[]{UiStrings.get(this, "Original"), "PNG", "TIFF", "JPEG"}, exportDraft.extraction);
         ex.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
@@ -1712,7 +1731,7 @@ public final class HdrPreviewActivity extends Activity {
       sufRow.addView(sufChk);
       android.widget.EditText sufEdit = new android.widget.EditText(this);
       sufEdit.setSingleLine();
-      UiStyle.field(sufEdit);
+      UiStyle.formField(sufEdit, land);
       sufEdit.setText(exportDraft.suffix);
       sufEdit.setEnabled(exportDraft.useSuffix);
       sufChk.setOnCheckedChangeListener((b, c) -> {
@@ -1748,26 +1767,9 @@ public final class HdrPreviewActivity extends Activity {
     TextView t = new TextView(this);
     t.setText(text);
     t.setTextColor(Color.argb(195, 255, 255, 255));
-    t.setTextSize(12);
+    t.setTextSize(13);
     t.setPadding(0, dp(8), 0, dp(2));
     return t;
-  }
-
-  private Spinner darkSpinner(String[] items, int selection) {
-    Spinner s = new Spinner(this);
-    ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
-      @Override public View getView(int pos, View cv, android.view.ViewGroup parent) {
-        TextView tv = (TextView) super.getView(pos, cv, parent);
-        tv.setTextColor(getColor(R.color.preview_on_surface));
-        UiStyle.selection(tv);
-        return tv;
-      }
-    };
-    ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-    s.setAdapter(ad);
-    s.setSelection(Math.max(0, Math.min(items.length - 1, selection)));
-    UiStyle.spinner(s);
-    return s;
   }
 
   private CheckBox darkCheck(String text, boolean checked) {
@@ -1796,6 +1798,7 @@ public final class HdrPreviewActivity extends Activity {
 
   @Override public void onConfigurationChanged(Configuration newConfig) {
     super.onConfigurationChanged(newConfig);
+    if (colorMenu != null) colorMenu.dismiss();
     if (closing) return;
     lastConfigWidthPx = newConfig.screenWidthDp > 0 ? dp(newConfig.screenWidthDp) : 0;
     boolean nowLand = isLandscapeConfig(newConfig);
@@ -2043,27 +2046,159 @@ public final class HdrPreviewActivity extends Activity {
     return uri.getLastPathSegment() != null ? uri.getLastPathSegment() : "";
   }
 
+  private final Handler colorUi = new Handler(android.os.Looper.getMainLooper());
+  private final java.util.concurrent.ExecutorService colorWorker =
+      java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "hdr-preview-decode"));
+  private volatile int decodeGeneration;
+  private boolean linearWorking;
+  private int displayedColor;
+  private long displayedVersion;
+  private AppModel.Source displayedSource;
+  private android.widget.PopupWindow colorMenu;
+  private long colorMenuVersion;
+  private final Runnable refreshColor = this::decode;
+
+  private void showInputColor() {
+    if (closing || displayedSource == null || colorMenu != null) return;
+    AppModel.Source source = displayedSource;
+    long version = displayedVersion;
+    boolean zh = UiStrings.chinese(this);
+    String auto = zh ? "自动" : "Auto";
+    String[] spaces = {auto, "Rec.2020 ST2084", "Rec.2020 HLG", "Adobe RGB (1998)", "DCI-P3",
+        "Display P3", "P3-D65 Gamma 2.4", "P3-D65 Gamma 2.6", "P3-D65 ST2084", "ProPhoto RGB",
+        "Rec.709 (OETF)", "Rec.709 Gamma 2.2", "Rec.709 Gamma 2.4", "Rec.2020 (OETF)",
+        "Rec.2020 Gamma 2.4", "scRGB", "sRGB"};
+    int[] pairs = {0, 0x101, 0x201, 0x302, 0x703, 0xd04, 0x604, 0x704, 0x104, 0xa05,
+        0xb06, 0x506, 0x606, 0xc01, 0x601, 0x806, 0xd06};
+    String[] gamuts = {auto, "Rec.2020", "Adobe RGB (1998)", "DCI-P3", "P3-D65", "ProPhoto RGB", "sRGB / Rec.709"};
+    String[] curves = {auto, "ST2084", "HLG", "Adobe RGB (1998)", "Gamma 1.8", "Gamma 2.2",
+        "Gamma 2.4", "Gamma 2.6", "Linear (80 nit)", "Linear (203 nit)", "ProPhoto RGB",
+        "Rec.709 (OETF)", "Rec.2020 (OETF)", "sRGB"};
+    android.content.SharedPreferences prefs = getSharedPreferences(Options.PREFERENCES, 0);
+    boolean separateInitially = prefs.getBoolean("separateInputColor", false);
+    int[] draft = {source.color};
+    LinearLayout panel = new LinearLayout(this);
+    panel.setOrientation(LinearLayout.VERTICAL);
+    panel.setPadding(dp(12), dp(10), dp(12), dp(4));
+    ChoiceSpinner preset = new ChoiceSpinner(this, spaces, 0);
+    Runnable syncPreset = () -> {
+      for (int i = 0; i < pairs.length; ++i) {
+        if (pairs[i] == draft[0]) {
+          if (preset.getCount() != pairs.length) preset.setChoices(spaces, i);
+          else preset.setSelection(i);
+          return;
+        }
+      }
+      String[] custom = java.util.Arrays.copyOf(spaces, spaces.length + 1);
+      custom[spaces.length] = gamuts[draft[0] & 255] + " / " + curves[draft[0] >> 8];
+      preset.setChoices(custom, spaces.length);
+    };
+    syncPreset.run();
+    Spinner gamut = new ChoiceSpinner(this, gamuts, source.color & 255);
+    Spinner curve = new ChoiceSpinner(this, curves, source.color >> 8);
+    LinearLayout row = new LinearLayout(this);
+    LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -2, 1);
+    left.setMarginEnd(dp(6));
+    row.addView(gamut, left);
+    row.addView(curve, new LinearLayout.LayoutParams(0, -2, 1));
+    panel.addView(preset, -1, -2);
+    panel.addView(row);
+    CheckBox split = darkCheck(UiStrings.get(this, "Separate color gamut and transfer function"), separateInitially);
+    row.setVisibility(separateInitially ? View.VISIBLE : View.GONE);
+    preset.setVisibility(separateInitially ? View.GONE : View.VISIBLE);
+    panel.addView(split, -1, dp(40));
+    int width = Math.min(windowRoot.getWidth(), Math.max(topBar.getWidth(), dp(380)));
+    colorMenuVersion = version;
+    colorMenu = new android.widget.PopupWindow(panel, width, -2, true);
+    colorMenu.setBackgroundDrawable(UiStyle.shape(panel, getColor(R.color.preview_surface_container), 16));
+    colorMenu.setElevation(dp(8));
+    colorMenu.setOutsideTouchable(true);
+    colorMenu.setOnDismissListener(() -> colorMenu = null);
+    android.widget.PopupWindow menu = colorMenu;
+    Runnable update = () -> {
+      if (colorMenu != menu || closing) return;
+      int index = preset.getSelectedItemPosition();
+      if (!split.isChecked() && (index < 0 || index >= pairs.length)) return;
+      int value = split.isChecked() ? gamut.getSelectedItemPosition() | (curve.getSelectedItemPosition() << 8)
+                                    : pairs[index];
+      if (value == draft[0]) return;
+      if (!source.applyColor(version, value)) {
+        colorMenu.dismiss();
+        decode();
+        return;
+      }
+      draft[0] = value;
+      if (!split.isChecked() && preset.getCount() > pairs.length) syncPreset.run();
+      ++decodeGeneration;
+      colorUi.removeCallbacks(refreshColor);
+      colorUi.postDelayed(refreshColor, 160);
+    };
+    AdapterView.OnItemSelectedListener listener = new AdapterView.OnItemSelectedListener() {
+      public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) { update.run(); }
+      public void onNothingSelected(AdapterView<?> parent) {}
+    };
+    preset.setOnItemSelectedListener(listener);
+    gamut.setOnItemSelectedListener(listener);
+    curve.setOnItemSelectedListener(listener);
+    split.setOnCheckedChangeListener((v, separate) -> {
+      if (separate) {
+        gamut.setSelection(draft[0] & 255);
+        curve.setSelection(draft[0] >> 8);
+      } else {
+        syncPreset.run();
+      }
+      prefs.edit().putBoolean("separateInputColor", separate).apply();
+      row.setVisibility(separate ? View.VISIBLE : View.GONE);
+      preset.setVisibility(separate ? View.GONE : View.VISIBLE);
+    });
+    colorMenu.showAsDropDown(landscapeUi ? topRow1 : topBar, 0, 0, Gravity.END);
+  }
+
   private void decode() {
+    if (closing) return;
+    int generation = ++decodeGeneration;
     String id = getIntent().getStringExtra("source_id");
     AppModel model = AppModel.get(this);
-    new Thread(() -> {
+    colorWorker.execute(() -> {
+      if (generation != decodeGeneration) return;
       AppModel.Source source = null;
       long handle = 0;
       try {
         source = model.acquirePreview(id);
         int limit = NativeBridge.previewMaxTextureSize();
         if (limit <= 0) throw new IOException("HDR graphics initialization failed.");
+        int color, working;
+        long revision;
+        boolean allowed;
         try (AppModel.Snapshot input = model.inspectNow(source)) {
-          handle = NativeBridge.previewDecode(input.file.getAbsolutePath(), limit);
+          revision = source.version;
+          color = input.decode & 65535;
+          working = input.decode & 65536;
+          allowed = !input.info.optBoolean("gainMapPresent") && !"CMYK".equals(input.info.optString("colorModel"));
+
+          if (generation != decodeGeneration) return;
+          handle = NativeBridge.previewDecode(input.file.getAbsolutePath(), limit, input.decode);
         }
         if (handle == 0) throw new IOException("Unable to decode this image.");
         float[] stats = NativeBridge.previewStats(handle);
         int[] hist = NativeBridge.previewHistogram(handle);
         if (stats == null || stats.length < 3 || stats[0] <= 0 || stats[1] <= 0)
           throw new IOException("Invalid image dimensions.");
-        synchronized (lock) {
-          if (!closing) {
-            nativeSession = handle; handle = 0;
+        long ready = handle;
+        AppModel.Source current = source;
+        runOnUiThread(() -> {
+          synchronized (lock) {
+            if (closing || generation != decodeGeneration || current.version != revision) {
+              NativeBridge.previewDestroy(ready);
+              return;
+            }
+            long old = nativeSession;
+            nativeSession = ready;
+            attached = false;
+            attachMode = 0;
+            lastAppliedHeadroom = -1f;
+            if (old != 0) handler.post(() -> NativeBridge.previewDestroy(old));
+            boolean resetFit = old == 0 || imageWidth != Math.round(stats[0]) || imageHeight != Math.round(stats[1]);
             imageWidth = Math.round(stats[0]); imageHeight = Math.round(stats[1]);
             basePeak = Math.max(1f, Math.min(16f, stats[2]));
             peak = basePeak;
@@ -2071,26 +2206,40 @@ public final class HdrPreviewActivity extends Activity {
               referenceNits = stats[3] >= 0 ? stats[3] : 203f;
               isSdr = stats[4] > 0.5f;
             }
-            fitLocked();
-            runOnUiThread(() -> {
-              if (!closing && view != null) {
-                histogramView.setSourceHistogram(hist);
-                configureRulerForActiveTool();
-                pushLuma();
-                attach(view.getHolder().getSurface());
-              }
-            });
+            if (resetFit) fitLocked();
           }
-        }
+          displayedSource = current;
+          displayedVersion = revision;
+          displayedColor = color;
+          linearWorking = working != 0;
+          if (colorMenu != null && (!allowed || revision != colorMenuVersion)) colorMenu.dismiss();
+          if (titleView != null) {
+            titleView.setEnabled(allowed);
+            titleView.setCompoundDrawablesWithIntrinsicBounds(0, 0, allowed ? android.R.drawable.arrow_down_float : 0, 0);
+          }
+          model.changed();
+          histogramView.setSourceHistogram(hist);
+          configureRulerForActiveTool();
+          pushLuma();
+          attach(view.getHolder().getSurface());
+        });
+        handle = 0;
       } catch (Exception | OutOfMemoryError error) {
         String detail = error.getMessage();
-        runOnUiThread(() -> unavailable((detail != null && !detail.isEmpty())
-            ? detail : "Unable to open this image for HDR preview."));
+        runOnUiThread(() -> {
+          if (closing || generation != decodeGeneration) return;
+          if (displayedSource != null && displayedSource.applyColor(displayedVersion, displayedColor)) {
+            if (colorMenu != null) colorMenu.dismiss();
+            model.inspect(displayedSource);
+            return;
+          }
+          unavailable((detail != null && !detail.isEmpty()) ? detail : "Unable to open this image for HDR preview.");
+        });
       } finally {
         if (handle != 0) NativeBridge.previewDestroy(handle);
         if (source != null) model.releasePreview(source);
       }
-    }, "hdr-preview-decode").start();
+    });
   }
 
   private void attach(Surface surface) {
@@ -2104,7 +2253,7 @@ public final class HdrPreviewActivity extends Activity {
         }
         int mode = NativeBridge.previewAttachSurface(session, surface);
         synchronized (lock) {
-          if (closing || !surfaceReady) {
+          if (closing || !surfaceReady || nativeSession != session) {
             if (mode > 0) NativeBridge.previewDetachSurface(session);
             return;
           }
@@ -2181,6 +2330,12 @@ public final class HdrPreviewActivity extends Activity {
     long fallback = 0;
     synchronized (lock) {
       closing = true;
+      ++decodeGeneration;
+      colorUi.removeCallbacksAndMessages(null);
+      colorWorker.shutdown();
+      if (colorMenu != null) colorMenu.dismiss();
+      if (displayedSource != null && displayedSource.color != displayedColor)
+        AppModel.get(this).inspect(displayedSource);
       long session = nativeSession;
       nativeSession = 0;
       if (handler != null) {

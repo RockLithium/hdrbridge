@@ -10,11 +10,11 @@ SourceInfo inspect_heif_bytes(const std::filesystem::path& path, std::vector<uin
 
 DecodedImage decode_direct_hdr(const std::filesystem::path& path,
                                const ProgressCallback& progress,
-                               std::atomic_bool* cancel);
+                               std::atomic_bool* cancel, hdrbridge::DecodeOptions options = {});
 
 DecodedImage decode_direct_hdr_bytes(const std::filesystem::path& path,
                                      std::vector<uint8_t> bytes,
                                      const ProgressCallback& progress,
-                                     std::atomic_bool* cancel);
+                                     std::atomic_bool* cancel, DecodeOptions decode = {});
 
 }  // namespace hdrbridge::detail

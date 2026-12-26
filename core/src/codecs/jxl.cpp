@@ -201,10 +201,11 @@ static void append_unsigned_fraction(std::vector<uint8_t>& out, double value, ui
   append_be32(out, static_cast<uint32_t>(std::llround(std::max(0.0, value) * denominator)));
 }
 
+template<class ReadGain>
 static std::vector<uint8_t> pack_gainmap_jxl_bundle(
     const DecodedImage& metadata_source,
     const std::vector<uint16_t>& base,
-    const std::vector<float>& channel_gain,
+    const ReadGain& read_gain,
     double maximum_gain,
     const ConversionOptions& options) {
   const uint32_t width = metadata_source.info.width;
@@ -228,7 +229,7 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
         for (uint64_t sx = left / map_width; sx * map_width < right; ++sx) {
           const auto dx = std::min(right, (sx + 1) * map_width) - std::max(left, sx * map_width);
           const double weight = double(dx) * dy;
-          const auto* gain = channel_gain.data() + size_t(sy * width + sx) * 3u;
+          const auto gain = read_gain(size_t(sy * width + sx) * 3u);
           if (channels == 1) sums[0] += weight * std::max({gain[0], gain[1], gain[2]});
           else for (size_t c = 0; c < 3; ++c) sums[c] += weight * gain[c];
         }
@@ -289,33 +290,37 @@ std::vector<uint8_t> encode_gainmap_jxl(const DecodedImage& decoded,
   const bool to_rec709 = options.output_gamut == "rec709";
   const size_t pixel_count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
   std::vector<uint16_t> base(pixel_count * 3u);
-  std::vector<float> channel_gain(pixel_count * 3u);
+  const auto linear_rgb = [&](size_t idx) {
+    const double r = lut[decoded.rgb[idx]];
+    const double g = lut[decoded.rgb[idx + 1u]];
+    const double b = lut[decoded.rgb[idx + 2u]];
+    const std::array<double, 3> nits = to_p3
+        ? apply_gamut_matrix(kRec2020ToP3, r, g, b)
+        : to_rec709 ? apply_gamut_matrix(kRec2020ToRec709, r, g, b)
+                    : std::array<double, 3>{r, g, b};
+    return std::array<double, 3>{
+        std::clamp(nits[0], 0.0, 10000.0) / 203.0,
+        std::clamp(nits[1], 0.0, 10000.0) / 203.0,
+        std::clamp(nits[2], 0.0, 10000.0) / 203.0};
+  };
   std::vector<double> local_maximum(default_worker_count());
   const size_t gain_workers = parallel_indexed_blocks(
       pixel_count, [&](size_t worker, size_t begin, size_t end) {
         double maximum = 1.0;
         for (size_t p = begin; p < end; ++p) {
           const size_t idx = p * 3u;
-          const double r = lut[decoded.rgb[idx]];
-          const double g = lut[decoded.rgb[idx + 1u]];
-          const double b = lut[decoded.rgb[idx + 2u]];
-          const std::array<double, 3> nits = to_p3
-              ? apply_gamut_matrix(kRec2020ToP3, r, g, b)
-              : to_rec709 ? apply_gamut_matrix(kRec2020ToRec709, r, g, b)
-                          : std::array<double, 3>{r, g, b};
+          const auto rgb = linear_rgb(idx);
           for (size_t c = 0; c < 3; ++c) {
-            const double linear = std::clamp(nits[c], 0.0, 10000.0) / 203.0;
+            const double linear = rgb[c];
             if (linear >= 1.0) {
               base[idx + c] = 65535u;
               const double gain = std::log2(linear);
-              channel_gain[idx + c] = static_cast<float>(gain);
               maximum = std::max(maximum, gain);
             } else {
               const double srgb = linear <= 0.0031308 ? 12.92 * linear
                   : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
               base[idx + c] = static_cast<uint16_t>(
                   std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
-              channel_gain[idx + c] = 0.0f;
             }
           }
         }
@@ -325,7 +330,15 @@ std::vector<uint8_t> encode_gainmap_jxl(const DecodedImage& decoded,
   for (size_t worker = 0; worker < gain_workers; ++worker) {
     maximum_gain = std::max(maximum_gain, local_maximum[worker]);
   }
-  return pack_gainmap_jxl_bundle(decoded, base, channel_gain, maximum_gain, options);
+  // Revisit only during resampling instead of retaining a full RGB float gain image.
+  const auto read_gain = [&](size_t idx) {
+    const auto rgb = linear_rgb(idx);
+    std::array<float, 3> gain{};
+    for (size_t c = 0; c < 3; ++c)
+      if (rgb[c] >= 1.0) gain[c] = static_cast<float>(std::log2(rgb[c]));
+    return gain;
+  };
+  return pack_gainmap_jxl_bundle(decoded, base, read_gain, maximum_gain, options);
 }
 
 std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_source,
@@ -348,26 +361,19 @@ std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_s
     return table;
   }();
   const auto& lut = pq_nits_lut();
-  std::vector<float> channel_gain(pixel_count * 3u);
+  const auto gain_at = [&](size_t i) {
+    const double hdr = std::clamp(lut[hdr_pq16[i]], 0.0, 10000.0) / 203.0;
+    const double base = srgb_lut[base_srgb16[i]];
+    // Suppress quantization noise in the paired SDR/HDR decorations.
+    return base >= 1e-6 && hdr > base * (1.0 + 1e-4) ? std::log2(hdr / base) : 0.0;
+  };
   std::vector<double> local_maximum(default_worker_count());
   const size_t gain_workers = parallel_indexed_blocks(
       pixel_count, [&](size_t worker, size_t begin, size_t end) {
         double maximum = 1.0;
         for (size_t p = begin; p < end; ++p) {
-          const size_t idx = p * 3u;
-          for (size_t c = 0; c < 3; ++c) {
-            const double hdr_linear = std::clamp(lut[hdr_pq16[idx + c]], 0.0, 10000.0) / 203.0;
-            const double base_linear = srgb_lut[base_srgb16[idx + c]];
-            // Derive gain from the actual quantized pair. Suppress small SDR
-        // quantization differences while retaining blended HDR highlights.
-        if (base_linear >= 1e-6 && hdr_linear > base_linear * (1.0 + 1e-4)) {
-              const double gain = std::log2(hdr_linear / base_linear);
-              channel_gain[idx + c] = static_cast<float>(gain);
-              maximum = std::max(maximum, gain);
-            } else {
-              channel_gain[idx + c] = 0.0f;
-            }
-          }
+          for (size_t c = 0; c < 3; ++c)
+            maximum = std::max(maximum, gain_at(p * 3u + c));
         }
         local_maximum[worker] = maximum;
       });
@@ -375,7 +381,10 @@ std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_s
   for (size_t worker = 0; worker < gain_workers; ++worker) {
     maximum_gain = std::max(maximum_gain, local_maximum[worker]);
   }
-  return pack_gainmap_jxl_bundle(metadata_source, base_srgb16, channel_gain, maximum_gain, options);
+  const auto read_gain = [&](size_t idx) {
+    return std::array<float, 3>{float(gain_at(idx)), float(gain_at(idx + 1)), float(gain_at(idx + 2))};
+  };
+  return pack_gainmap_jxl_bundle(metadata_source, base_srgb16, read_gain, maximum_gain, options);
 }
 
 Verification decode_jxl(const std::vector<uint8_t>& data, const std::vector<uint16_t>* expected) {
@@ -477,7 +486,7 @@ static uint16_t jxl_primaries(const JxlColorEncoding& color) {
          color.primaries == JXL_PRIMARIES_SRGB ? 1 : 0;
 }
 
-DecodedImage decode_jxl_input(const std::filesystem::path& path) {
+DecodedImage decode_jxl_input(const std::filesystem::path& path, DecodeOptions options) {
   const auto data = read_file(path);
   auto decoder = JxlDecoderMake(nullptr);
   auto runner = JxlResizableParallelRunnerMake(nullptr);
@@ -551,6 +560,7 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
         if (JxlDecoderGetExtraChannelInfo(decoder.get(), i, &extra) == JXL_DEC_SUCCESS &&
             extra.type == JXL_CHANNEL_BLACK) {
           has_black_channel = true;
+          hdrbridge::detail::require_auto_cmyk(options);
           black_channel_index = i;
           decoded.info.color_model = "CMYK";
           decoded.info.chroma = has_alpha_input ? "CMYK + alpha" : "CMYK";
@@ -607,6 +617,7 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
         pixel_icc = jxl_icc_profile(decoder.get(), JXL_COLOR_PROFILE_TARGET_DATA);
       }
       if (parsed_orig_icc.is_cmyk) {
+        hdrbridge::detail::require_auto_cmyk(options);
         decoded.info.color_model = "CMYK";
         decoded.info.chroma = has_alpha_input ? "CMYK + alpha" : "CMYK";
         decoded.info.pixel_format = "CMYK" + std::to_string(basic.bits_per_sample) +
@@ -661,6 +672,7 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
       break;
     }
   }
+  decoder.reset();
   decoded.info.exif_present = metadata.exif_present;
   decoded.info.xmp_present = metadata.xmp_present;
   decoded.info.exif_status = metadata_status(metadata.exif_present);
@@ -700,32 +712,34 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
     if (decoded.info.icc_status != "present" || !parsed_orig_icc.is_cmyk) {
       throw std::runtime_error("CMYK profile required");
     }
-    std::vector<float> cmyk_ink(pixel_count * 4u);
-    if (has_alpha_input) decoded.alpha.resize(pixel_count);
-    parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
-      for (size_t p = begin; p < end; ++p) {
-        const auto sample = [&](size_t ch) -> float {
-          return is_float_input ? raw_f32[p * raw_channels + ch]
-                                : (raw_u16[p * raw_channels + ch] / 65535.0f);
-        };
-        const float a = has_alpha_input ? sample(raw_channels - 1u) : 1.0f;
-        if (has_alpha_input) decoded.alpha[p] = static_cast<uint16_t>(std::lround(std::clamp(a, 0.0f, 1.0f) * 65535.0f));
-        const auto unpremul_ink = [&](float v) -> float {
-          if (!std::isfinite(v)) return 0.0f;
-          if (has_alpha_input && black_alpha_premultiplied) {
-            if (!(a > 0.0f)) return 0.0f;
-            v = std::clamp(v / a, 0.0f, 1.0f);
-          }
-          // libjxl stores subtractive CMYK inverted (1.0 = no ink, 0.0 = full ink).
-          return 1.0f - v;
-        };
-        cmyk_ink[p * 4u + 0u] = unpremul_ink(sample(0));
-        cmyk_ink[p * 4u + 1u] = unpremul_ink(sample(1));
-        cmyk_ink[p * 4u + 2u] = unpremul_ink(sample(2));
-        cmyk_ink[p * 4u + 3u] = unpremul_ink(black_f32[p]);
+    if (is_gray_input || black_f32.size() < pixel_count)
+      throw std::runtime_error("invalid JPEG XL CMYK channel layout");
+    const auto sample = [&](size_t p, size_t ch) -> float {
+      return is_float_input ? raw_f32[p * raw_channels + ch]
+                            : raw_u16[p * raw_channels + ch] / 65535.0f;
+    };
+    if (has_alpha_input) {
+      decoded.alpha.resize(pixel_count);
+      parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
+        for (size_t p = begin; p < end; ++p) {
+          const float a = sample(p, raw_channels - 1u);
+          decoded.alpha[p] = static_cast<uint16_t>(std::lround(std::clamp(a, 0.0f, 1.0f) * 65535.0f));
+        }
+      });
+    }
+    const FloatSamples cmyk_ink(pixel_count * 4u, [&](size_t i) {
+      const size_t p = i / 4u, ch = i % 4u;
+      float v = ch == 3 ? black_f32[p] : sample(p, ch);
+      if (!std::isfinite(v)) return 0.0f;
+      if (has_alpha_input && black_alpha_premultiplied) {
+        const float a = sample(p, raw_channels - 1u);
+        if (!(a > 0.0f)) return 0.0f;
+        v = std::clamp(v / a, 0.0f, 1.0f);
       }
+      // libjxl stores subtractive CMYK inverted (1.0 = no ink).
+      return 1.0f - v;
     });
-    convert_cmyk_input(decoded, cmyk_ink, original_icc);
+    convert_cmyk_input(decoded, cmyk_ink, original_icc, options);
     return decoded;
   }
   if (decoded.info.color_model == "CMYK") {
@@ -737,22 +751,27 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
     }
   }
   // Keep floating-point samples unclipped for both SDR and HDR paths.
-  std::vector<float> float_rgb;
+  FloatSamples float_rgb;
   if (pixel_count > 0) {
     if (has_alpha_input) decoded.alpha.resize(pixel_count);
     if (is_float_input) {
-      float_rgb.resize(pixel_count * 3u);
       parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
         for (size_t p = begin; p < end; ++p) {
           const float a = has_alpha_input ? raw_f32[p * raw_channels + (raw_channels - 1u)] : 1.0f;
           const float unp = (has_alpha_input && black_alpha_premultiplied) ? (a > 0.0f ? 1.0f / a : 0.0f) : 1.0f;
           if (has_alpha_input) decoded.alpha[p] = static_cast<uint16_t>(std::lround(std::clamp(a, 0.0f, 1.0f) * 65535.0f));
-          for (size_t c = 0; c < 3; ++c) {
-            const float v = raw_f32[p * raw_channels + (is_gray_input ? 0u : c)];
-            float_rgb[p * 3u + c] = std::isfinite(v) ? v * unp : 0.0f;
+          for (size_t c = 0; c < (is_gray_input ? 1u : 3u); ++c) {
+            auto& v = raw_f32[p * raw_channels + c];
+            v = std::isfinite(v) ? v * unp : 0.0f;
           }
         }
       });
+      float_rgb = raw_channels == 3u ? FloatSamples(raw_f32)
+          : FloatSamples(pixel_count * 3u, [&](size_t i) {
+              return raw_f32[(i / 3u) * raw_channels + (is_gray_input ? 0u : i % 3u)];
+            });
+    } else if (raw_channels == 3u) {
+      decoded.rgb = std::move(raw_u16);
     } else {
       decoded.rgb.resize(pixel_count * 3u);
       parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
@@ -770,6 +789,7 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
       });
     }
   }
+  std::vector<uint16_t>().swap(raw_u16);
   std::array<double, 8> custom_hdr_xy{};
   if (decoded.info.asset_kind != "direct-hdr") {
     const bool orig_icc_hdr = parsed_orig_icc.valid && !parsed_orig_icc.is_cmyk && hdr_transfer(parsed_orig_icc.transfer);
@@ -836,7 +856,7 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
     } else {
       throw std::runtime_error("cannot determine JPEG XL decoded pixel color encoding");
     }
-    convert_sdr_input(decoded, input_color, float_rgb);
+    decode_sdr_rgb(decoded, options, input_color, float_rgb);
     return decoded;
   }
   // Direct HDR path: interpret decoded pixels using DATA profile (pixel_color / pixel_icc).
@@ -846,7 +866,7 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
   const uint16_t data_tc = pixel_structured ? static_cast<uint16_t>(pixel_color.transfer_function) : decoded.info.transfer;
   const uint16_t data_cp = pixel_structured ? (pixel_color.color_space == JXL_COLOR_SPACE_GRAY ? 1 : jxl_primaries(pixel_color))
                                             : decoded.info.primaries;
-  if (!pixel_icc.empty() && !parsed_orig_icc.is_gray) {
+  if (options == DecodeOptions{} && !pixel_icc.empty() && !parsed_orig_icc.is_gray) {
     const uint16_t icc_tc = hdr_transfer(data_tc) ? data_tc : decoded.info.transfer;
     if (convert_hdr_with_icc_to_rec2020_pq(decoded, pixel_icc, icc_tc, float_rgb)) {
       return decoded;
@@ -859,6 +879,17 @@ DecodedImage decode_jxl_input(const std::filesystem::path& path) {
                pixel_color.primaries_red_xy[0], pixel_color.primaries_red_xy[1],
                pixel_color.primaries_green_xy[0], pixel_color.primaries_green_xy[1],
                pixel_color.primaries_blue_xy[0], pixel_color.primaries_blue_xy[1]};
+  }
+  if (options != DecodeOptions{}) {
+    SdrColorEncoding signal;
+    signal.primaries = data_cp;
+    signal.transfer = data_tc;
+    signal.xy = data_xy;
+    if (!pixel_structured && !parsed_orig_icc.is_gray) signal.icc = pixel_icc;
+    if (data_tc == 8 && options.color.transfer == InputTransfer::automatic)
+      signal.signal_scale = (basic.intensity_target > 0 ? basic.intensity_target : 255.0) / 80.0;
+    interpret_rgb(decoded, options, signal, float_rgb);
+    return decoded;
   }
   if (pixel_structured && data_tc == 8) {
     // Decoded pixels are linear light scaled to intensity_target nits (e.g. XYB fallback).

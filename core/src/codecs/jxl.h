@@ -17,7 +17,7 @@ std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_s
 
 Verification decode_jxl(const std::vector<uint8_t>& data, const std::vector<uint16_t>* expected);
 
-DecodedImage decode_jxl_input(const std::filesystem::path& path);
+DecodedImage decode_jxl_input(const std::filesystem::path& path, DecodeOptions options = {});
 
 Verification verify_gainmap_jxl(const std::filesystem::path& path, const DecodedImage& decoded,
                                 const ConversionOptions& options,

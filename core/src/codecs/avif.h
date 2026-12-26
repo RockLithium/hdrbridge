@@ -12,7 +12,7 @@ void encode_avif(const std::filesystem::path& path, const DecodedImage& decoded,
 void build_simple_gainmap_pair(const DecodedImage& decoded,
                                const std::string& output_gamut,
                                std::vector<uint16_t>& out_sdr_srgb16,
-                               std::vector<uint16_t>& out_hdr_pq16);
+                               std::vector<uint16_t>* out_hdr_pq16);
 
 void encode_gainmap_avif(const std::filesystem::path& path,
                          const DecodedImage& decoded,

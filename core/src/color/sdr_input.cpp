@@ -1,4 +1,6 @@
+#include "finite_float.h"
 #include "color/sdr_input.h"
+#include "color/input_transform.h"
 #include "color/gamut.h"
 #include "color/luminance_mapping.h"
 #include "color/pq.h"
@@ -77,7 +79,7 @@ Profile linear_profile(const std::array<double, 8>& xy) {
 }
 
 uint16_t encode_pq(double linear) {
-  if (!std::isfinite(linear) || linear <= 0.0) return 0u;
+  if (!(linear > 0.0)) return 0u;
   const double nits = linear * kBt2408WhiteNits;
   if (nits >= kPqMaxNits) return 65535u;
   return static_cast<uint16_t>(std::lround(transfer::nits_to_pq(nits) * 65535.0));
@@ -110,8 +112,8 @@ SdrColorEncoding sdr_input_color(SourceInfo& info, std::span<const uint8_t> icc_
   return result;
 }
 
-void convert_sdr_input(DecodedImage& image, const SdrColorEncoding& color,
-                       std::span<const float> floating_rgb) {
+static void convert_sdr_impl(DecodedImage& image, const SdrColorEncoding& color,
+                             const FloatSamples& floating_rgb, bool fp32) {
   if (color.icc.empty() && !supported_sdr_cicp(color.primaries, color.transfer)) {
     throw std::runtime_error("unsupported SDR color primaries or transfer characteristic");
   }
@@ -120,8 +122,13 @@ void convert_sdr_input(DecodedImage& image, const SdrColorEncoding& color,
        (image.info.native_transfer == 16 || image.info.native_transfer == 18))) {
     throw std::runtime_error("source declares PQ or HLG outside a supported Direct HDR representation");
   }
-  if (!floating_rgb.empty()) image.rgb.resize(floating_rgb.size());
-  const size_t count = image.rgb.size() / 3u;
+  const size_t count = (floating_rgb.empty() ? image.rgb.size() : floating_rgb.size()) / 3u;
+  if (fp32) image.linear.resize(count * 3);
+  else if (!floating_rgb.empty()) image.rgb.resize(floating_rgb.size());
+  auto store = [&](size_t index, double value) {
+    if (fp32) image.linear[index] = finite_float(value * kBt2408WhiteNits);
+    else image.rgb[index] = encode_pq(value);
+  };
   if (!count) return;
   const bool custom_xy = color.xy != std::array<double, 8>{};
   if (color.icc.empty()) {
@@ -150,7 +157,7 @@ void convert_sdr_input(DecodedImage& image, const SdrColorEncoding& color,
         if (!is_rec2020) {
           rgb = apply_gamut_matrix(matrix, rgb[0], rgb[1], rgb[2]);
         }
-        for (size_t c = 0; c < 3; ++c) image.rgb[p * 3u + c] = encode_pq(rgb[c]);
+        for (size_t c = 0; c < 3; ++c) store(p * 3u + c, rgb[c]);
       }
     });
     return;
@@ -188,13 +195,107 @@ void convert_sdr_input(DecodedImage& image, const SdrColorEncoding& color,
         }
       }
       cmsDoTransform(transform.get(), samples.data(), linear.data(), static_cast<cmsUInt32Number>(size));
-      for (size_t i = 0; i < size * 3u; ++i) image.rgb[start * 3u + i] = encode_pq(linear[i]);
+      for (size_t i = 0; i < size * 3u; ++i) store(start * 3u + i, linear[i]);
     }
   });
 }
 
-void convert_cmyk_input(DecodedImage& image, std::span<const float> cmyk_ink_01,
-                        std::span<const uint8_t> icc) {
+void convert_sdr_input(DecodedImage& image, const SdrColorEncoding& color, const FloatSamples& samples) {
+  convert_sdr_impl(image, color, samples, false);
+}
+
+void decode_sdr_rgb(DecodedImage& image, DecodeOptions options, const SdrColorEncoding& source,
+                    const FloatSamples& samples) {
+  if (options.color != InputColor{}) return interpret_rgb(image, options, source, samples);
+  const bool fp32 = options.working == WorkingFormat::linear_fp32;
+  convert_sdr_impl(image, source, samples, fp32);
+  if (fp32) std::vector<uint16_t>().swap(image.rgb);
+}
+
+void interpret_rgb(DecodedImage& image, DecodeOptions options, const SdrColorEncoding& source,
+                   const FloatSamples& samples, const std::array<int, 3>& limited_depths) {
+  const auto color = options.color;
+  auto tc = color.transfer;
+  if (tc == InputTransfer::automatic) {
+    if (source.transfer == 16) tc = InputTransfer::st2084;
+    else if (source.transfer == 18) tc = InputTransfer::hlg;
+    else if (source.transfer == 8 && image.info.asset_kind == "direct-hdr") tc = InputTransfer::linear80;
+  }
+  const bool auto_sdr = tc == InputTransfer::automatic;
+  Profile profile(nullptr, cmsCloseProfile);
+  std::array<const cmsToneCurve*, 3> curves{};
+  bool gray_profile = false;
+  if (!source.icc.empty() && (auto_sdr || color.gamut == InputGamut::automatic)) {
+    profile.reset(cmsOpenProfileFromMem(source.icc.data(), static_cast<cmsUInt32Number>(source.icc.size())));
+    if (!profile || !cmsIsMatrixShaper(profile.get()))
+      throw std::runtime_error("This ICC profile requires both input gamut and transfer overrides");
+    gray_profile = cmsGetColorSpace(profile.get()) == cmsSigGrayData;
+    if (auto_sdr && gray_profile) {
+      const auto* curve = static_cast<const cmsToneCurve*>(cmsReadTag(profile.get(), cmsSigGrayTRCTag));
+      if (!curve) throw std::runtime_error("Missing ICC gray curve");
+      curves.fill(curve);
+    } else if (auto_sdr) {
+      constexpr cmsTagSignature tags[]{cmsSigRedTRCTag, cmsSigGreenTRCTag, cmsSigBlueTRCTag};
+      for (int c = 0; c < 3; ++c) {
+        curves[c] = static_cast<const cmsToneCurve*>(cmsReadTag(profile.get(), tags[c]));
+        if (!curves[c]) throw std::runtime_error("Missing ICC channel curve");
+      }
+    }
+  }
+  const auto transform = [&] {
+    if (color.gamut != InputGamut::automatic)
+      return InputTransform({color.gamut, auto_sdr ? InputTransfer::linear203 : tc});
+    // A gray profile specifies a neutral axis, without RGB colorants.
+    if (gray_profile) return InputTransform({InputGamut::rec2020, tc});
+    if (profile) {
+      std::array<double, 9> matrix;
+      std::array<double, 3> weights;
+      if (!icc_rgb_to_rec2020_and_luma(source.icc, matrix, weights))
+        throw std::runtime_error("Missing ICC colorants");
+      return InputTransform(tc, matrix, weights);
+    }
+    if (source.xy != std::array<double, 8>{})
+      return InputTransform(tc, rgb_to_rec2020_matrix(source.xy), luminance_weights_for_xy(source.xy));
+    switch (source.primaries) {
+      case 1: return InputTransform({InputGamut::rec709, tc});
+      case 9: return InputTransform({InputGamut::rec2020, tc});
+      case 12: return InputTransform({InputGamut::p3_d65, tc});
+      default: return InputTransform(tc, rgb_to_rec2020_matrix(chromaticities_for_primaries(source.primaries)),
+                                     luminance_weights_for_primaries(source.primaries));
+    }
+  }();
+  const size_t size = samples.empty() ? image.rgb.size() : samples.size();
+  if (!size || size % 3) throw std::runtime_error("Missing source RGB samples");
+  const bool fp32 = options.working == WorkingFormat::linear_fp32;
+  if (fp32) image.linear.resize(size);
+  else image.rgb.resize(size);
+  std::array<double, 3> scale{};
+  for (int c = 0; c < 3; ++c)
+    scale[c] = limited_depths[c] ? (256.0 - std::ldexp(1.0, 8 - limited_depths[c])) / 219.0 : source.signal_scale;
+  parallel_pixel_blocks(size / 3, [&](size_t begin, size_t end) {
+    for (size_t p = begin; p < end; ++p) {
+      InputTransform::RGB rgb;
+      for (int c = 0; c < 3; ++c) {
+        const size_t i = 3*p + c;
+        const double raw = samples.empty() ? image.rgb[i] / 65535.0 : samples[i];
+        const double v = limited_depths[c] ? raw * scale[c] - 16.0/219.0 : (raw - source.signal_offset) * scale[c];
+        if (!auto_sdr) rgb[c] = v;
+        else rgb[c] = kBt2408WhiteNits * (curves[c] ? cmsEvalToneCurveFloat(curves[c], static_cast<float>(v))
+                                                   : linearize(raw, source, c));
+      }
+      rgb = auto_sdr ? transform.to_rec2020(rgb) : transform(rgb);
+      for (int c = 0; c < 3; ++c) {
+        if (fp32) image.linear[3*p+c] = finite_float(rgb[c]);
+        else image.rgb[3*p+c] = encode_pq(rgb[c] / kBt2408WhiteNits);
+      }
+    }
+  });
+  if (fp32) std::vector<uint16_t>().swap(image.rgb);
+  image.measured_reference = !auto_sdr && transform.measured_reference();
+}
+
+void convert_cmyk_input(DecodedImage& image, const FloatSamples& cmyk_ink_01,
+                        std::span<const uint8_t> icc, DecodeOptions options) {
   if (image.info.color_signaling_conflict ||
       (image.info.native_color_present && hdr_transfer(image.info.native_transfer)) ||
       (image.info.icc_present && hdr_transfer(image.info.icc_transfer))) {
@@ -224,7 +325,9 @@ void convert_cmyk_input(DecodedImage& image, std::span<const float> cmyk_ink_01,
       : nullptr, cmsDeleteTransform);
   if (!transform) throw std::runtime_error("cannot create CMYK ICC color transform");
   const size_t count = pixel_count;
-  image.rgb.resize(count * 3u);
+  const bool fp32 = options.working == WorkingFormat::linear_fp32;
+  if (fp32) image.linear.resize(count * 3u);
+  else image.rgb.resize(count * 3u);
   constexpr size_t block = 2048;
   parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
     std::array<float, block * 4u> cmyk_pct{};
@@ -237,7 +340,10 @@ void convert_cmyk_input(DecodedImage& image, std::span<const float> cmyk_ink_01,
         cmyk_pct[i] = std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) * 100.0f : 0.0f;
       }
       cmsDoTransform(transform.get(), cmyk_pct.data(), linear.data(), static_cast<cmsUInt32Number>(size));
-      for (size_t i = 0; i < size * 3u; ++i) image.rgb[start * 3u + i] = encode_pq(linear[i]);
+      for (size_t i = 0; i < size * 3u; ++i) {
+        if (fp32) image.linear[start * 3u + i] = finite_float(linear[i] * 203.0);
+        else image.rgb[start * 3u + i] = encode_pq(linear[i]);
+      }
     }
   });
   image.info.asset_kind = "non-HDR";
@@ -354,7 +460,7 @@ bool icc_rgb_to_rec2020_and_luma(std::span<const uint8_t> icc,
 }
 
 bool convert_hdr_with_icc_to_rec2020_pq(DecodedImage& image, std::span<const uint8_t> icc,
-                                        uint16_t transfer, std::span<const float> floating_rgb) {
+                                        uint16_t transfer, const FloatSamples& floating_rgb) {
   std::array<double, 9> matrix{};
   std::array<double, 3> luma_weights{};
   if (!icc_rgb_to_rec2020_and_luma(icc, matrix, luma_weights)) return false;

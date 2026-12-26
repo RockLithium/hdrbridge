@@ -1,4 +1,5 @@
 #pragma once
+#include <type_traits>
 
 #include "hdrbridge_threads.h"
 #include <algorithm>
@@ -130,17 +131,28 @@ inline void parallel_rows(size_t rows, size_t width, Function&& function) {
 
 }  // namespace detail
 
+template<class T> struct TextureSample {
+  const std::array<float, 65536>& table = detail::half_to_float_lut();
+  float operator[](T x) const { return table[x]; }
+  static uint16_t encode(float x) { return detail::float_to_half(x); }
+};
+template<> struct TextureSample<float> {
+  float operator[](float x) const { return x; }
+  static float encode(float x) { return x; }
+};
+
 // Keep mips straight while building them. For GPU sampling only, convert
-// every level to premultiplied linear scRGB before hardware interpolation.
-inline void premultiply_for_upload(std::vector<uint16_t>& rgba, std::atomic_bool* cancel = nullptr) {
-  const auto& lut = detail::half_to_float_lut();
+// every level to premultiplied linear RGB before hardware interpolation.
+template<class T>
+inline void premultiply_for_upload(std::vector<T>& rgba, std::atomic_bool* cancel = nullptr) {
+  const TextureSample<T> lut;
   detail::parallel_rows(rgba.size() / 4, 1, [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
       if (cancel && ((i - begin) & 16383u) == 0 && cancel->load()) return;
       auto* px = rgba.data() + 4 * i;
-      if (px[3] == 0x3c00u) continue;
+      if (lut[px[3]] == 1.f) continue;
       const float alpha = std::clamp(lut[px[3]], 0.f, 1.f);
-      for (int c = 0; c < 3; ++c) px[c] = detail::float_to_half(lut[px[c]] * alpha);
+      for (int c = 0; c < 3; ++c) px[c] = TextureSample<T>::encode(lut[px[c]] * alpha);
     }
   });
 }
@@ -160,6 +172,11 @@ struct MipLevel {
   uint32_t width = 0;
   uint32_t height = 0;
   std::vector<uint16_t> rgba_fp16;
+  std::vector<float> rgba_fp32;
+  template<class T> auto& pixels() {
+    if constexpr (std::is_same_v<T,float>) return rgba_fp32;
+    else return rgba_fp16;
+  }
 };
 
 struct LevelExtent {
@@ -237,24 +254,25 @@ inline std::vector<Tile> texture_tiles(uint32_t width, uint32_t height, uint32_t
 }
 
 // Box-filter a linear scRGB RGBA16F image by 2x per axis (25% texel count per level).
-inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
-                                        const uint16_t* rgba_fp16,
+template<class T>
+inline MipLevel downsample_2x_rgba(uint32_t width, uint32_t height,
+                                        const T* rgba,
                                         const std::atomic_bool* cancel = nullptr,
                                                bool premultiplied = false) {
-  if (!width || !height || !rgba_fp16) {
+  if (!width || !height || !rgba) {
     throw std::invalid_argument("Invalid mipmap source dimensions");
   }
   const auto cancelled = [cancel] {
     return cancel && cancel->load(std::memory_order_relaxed);
   };
   if (cancelled()) return {};
-  const auto& lut = detail::half_to_float_lut();
+  const TextureSample<T> lut;
   const uint32_t dst_width = std::max<uint32_t>(1u, (width + 1u) / 2u);
   const uint32_t dst_height = std::max<uint32_t>(1u, (height + 1u) / 2u);
   MipLevel level;
   level.width = dst_width;
   level.height = dst_height;
-  level.rgba_fp16.resize(static_cast<size_t>(dst_width) * dst_height * 4u);
+  level.pixels<T>().resize(static_cast<size_t>(dst_width) * dst_height * 4u);
 
   const size_t src_stride = static_cast<size_t>(width) * 4u;
 
@@ -263,22 +281,22 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
       for (size_t oy = begin_y; oy < end_y; ++oy) {
         if ((oy & 63u) == 0u && cancelled()) return;
         const size_t y0 = oy * 2u;
-        uint16_t* dst_row = level.rgba_fp16.data() + oy * dst_width * 4u;
-        const uint16_t* r0 = rgba_fp16 + y0 * src_stride;
-        const uint16_t* r1 = r0 + src_stride;
+        T* dst_row = level.pixels<T>().data() + oy * dst_width * 4u;
+        const T* r0 = rgba + y0 * src_stride;
+        const T* r1 = r0 + src_stride;
         for (uint32_t ox = 0; ox < dst_width; ++ox) {
           const size_t base = static_cast<size_t>(ox) * 8u;
-          const uint16_t* p0 = r0 + base;
-          const uint16_t* p1 = r1 + base;
+          const T* p0 = r0 + base;
+          const T* p1 = r1 + base;
           constexpr float inv4 = 0.25f;
-          uint16_t* out = dst_row + static_cast<size_t>(ox) * 4u;
-          const uint16_t ha0 = p0[3], ha1 = p0[7], ha2 = p1[3], ha3 = p1[7];
+          T* out = dst_row + static_cast<size_t>(ox) * 4u;
+          const T ha0 = p0[3], ha1 = p0[7], ha2 = p1[3], ha3 = p1[7];
           if (premultiplied || (ha0 == ha1 && ha1 == ha2 && ha2 == ha3)) {
-            out[0] = detail::float_to_half((lut[p0[0]] + lut[p0[4]] + lut[p1[0]] + lut[p1[4]]) * inv4);
-            out[1] = detail::float_to_half((lut[p0[1]] + lut[p0[5]] + lut[p1[1]] + lut[p1[5]]) * inv4);
-            out[2] = detail::float_to_half((lut[p0[2]] + lut[p0[6]] + lut[p1[2]] + lut[p1[6]]) * inv4);
+            out[0] = TextureSample<T>::encode((lut[p0[0]] + lut[p0[4]] + lut[p1[0]] + lut[p1[4]]) * inv4);
+            out[1] = TextureSample<T>::encode((lut[p0[1]] + lut[p0[5]] + lut[p1[1]] + lut[p1[5]]) * inv4);
+            out[2] = TextureSample<T>::encode((lut[p0[2]] + lut[p0[6]] + lut[p1[2]] + lut[p1[6]]) * inv4);
             const float a = premultiplied ? (lut[ha0] + lut[ha1] + lut[ha2] + lut[ha3]) * inv4 : lut[ha0];
-            out[3] = detail::float_to_half(std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 0.0f);
+            out[3] = TextureSample<T>::encode(std::isfinite(a) ? std::clamp(a, 0.0f, 1.0f) : 0.0f);
           } else {
             const float r_a0 = lut[ha0], r_a1 = lut[ha1], r_a2 = lut[ha2], r_a3 = lut[ha3];
             const float a0 = std::isfinite(r_a0) ? std::clamp(r_a0, 0.0f, 1.0f) : 0.0f;
@@ -288,10 +306,10 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
             const float sum_a = a0 + a1 + a2 + a3;
             if (sum_a > 1e-6f) {
               const float inv_a = 1.0f / sum_a;
-              out[0] = detail::float_to_half((lut[p0[0]] * a0 + lut[p0[4]] * a1 + lut[p1[0]] * a2 + lut[p1[4]] * a3) * inv_a);
-              out[1] = detail::float_to_half((lut[p0[1]] * a0 + lut[p0[5]] * a1 + lut[p1[1]] * a2 + lut[p1[5]] * a3) * inv_a);
-              out[2] = detail::float_to_half((lut[p0[2]] * a0 + lut[p0[6]] * a1 + lut[p1[2]] * a2 + lut[p1[6]] * a3) * inv_a);
-              out[3] = detail::float_to_half(sum_a * inv4);
+              out[0] = TextureSample<T>::encode((lut[p0[0]] * a0 + lut[p0[4]] * a1 + lut[p1[0]] * a2 + lut[p1[4]] * a3) * inv_a);
+              out[1] = TextureSample<T>::encode((lut[p0[1]] * a0 + lut[p0[5]] * a1 + lut[p1[1]] * a2 + lut[p1[5]] * a3) * inv_a);
+              out[2] = TextureSample<T>::encode((lut[p0[2]] * a0 + lut[p0[6]] * a1 + lut[p1[2]] * a2 + lut[p1[6]] * a3) * inv_a);
+              out[3] = TextureSample<T>::encode(sum_a * inv4);
             } else {
               out[0] = out[1] = out[2] = out[3] = 0u;
             }
@@ -343,7 +361,7 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
     for (size_t oy = begin_y; oy < end_y; ++oy) {
       if ((oy & 63u) == 0u && cancelled()) return;
       const auto& ys = y_spans[oy];
-      uint16_t* dst_row = level.rgba_fp16.data() + oy * dst_width * 4u;
+      T* dst_row = level.pixels<T>().data() + oy * dst_width * 4u;
       for (uint32_t ox = 0; ox < dst_width; ++ox) {
         const auto& xs = x_spans[ox];
         const float area = ys.weight_sum * xs.weight_sum;
@@ -351,11 +369,11 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
         float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
         for (uint32_t ry = 0; ry < ys.count; ++ry) {
           const float wy = ys.weights[ry];
-          const uint16_t* row = rgba_fp16 + static_cast<size_t>(ys.start + ry) * src_stride;
+          const T* row = rgba + static_cast<size_t>(ys.start + ry) * src_stride;
           float row0 = 0.0f, row1 = 0.0f, row2 = 0.0f, row3 = 0.0f;
           for (uint32_t rx = 0; rx < xs.count; ++rx) {
             const float wx = xs.weights[rx];
-            const uint16_t* p = row + static_cast<size_t>(xs.start + rx) * 4u;
+            const T* p = row + static_cast<size_t>(xs.start + rx) * 4u;
             const float raw_a = lut[p[3]];
             const float a = std::isfinite(raw_a) ? std::clamp(raw_a, 0.0f, 1.0f) : 0.0f;
             const float wa = premultiplied ? wx : wx * a;
@@ -369,13 +387,13 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
           sum2 += row2 * wy;
           sum3 += row3 * wy;
         }
-        uint16_t* out = dst_row + static_cast<size_t>(ox) * 4u;
+        T* out = dst_row + static_cast<size_t>(ox) * 4u;
         if (sum3 > 1e-6f) {
           const float inv_a = premultiplied ? inv : 1.0f / sum3;
-          out[0] = detail::float_to_half(sum0 * inv_a);
-          out[1] = detail::float_to_half(sum1 * inv_a);
-          out[2] = detail::float_to_half(sum2 * inv_a);
-          out[3] = detail::float_to_half(sum3 * inv);
+          out[0] = TextureSample<T>::encode(sum0 * inv_a);
+          out[1] = TextureSample<T>::encode(sum1 * inv_a);
+          out[2] = TextureSample<T>::encode(sum2 * inv_a);
+          out[3] = TextureSample<T>::encode(sum3 * inv);
         } else {
           out[0] = out[1] = out[2] = out[3] = 0u;
         }
@@ -387,25 +405,26 @@ inline MipLevel downsample_2x_rgba_fp16(uint32_t width, uint32_t height,
 }
 
 // Build 2x-stepped downsampled mip levels (1/2, 1/4, 1/8, ...) without duplicating level 0.
+template<class T>
 inline std::vector<MipLevel> build_2x_mip_levels(uint32_t width, uint32_t height,
-                                                 const std::vector<uint16_t>& rgba_fp16,
+                                                 const std::vector<T>& rgba,
                                                  uint32_t min_stop_dimension = 64u,
                                                  const std::atomic_bool* cancel = nullptr,
                                                bool premultiplied = false) {
   if (!width || !height ||
-      rgba_fp16.size() < static_cast<size_t>(width) * height * 4u) {
+      rgba.size() < static_cast<size_t>(width) * height * 4u) {
     throw std::invalid_argument("Invalid preview mipmap input");
   }
   std::vector<MipLevel> levels;
   uint32_t cur_w = width;
   uint32_t cur_h = height;
-  const uint16_t* cur_ptr = rgba_fp16.data();
+  const T* cur_ptr = rgba.data();
   while (std::max(cur_w, cur_h) > min_stop_dimension && (cur_w > 1u || cur_h > 1u)) {
     if (cancel && cancel->load(std::memory_order_relaxed)) {
       levels.clear();
       return levels;
     }
-    auto next = downsample_2x_rgba_fp16(cur_w, cur_h, cur_ptr, cancel, premultiplied);
+    auto next = downsample_2x_rgba(cur_w, cur_h, cur_ptr, cancel, premultiplied);
     if (!next.width || !next.height ||
         (cancel && cancel->load(std::memory_order_relaxed))) {
       levels.clear();
@@ -414,7 +433,7 @@ inline std::vector<MipLevel> build_2x_mip_levels(uint32_t width, uint32_t height
     cur_w = next.width;
     cur_h = next.height;
     levels.push_back(std::move(next));
-    cur_ptr = levels.back().rgba_fp16.data();
+    cur_ptr = levels.back().pixels<T>().data();
   }
   return levels;
 }

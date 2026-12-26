@@ -48,10 +48,20 @@ void fail(JNIEnv* env, const char* message) noexcept {
 template <typename T> void read(const nlohmann::json& j, const char* key, T& value) {
   if (j.contains(key)) value = j.at(key).get<T>();
 }
+hdrbridge::DecodeOptions decode_options(int code) {
+  const int gamut = code & 255, transfer = (code >> 8) & 255;
+  if (code < 0 || code > 0x1ffff || gamut > static_cast<int>(hdrbridge::InputGamut::rec709) ||
+      transfer > static_cast<int>(hdrbridge::InputTransfer::srgb))
+    throw std::invalid_argument("Invalid input color selection");
+  return {{static_cast<hdrbridge::InputGamut>(gamut), static_cast<hdrbridge::InputTransfer>(transfer)},
+          code & 0x10000 ? hdrbridge::WorkingFormat::linear_fp32 : hdrbridge::WorkingFormat::pq16};
+}
+
 hdrbridge::ConversionOptions options_from_json(const std::string& input) {
   const auto j = nlohmann::json::parse(input);
   if (!j.is_object()) throw std::invalid_argument("Options must be a JSON object");
   hdrbridge::ConversionOptions o;
+  o.decode = decode_options(j.value("decode", 0));
 #define OPTION(name) read(j, #name, o.name)
   OPTION(mode); OPTION(lossless); OPTION(image_quality); OPTION(effort);
   OPTION(base_quality); OPTION(gainmap_quality); OPTION(gainmap_scale);
@@ -109,8 +119,8 @@ struct Callback {
 extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_nativeVersion(JNIEnv* env, jclass) {
   return env->NewStringUTF(HDRBRIDGE_VERSION_STRING);
 }
-extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_inspect(JNIEnv* env, jclass, jstring path) {
-  try { std::lock_guard<std::mutex> lock(operation_mutex); return java_string(env, hdrbridge::to_json(hdrbridge::inspect(str(env, path)))); }
+extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_inspectWithColor(JNIEnv* env, jclass, jstring path, jint code) {
+  try { std::lock_guard<std::mutex> lock(operation_mutex); return java_string(env, hdrbridge::to_json(hdrbridge::inspect(str(env, path), decode_options(code)))); }
   catch (const std::exception& e) { fail(env, e.what()); return nullptr; }
   catch (...) { fail(env, "Unknown native error"); return nullptr; }
 }
@@ -147,14 +157,14 @@ Java_org_hdrbridge_NativeBridge_previewMaxTextureSize(JNIEnv*, jclass) {
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_org_hdrbridge_NativeBridge_previewDecode(JNIEnv* env, jclass, jstring path, jint limit) {
+Java_org_hdrbridge_NativeBridge_previewDecode(JNIEnv* env, jclass, jstring path, jint limit, jint code) {
   try {
     if (limit <= 0) throw std::invalid_argument("Invalid HDR preview texture limit");
     auto renderer = std::make_unique<PreviewRenderer>();
     std::string error;
     {
       std::lock_guard<std::mutex> lock(operation_mutex);
-      if (!renderer->decode(str(env, path), static_cast<uint32_t>(limit), error))
+      if (!renderer->decode(str(env, path), static_cast<uint32_t>(limit), error, decode_options(code)))
         throw std::runtime_error(error.empty() ? "HDR preview decode failed" : error);
     }
     return reinterpret_cast<jlong>(renderer.release());

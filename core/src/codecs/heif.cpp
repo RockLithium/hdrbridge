@@ -1000,7 +1000,7 @@ static void read_heif_interleaved(heif_image* image, DecodedImage& result,
 static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
                                              OpenedHeif opened,
                                              const ProgressCallback& progress,
-                                             std::atomic_bool* cancel) {
+                                             std::atomic_bool* cancel, DecodeOptions decode = {}) {
   const auto decode_start = Clock::now();
   DecodedImage result;
   std::vector<uint8_t> raw_profile;
@@ -1209,28 +1209,21 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
     canonical_transform = orientation::read_exif_orientation(result.exif);
     result.info.original_orientation = canonical_transform;
   }
-  if (canonical_transform != 1) {
-#if defined(_WIN32) || defined(__ANDROID__)
-    const auto transformed = !floating_rgb.empty()
-        ? orientation::normalize_rgb_float(floating_rgb, result.info.width, result.info.height, canonical_transform)
-        : orientation::normalize_rgb16(result.rgb, result.info.width, result.info.height, canonical_transform);
-#else
-    const auto transformed = orientation::normalize_rgb16(
-        result.rgb, result.info.width, result.info.height, canonical_transform);
-#endif
-    if (!result.alpha.empty())
-      orientation::normalize_plane16(result.alpha, result.info.width, result.info.height, canonical_transform);
-    result.info.width = transformed.width;
-    result.info.height = transformed.height;
-  }
-  orientation::set_exif_orientation_to_one(result.exif);
-  orientation::set_xmp_orientation_to_one(result.xmp);
-  result.info.orientation_normalized = true;
   result.timings.orientation_ms = elapsed_ms(orientation_start);
   const auto color_start = Clock::now();
   if (is_sdr) {
 #if defined(_WIN32) || defined(__ANDROID__)
-    convert_sdr_input(result, sdr_color, floating_rgb);
+    decode_sdr_rgb(result, decode, sdr_color, floating_rgb);
+    std::vector<float>().swap(floating_rgb);
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
+  } else if (decode != DecodeOptions{}) {
+    SdrColorEncoding signal;
+    signal.primaries = result.info.primaries;
+    signal.transfer = result.info.transfer;
+    if (!raw_profile.empty() && !hdr_color(signal.primaries, signal.transfer) && parsed_icc.valid)
+      signal.icc = raw_profile;
+    interpret_rgb(result, decode, signal);
 #endif
   } else if (direct_hlg) {
     const auto hlg_weights = luminance_weights_for_primaries(result.info.primaries);
@@ -1333,6 +1326,21 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
     }
   }
   result.timings.color_conversion_ms = elapsed_ms(color_start);
+  const auto rotate_start = Clock::now();
+  if (canonical_transform != 1) {
+    const auto transformed = !result.linear.empty()
+        ? orientation::normalize_rgb_float(result.linear, result.info.width, result.info.height, canonical_transform)
+        : orientation::normalize_rgb16(
+        result.rgb, result.info.width, result.info.height, canonical_transform);
+    if (!result.alpha.empty())
+      orientation::normalize_plane16(result.alpha, result.info.width, result.info.height, canonical_transform);
+    result.info.width = transformed.width;
+    result.info.height = transformed.height;
+  }
+  orientation::set_exif_orientation_to_one(result.exif);
+  orientation::set_xmp_orientation_to_one(result.xmp);
+  result.info.orientation_normalized = true;
+  result.timings.orientation_ms += elapsed_ms(rotate_start);
   report(progress, 42, is_sdr
       ? "SDR decoded to canonical Rec.2020/PQ (BT.2408 203 nit)"
       : direct_hlg
@@ -1343,17 +1351,17 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
 
 DecodedImage decode_direct_hdr(const std::filesystem::path& path,
                                const ProgressCallback& progress,
-                               std::atomic_bool* cancel) {
+                               std::atomic_bool* cancel, hdrbridge::DecodeOptions options) {
   report(progress, 5, "Inspecting HEIF container");
-  return decode_direct_hdr_opened(path, open_heif(path), progress, cancel);
+  return decode_direct_hdr_opened(path, open_heif(path), progress, cancel, options);
 }
 
 DecodedImage decode_direct_hdr_bytes(const std::filesystem::path& path,
                                      std::vector<uint8_t> bytes,
                                      const ProgressCallback& progress,
-                                     std::atomic_bool* cancel) {
+                                     std::atomic_bool* cancel, DecodeOptions decode) {
   report(progress, 5, "Inspecting HEIF container");
-  return decode_direct_hdr_opened(path, open_heif_bytes(std::move(bytes)), progress, cancel);
+  return decode_direct_hdr_opened(path, open_heif_bytes(std::move(bytes)), progress, cancel, decode);
 }
 
 SourceInfo inspect_heif_bytes(const std::filesystem::path& path, std::vector<uint8_t> bytes) {

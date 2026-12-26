@@ -39,32 +39,47 @@ public class MainActivity extends Activity {
   String t(String english) { return UiStrings.get(this, english); }
   String tf(String english, Object... args) { return UiStrings.format(this, english, args); }
   void text(TextView view, String english, Object... args) { UiStrings.bind(view, english, args); }
+  String previewLanguage;
+  private static int pendingAppearance = -1;
+  int appearance;
+  void previewAppearance(int mode) {
+    if (mode == appearance) return;
+    recreate();
+  }
+
   void setLanguage(String language) {
     if (!"en".equals(language) && !"zh-CN".equals(language)) return;
     if (language.equals(UiStrings.language(this))) return;
     // Relabel in place to preserve drafts, selections and running jobs.
-    getSharedPreferences(UiStrings.PREFERENCES, MODE_PRIVATE).edit().putString(UiStrings.LANGUAGE, language).commit();
+    previewLanguage = language;
     UiStrings.refresh(this);
+    View title = getWindow().getDecorView().findViewWithTag("settings_toggle");
+    if (title != null) title.setContentDescription(t("Settings"));
     refresh();
     refreshUpdate();
-    ConversionService.refreshNotification(this);
-    updates.refreshNotificationLanguage();
   }
-  PopupMenu languageMenu;
-  void showLanguageMenu(View anchor) {
-    PopupMenu menu = new PopupMenu(this, anchor);
-    languageMenu = menu;
-    menu.getMenu().add(0, 1, 0, "English").setCheckable(true);
-    menu.getMenu().add(0, 2, 1, "简体中文").setCheckable(true);
-    menu.getMenu().setGroupCheckable(0, true, true);
-    menu.getMenu().findItem(UiStrings.chinese(this) ? 2 : 1).setChecked(true);
-    menu.setOnMenuItemClickListener(item -> {
-      setLanguage(item.getItemId() == 2 ? "zh-CN" : "en");
-      return true;
-    });
-    menu.setOnDismissListener(p -> { if (languageMenu == p) languageMenu = null; });
-    menu.show();
+  SettingsPage settingsDialog;
+  void showSettings(View anchor) {
+    if (settingsDialog != null && settingsDialog.isShowing()) return;
+    settingsDialog = new SettingsPage(this, model.fp32, anchor != null);
+    settingsDialog.show();
   }
+
+  @Override protected void attachBaseContext(Context base) {
+    super.attachBaseContext(base);
+    appearance = pendingAppearance >= 0 ? pendingAppearance :
+        base.getSharedPreferences(UiStrings.PREFERENCES, 0).getInt("appearance", 0);
+    pendingAppearance = -1;
+    UiStyle.applyAppearance(this, appearance);
+  }
+
+  @Override protected void onDestroy() {
+    pendingAppearance = isChangingConfigurations() && settingsDialog != null && settingsDialog.isShowing()
+        ? settingsDialog.appearance.getSelectedItemPosition() : -1;
+    if (settingsDialog != null) settingsDialog.dismiss();
+    super.onDestroy();
+  }
+
   final Runnable automaticUpdateCheck = new Runnable() {
     @Override public void run() {
       if (!resumed) return;
@@ -85,6 +100,9 @@ public class MainActivity extends Activity {
       View decor = getWindow().getDecorView();
       decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
     }
+    if (state != null && state.containsKey("settingsFormat")) {
+      previewLanguage = state.getString("settingsLanguage");
+    }
     UiStrings.language(this);
     if (state != null) {
       pendingStart = state.getInt("pendingStart", -2);
@@ -104,8 +122,18 @@ public class MainActivity extends Activity {
     if (!f.isEmpty())
       folder = Uri.parse(f);
     build();
+    if (state != null && state.containsKey("settingsFormat")) {
+      showSettings(null);
+      settingsDialog.format.setSelection(state.getInt("settingsFormat"));
+      settingsDialog.appearance.setSelection(state.getInt("settingsAppearance", appearance));
+    }
   }
   @Override protected void onSaveInstanceState(Bundle state) {
+    if (settingsDialog != null && settingsDialog.isShowing()) {
+      state.putInt("settingsFormat", settingsDialog.format.getSelectedItemPosition());
+      state.putString("settingsLanguage", UiStrings.language(this));
+      state.putInt("settingsAppearance", settingsDialog.appearance.getSelectedItemPosition());
+    }
     state.putInt("pendingStart", pendingStart);
     state.putBoolean("tasksSelected", tasksSelected);
     super.onSaveInstanceState(state);
@@ -157,7 +185,7 @@ public class MainActivity extends Activity {
     showUpdateDialog();
   }
   void maybeOfferUpdate() {
-    if (!resumed || isFinishing() || updateDialog != null || updates.state != UpdateManager.State.AVAILABLE)
+    if (!resumed || isFinishing() || settingsDialog != null || updateDialog != null || updates.state != UpdateManager.State.AVAILABLE)
       return;
     UpdateManifest.Release release = updates.release;
     if (release == null || release.versionCode <= updates.offeredVersionCode) return;
@@ -209,7 +237,9 @@ public class MainActivity extends Activity {
             updateDialog.setMessage(t("Wait for inspection to finish before installing.")); return;
           }
         }
-        updates.install(this);
+        if (settingsDialog != null && settingsDialog.dirty())
+          settingsDialog.confirm(() -> updates.install(this));
+        else updates.install(this);
       });
     } else if (state == UpdateManager.State.INSTALLING && updates.canCancelInstall()) {
       text(action, "Cancel installation");
@@ -240,9 +270,9 @@ public class MainActivity extends Activity {
     setContentView(root);
     TextView title = new TextView(this);
     title.setText(R.string.app_name);
-    title.setTag("language_toggle");
-    title.setContentDescription(getString(R.string.app_name));
-    title.setOnClickListener(this::showLanguageMenu);
+    title.setTag("settings_toggle");
+    title.setContentDescription(t("Settings"));
+    title.setOnClickListener(this::showSettings);
     title.setFocusable(true);
     title.setTextSize(land ? 18 : 20);
     title.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
@@ -388,7 +418,7 @@ public class MainActivity extends Activity {
       tasksTitle.setText(R.string.app_name);
       tasksTitle.setTextSize(16);
       tasksTitle.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-      tasksTitle.setOnClickListener(this::showLanguageMenu);
+      tasksTitle.setOnClickListener(this::showSettings);
       LinearLayout.LayoutParams ttlp = new LinearLayout.LayoutParams(-1, -2);
       ttlp.bottomMargin = dp(6);
       tasksRight.addView(tasksTitle, ttlp);
@@ -417,7 +447,7 @@ public class MainActivity extends Activity {
         model.removeAllTasks();
         refresh();
       });
-      LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(-1, dp(34));
+      LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(-1, dp(32));
       rmLp.bottomMargin = dp(6);
       tasksRight.addView(removeAll, rmLp);
 
@@ -427,7 +457,7 @@ public class MainActivity extends Activity {
       startButton.setTag("start_all");
       startButton.setMinHeight(0); startButton.setMinimumHeight(0);
       startButton.setPadding(dp(4), 0, dp(4), 0);
-      tasksRight.addView(startButton, new LinearLayout.LayoutParams(-1, dp(34)));
+      tasksRight.addView(startButton, new LinearLayout.LayoutParams(-1, dp(32)));
       startButton.setOnClickListener(v -> {
         if (model.running) model.cancel();
         else startQueue(null);
@@ -515,26 +545,6 @@ public class MainActivity extends Activity {
       return name == null ? t("Output folder") : name;
     }
   }
-  final class ChoiceAdapter extends ArrayAdapter<String> {
-    ChoiceAdapter(String[] values) {
-      super(MainActivity.this, android.R.layout.simple_spinner_item, values);
-      setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-    }
-    @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
-      TextView text = (TextView) super.getView(position, convertView, parent);
-      UiStrings.bind(text, getItem(position));
-      UiStyle.selection(text);
-      return text;
-    }
-    @Override public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
-      TextView text = (TextView) super.getDropDownView(position, convertView, parent);
-      UiStrings.bind(text, getItem(position));
-      text.setTextSize(16);
-      text.setMinHeight(dp(48));
-      text.setGravity(Gravity.CENTER_VERTICAL);
-      return text;
-    }
-  }
   void saveCurrent() {
     try { prefs.edit().putInt("format", current.format).putBoolean("useSuffixGlobal", current.useSuffix)
       .putString("options_" + current.format, current.save().toString()).apply(); }
@@ -572,15 +582,10 @@ public class MainActivity extends Activity {
     text.setSingleLine(true);
     container.addView(text, cell ? new LinearLayout.LayoutParams(-1, -2)
         : new LinearLayout.LayoutParams(0, -2, 1));
-    final int spinnerH = dp(landscapeLayout() ? 32 : 36);
-    Spinner control = new Spinner(this);
-    UiStyle.spinner(control);
+    Spinner control = new ChoiceSpinner(this, values, index);
     control.setTag(tag);
-    control.setMinimumHeight(spinnerH);
-    control.setAdapter(new ChoiceAdapter(values));
-    control.setSelection(index);
-    container.addView(control, cell ? new LinearLayout.LayoutParams(-1, spinnerH)
-        : new LinearLayout.LayoutParams(0, spinnerH, 2));
+    container.addView(control, cell ? new LinearLayout.LayoutParams(-1, -2)
+        : new LinearLayout.LayoutParams(0, -2, 2));
     control.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
       public void onNothingSelected(AdapterView<?> p) {}
       public void onItemSelected(AdapterView<?> p, View v, int n, long id) {
@@ -596,7 +601,8 @@ public class MainActivity extends Activity {
   void renderInline() {
     optionsPanel.removeAllViews();
     optionsFooter.removeAllViews();
-    inlineChoice(optionsPanel, false, "Format", Options.LABELS, current.format, "output_format", n -> {
+    inlineChoice(optionsPanel, false, "Format", Options.formatLabels(), Options.formatRow(current.format), "output_format", row -> {
+      int n = Options.formatId(row);
       Options previous = current;
       saveCurrent();
       boolean suffix = current.useSuffix;
@@ -1038,6 +1044,7 @@ public class MainActivity extends Activity {
     if (j.has("colorModel")) b.append("\n").append(j.optString("colorModel"));
     if (j.optBoolean("isFloat")) b.append(" • Float");
     if (j.optBoolean("hasAlpha")) b.append(" • Alpha");
+    if (j.has("inputInterpretation")) b.append("\n").append(t("Interpret Image")).append(" • ").append(j.optString("inputInterpretation"));
     if (j.has("signalWarning")) b.append("\n").append(j.optString("signalWarning"));
     section(b, j, "resolvedColor", "Resolved color");
     section(b, j, "nativeSignal", "Native color signal");
@@ -1085,6 +1092,7 @@ public class MainActivity extends Activity {
     return close;
   }
   void refresh() {
+    if (settingsDialog != null) settingsDialog.refresh();
     updateLookSummaries();
     if (sourceList == null)
       return;
@@ -1287,8 +1295,9 @@ public class MainActivity extends Activity {
     }
     new AlertDialog.Builder(this)
         .setTitle(t.source.name)
-        .setItems(UiStrings.choices(this, "Start task", "Clear status", "Edit settings", "Edit output base name",
-                      "Move up", "Move down", "Open source", "Open output", "Details", "Remove", "Edit & Preview"),
+        .setItems(UiStrings.choices(this, "Start task", "Clear status", "Edit settings", "Edit & Preview",
+                      "Edit output base name",
+                      "Move up", "Move down", "Open source", "Open output", "Details", "Remove"),
             (d, i) -> {
               if (i == 0) {
                 if (model.resetTask(t)) startQueue(t);
@@ -1298,27 +1307,27 @@ public class MainActivity extends Activity {
                 model.inspect(t.source);
                 editOptions(t.options, t);
               } else if (i == 3) {
+                previewTask(t, model.tasks.indexOf(t));
+              } else if (i == 4) {
                 editName(t);
-              } else if (i == 4 || i == 5) {
+              } else if (i == 5 || i == 6) {
                 synchronized (model) {
-                  int n = model.tasks.indexOf(t), target = n + (i == 4 ? -1 : 1);
+                  int n = model.tasks.indexOf(t), target = n + (i == 5 ? -1 : 1);
                   if (n >= 0 && target >= 0 && target < model.tasks.size())
                     Collections.swap(model.tasks, n, target);
                 }
-              } else if (i == 6) {
-                open(t.source.uri);
               } else if (i == 7) {
+                open(t.source.uri);
+              } else if (i == 8) {
                 if (t.output == null) toast("No output yet");
                 else open(t.output);
-              } else if (i == 8) {
+              } else if (i == 9) {
                 new AlertDialog.Builder(this).setTitle(t("Task details"))
                     .setMessage(t(t.detail) + (t.output == null ? "" : "\n\n" + t.output)
                         + (t.hash.isEmpty() ? "" : "\n\nSHA-256: " + t.hash))
                     .setPositiveButton(t("Close"), null).show();
-              } else if (i == 9) {
-                model.removeTask(t);
               } else if (i == 10) {
-                previewTask(t, model.tasks.indexOf(t));
+                model.removeTask(t);
               }
               refresh();
             })
@@ -1566,10 +1575,7 @@ public class MainActivity extends Activity {
       outer.setPadding(dp(20), dp(8), dp(20), dp(8));
       ScrollView scroll = new ScrollView(MainActivity.this);
       scroll.addView(outer);
-      formatControl = new Spinner(MainActivity.this);
-      UiStyle.spinner(formatControl);
-      formatControl.setAdapter(new ChoiceAdapter(Options.LABELS));
-      formatControl.setSelection(value.format);
+      formatControl = new ChoiceSpinner(MainActivity.this, Options.formatLabels(), Options.formatRow(value.format));
       outer.addView(formatControl);
       panel = new LinearLayout(MainActivity.this);
       panel.setOrientation(LinearLayout.VERTICAL);
@@ -1579,6 +1585,7 @@ public class MainActivity extends Activity {
           new android.widget.AdapterView.OnItemSelectedListener() {
             public void onNothingSelected(android.widget.AdapterView<?> p) {}
             public void onItemSelected(android.widget.AdapterView<?> p, View v, int n, long id) {
+              n = Options.formatId(n);
               if (n == value.format)
                 return;
               try {
@@ -1592,7 +1599,7 @@ public class MainActivity extends Activity {
                 render();
               } catch (Exception e) {
                 toast(AppModel.message(e));
-                formatControl.setSelection(value.format);
+                formatControl.setSelection(Options.formatRow(value.format));
               }
             }
           });
@@ -1639,11 +1646,10 @@ public class MainActivity extends Activity {
     Spinner spinner(String label, String[] choices, int index) {
       TextView l = new TextView(MainActivity.this);
       text(l, label);
+      l.setTextSize(13);
+      l.setPadding(0, dp(8), 0, dp(2));
       panel.addView(l);
-      Spinner s = new Spinner(MainActivity.this);
-      UiStyle.spinner(s);
-      s.setAdapter(new ChoiceAdapter(choices));
-      s.setSelection(Math.max(0, Math.min(index, choices.length - 1)));
+      Spinner s = new ChoiceSpinner(MainActivity.this, choices, index);
       panel.addView(s);
       return s;
     }
@@ -1662,8 +1668,7 @@ public class MainActivity extends Activity {
       e.setSingleLine();
       if (number)
         e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-      UiStyle.field(e);
-      e.setMinimumHeight(dp(40));
+      UiStyle.formField(e, landscapeLayout());
       e.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
       e.setText(text);
       panel.addView(e);

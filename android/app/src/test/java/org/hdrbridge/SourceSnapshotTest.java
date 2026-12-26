@@ -52,6 +52,21 @@ public class SourceSnapshotTest {
     }
   }
 
+  @Test public void interpretationFollowsRevisionAcrossEviction() throws Exception {
+    File cache = temp.newFolder();
+    try (AppModel.Snapshot a = source.snapshot(cache, initial, first)) {
+      assertTrue(source.applyColor(0, 0x101));
+    }
+    source.releaseCache();
+    try (AppModel.Snapshot b = source.snapshot(cache, AppModel.Revision.UNKNOWN, first)) {
+      assertEquals(0x101, source.color);
+    }
+    try (AppModel.Snapshot c = source.snapshot(cache, new AppModel.Revision(3, 101), changed)) {
+      assertEquals(0, source.color);
+      assertFalse(source.applyColor(0, 0x101));
+    }
+  }
+
   @Test public void releaseDuringReadKeepsOnlyActiveSnapshot() throws Exception {
     File cache = temp.newFolder();
     File old;

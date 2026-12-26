@@ -73,18 +73,21 @@ DecodedImage resize_linear_hdr_to_fit(const DecodedImage& source,
 
 // Resample in premultiplied linear light, then unpremultiply to preserve
 // straight alpha before converting to the display's scRGB representation.
-std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
-                                          uint32_t width, uint32_t height,
-                                          uint32_t max_dimension,
-                                          const ProgressCallback& progress,
-                                          std::atomic_bool* cancel) {
+void resize_preview(const DecodedImage& source, PreviewImage& result, uint32_t max_dimension,
+                    const ProgressCallback& progress, std::atomic_bool* cancel) {
   const double scale = std::min(max_dimension / static_cast<double>(source.info.width),
                                 max_dimension / static_cast<double>(source.info.height));
+  const auto width = result.info.width, height = result.info.height;
   const size_t count = static_cast<size_t>(width) * height;
   const bool has_alpha = source.alpha.size() ==
       static_cast<size_t>(source.info.width) * source.info.height;
   const auto& lut = pq_nits_lut();
-  std::vector<uint16_t> rgba(count * 4u);
+  const auto sample_nits = [&](size_t i) -> double {
+    return source.linear.empty() ? lut[source.rgb[i]] : static_cast<double>(source.linear[i]);
+  };
+  auto& rgba = result.rgba_fp16;
+  if (result.linear_fp32) result.rgba_fp32.resize(count * 4);
+  else rgba.resize(count * 4);
   report(progress, 44, "Resampling linear HDR preview");
   parallel_row_blocks(height, width, [&](size_t begin, size_t end) {
     for (size_t y = begin; y < end; ++y) {
@@ -111,10 +114,10 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
           if (alpha_out > 1e-6) {
             const double inv_a = 1.0 / (alpha_out * 80.0);
             for (size_t c = 0; c < 3; ++c) {
-              const double v0 = lut[source.rgb[samples[0] * 3u + c]] * a0;
-              const double v1 = lut[source.rgb[samples[1] * 3u + c]] * a1;
-              const double v2 = lut[source.rgb[samples[2] * 3u + c]] * a2;
-              const double v3 = lut[source.rgb[samples[3] * 3u + c]] * a3;
+              const double v0 = sample_nits(samples[0] * 3u + c) * a0;
+              const double v1 = sample_nits(samples[1] * 3u + c) * a1;
+              const double v2 = sample_nits(samples[2] * 3u + c) * a2;
+              const double v3 = sample_nits(samples[3] * 3u + c) * a3;
               const double top = v0 + (v1 - v0) * sx.fraction;
               const double bottom = v2 + (v3 - v2) * sx.fraction;
               rgb[c] = (top + (bottom - top) * sy.fraction) * inv_a;
@@ -122,16 +125,21 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
           }
         } else {
           for (size_t c = 0; c < 3; ++c) {
-            const double v0 = lut[source.rgb[samples[0] * 3u + c]];
-            const double v1 = lut[source.rgb[samples[1] * 3u + c]];
-            const double v2 = lut[source.rgb[samples[2] * 3u + c]];
-            const double v3 = lut[source.rgb[samples[3] * 3u + c]];
+            const double v0 = sample_nits(samples[0] * 3u + c);
+            const double v1 = sample_nits(samples[1] * 3u + c);
+            const double v2 = sample_nits(samples[2] * 3u + c);
+            const double v3 = sample_nits(samples[3] * 3u + c);
             const double top = v0 + (v1 - v0) * sx.fraction;
             const double bottom = v2 + (v3 - v2) * sx.fraction;
             rgb[c] = (top + (bottom - top) * sy.fraction) / 80.0;
           }
         }
         const size_t p = dst_row + x;
+        if (result.linear_fp32) {
+          for (int c = 0; c < 3; ++c) result.rgba_fp32[4*p+c] = float(rgb[c] * (80.0 / 128.0));
+          result.rgba_fp32[4*p+3] = float(alpha_out);
+          continue;
+        }
         const auto scrgb = apply_gamut_matrix(kRec2020ToRec709, rgb[0], rgb[1], rgb[2]);
         rgba[p * 4u] = float_to_half(static_cast<float>(std::clamp(scrgb[0], -65504.0, 65504.0)));
         rgba[p * 4u + 1u] = float_to_half(static_cast<float>(std::clamp(scrgb[1], -65504.0, 65504.0)));
@@ -140,8 +148,7 @@ std::vector<uint16_t> resize_preview_scrgb(const DecodedImage& source,
       }
     }
   });
-  report(progress, 62, "Linear FP16 scRGB transform complete");
-  return rgba;
+  report(progress, 62, "Linear preview resampling complete");
 }
 
 }  // namespace hdrbridge::detail

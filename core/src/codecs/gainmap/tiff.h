@@ -12,7 +12,7 @@ bool is_adobe_gainmap_tiff(const std::filesystem::path& path);
 SourceInfo inspect_adobe_gainmap_tiff(const std::filesystem::path& path);
 ReconstructedHdr reconstruct_adobe_gainmap_tiff(
     const std::filesystem::path& path,
-    std::atomic_bool* cancel = nullptr);
+    std::atomic_bool* cancel = nullptr, bool fp32 = false);
 
 GainMapRaster extract_tiff_gainmap(const std::filesystem::path& path,
                                    std::atomic_bool* cancel);

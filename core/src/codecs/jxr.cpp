@@ -31,7 +31,7 @@ extern "C" {
 namespace hdrbridge::detail {
 
 #if defined(_WIN32) || defined(__ANDROID__)
-static void decode_jxr_packed_555_565(DecodedImage& image, const std::vector<uint8_t>& bytes,
+static void decode_jxr_packed_555_565(DecodedImage& image, DecodeOptions options, const std::vector<uint8_t>& bytes,
                                       bool is_565, std::span<const uint8_t> icc) {
   const size_t count = bytes.size() / 2u;
   image.rgb.resize(count * 3u);
@@ -51,10 +51,10 @@ static void decode_jxr_packed_555_565(DecodedImage& image, const std::vector<uin
   if (!icc.empty()) store_icc_signal(image.info, parse_icc_signal(icc.data(), icc.size()));
   const auto color = sdr_input_color(image.info, icc);
   image.info.full_range = image.info.range_known = true;
-  convert_sdr_input(image, color);
+  decode_sdr_rgb(image, options, color);
 }
 
-static void decode_jxr_bgr101010(DecodedImage& image, const std::vector<uint8_t>& bytes,
+static void decode_jxr_bgr101010(DecodedImage& image, DecodeOptions options, const std::vector<uint8_t>& bytes,
                                  std::span<const uint8_t> icc) {
   const size_t count = bytes.size() / 4u;
   image.rgb.resize(count * 3u);
@@ -73,15 +73,14 @@ static void decode_jxr_bgr101010(DecodedImage& image, const std::vector<uint8_t>
   if (!icc.empty()) store_icc_signal(image.info, parse_icc_signal(icc.data(), icc.size()));
   const auto color = sdr_input_color(image.info, icc);
   image.info.full_range = image.info.range_known = true;
-  convert_sdr_input(image, color);
+  decode_sdr_rgb(image, options, color);
 }
 
-static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8_t>& raw,
+static void decode_jxr_linear_float(DecodedImage& image, DecodeOptions options, const std::vector<uint8_t>& raw,
                                     size_t channels, bool is_half, bool has_alpha,
                                     std::span<const uint8_t> icc) {
-  const size_t bpc = is_half ? 2u : 4u;
   const size_t count = static_cast<size_t>(image.info.width) * image.info.height;
-  image.rgb.resize(count * 3u);
+  if (options.working == WorkingFormat::pq16) image.rgb.resize(count * 3u);
   image.info.has_alpha = false;
   if (has_alpha) image.alpha.resize(count);
   const auto read_comp = [&](size_t i) -> double {
@@ -110,7 +109,6 @@ static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8
   image.info.matrix = 0;
   image.info.full_range = image.info.range_known = true;
   image.info.is_float = true;
-  (void)bpc;
 
   std::array<double, 9> icc_matrix = kRec709ToRec2020;
   if (!icc.empty()) {
@@ -122,36 +120,23 @@ static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8
     if (sig.is_cmyk) {
       throw std::runtime_error("CMYK ICC profile conflicts with floating-point RGB JXR");
     }
-    const auto make_float_span = [&](std::vector<float>& storage, bool require_finite) -> std::span<const float> {
-      const size_t samples = count * 3u;
-      if (!is_half && channels == 3u && raw.size() == samples * sizeof(float) &&
-          (reinterpret_cast<uintptr_t>(raw.data()) % alignof(float)) == 0) {
-        const auto* ptr = reinterpret_cast<const float*>(raw.data());
-        if (!require_finite ||
-            std::all_of(ptr, ptr + samples, [](float v) { return std::isfinite(v); })) {
-          return std::span<const float>(ptr, samples);
-        }
-      }
-      storage.resize(samples);
-      parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
-        for (size_t p = begin; p < end; ++p) {
-          storage[p * 3u + 0u] = static_cast<float>(read_comp(p * channels + 0u));
-          storage[p * 3u + 1u] = static_cast<float>(read_comp(p * channels + 1u));
-          storage[p * 3u + 2u] = static_cast<float>(read_comp(p * channels + 2u));
-        }
-      });
-      return storage;
-    };
+    const FloatSamples samples(count * 3u, [&](size_t i) {
+      return static_cast<float>(read_comp((i / 3u) * channels + i % 3u));
+    });
     if (hdr_transfer(sig.transfer)) {
-      std::vector<float> float_rgb;
-      const auto float_span = make_float_span(float_rgb, true);
       image.info.asset_kind = "direct-hdr";
       image.info.primaries = sig.primaries;
       image.info.transfer = sig.transfer;
       image.info.transfer_kind = public_transfer_kind(sig.transfer);
       image.info.resolved_signaling_source = image.info.color_signal_kind = "ICC";
       if (!sig.description.empty()) image.info.profile = sig.description;
-      if (!convert_hdr_with_icc_to_rec2020_pq(image, icc, sig.transfer, float_span)) {
+      if (options != DecodeOptions{}) {
+        SdrColorEncoding signal;
+        signal.icc = icc;
+        signal.transfer = sig.transfer;
+        return interpret_rgb(image, options, signal, samples);
+      }
+      if (!convert_hdr_with_icc_to_rec2020_pq(image, icc, sig.transfer, samples)) {
         throw std::runtime_error("floating-point JXR embedded PQ/HLG ICC profile is unsupported");
       }
       return;
@@ -163,8 +148,6 @@ static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8
       if (sig.color_space != "RGB") {
         throw std::runtime_error("floating-point JXR embedded ICC color space conflicts with RGB pixels");
       }
-      std::vector<float> float_rgb;
-      const auto float_span = make_float_span(float_rgb, false);
       image.info.asset_kind = "non-HDR";
       image.info.transfer_kind = HdrTransfer::unknown;
       image.info.profile = !sig.description.empty()
@@ -172,7 +155,7 @@ static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8
           : (is_half ? "FP16 SDR (ICC)" : "FP32 SDR (ICC)");
       const auto color = sdr_input_color(image.info, icc);
       image.info.full_range = image.info.range_known = true;
-      convert_sdr_input(image, color, float_span);
+      decode_sdr_rgb(image, options, color, samples);
       return;
     }
     std::array<double, 3> unused_w{};
@@ -186,6 +169,14 @@ static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8
   } else {
     image.info.primaries = 1;
     image.info.transfer = 8;
+  }
+  if (options != DecodeOptions{}) {
+    SdrColorEncoding signal;
+    signal.icc = icc;
+    signal.transfer = 8;
+    return interpret_rgb(image, options, signal, FloatSamples(count * 3, [&](size_t i) {
+      return static_cast<float>(read_comp((i / 3) * channels + i % 3));
+    }));
   }
   parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
     for (size_t p = begin; p < end; ++p) {
@@ -201,7 +192,7 @@ static void decode_jxr_linear_float(DecodedImage& image, const std::vector<uint8
   });
 }
 
-static void decode_sdr_jxr_samples(DecodedImage& image, const std::vector<uint8_t>& bytes,
+static void decode_sdr_jxr_samples(DecodedImage& image, DecodeOptions options, const std::vector<uint8_t>& bytes,
                                    size_t channels, bool wide, bool bgr, bool alpha,
                                    std::span<const uint8_t> icc) {
   const size_t count = bytes.size() / (channels * (wide ? 2u : 1u));
@@ -234,7 +225,7 @@ static void decode_sdr_jxr_samples(DecodedImage& image, const std::vector<uint8_
   if (!icc.empty()) store_icc_signal(image.info, parse_icc_signal(icc.data(), icc.size()));
   const auto color = sdr_input_color(image.info, icc);
   image.info.full_range = image.info.range_known = true;
-  convert_sdr_input(image, color);
+  decode_sdr_rgb(image, options, color);
 }
 #endif
 
@@ -355,7 +346,7 @@ Verification decode_jxr(const std::filesystem::path& path, const std::vector<uin
   return v;
 }
 
-DecodedImage decode_jxr_input(const std::filesystem::path& path) {
+DecodedImage decode_jxr_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options) {
   ComScope com;
   auto factory = wic_factory();
   ComPtr<IWICBitmapDecoder> decoder;
@@ -459,7 +450,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
                                     : "FP32 linear scRGB (1.0 = 80 cd/m2)";
     decoded.info.color_model = "RGB";
     decoded.info.color_signal_kind = "WIC pixel format / scRGB convention";
-    decode_jxr_linear_float(decoded, raw, channels, wic_half, has_alpha, icc);
+    decode_jxr_linear_float(decoded, options, raw, channels, wic_half, has_alpha, icc);
   } else if (format == GUID_WICPixelFormat16bppBGR555 ||
              format == GUID_WICPixelFormat16bppBGR565) {
     const bool is_565 = format == GUID_WICPixelFormat16bppBGR565;
@@ -475,7 +466,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
     std::vector<uint8_t> pixels(stride * decoded.info.height);
     require_hr(frame->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(pixels.size()),
                                  pixels.data()), "decode packed SDR JPEG XR");
-    decode_jxr_packed_555_565(decoded, pixels, is_565, read_wic_icc());
+    decode_jxr_packed_555_565(decoded, options, pixels, is_565, read_wic_icc());
   } else if (format == GUID_WICPixelFormat32bppBGR101010) {
     decoded.info.profile = "SDR JPEG XR";
     decoded.info.color_model = "RGB";
@@ -489,7 +480,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
     std::vector<uint8_t> pixels(stride * decoded.info.height);
     require_hr(frame->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(pixels.size()),
                                  pixels.data()), "decode BGR101010 JPEG XR");
-    decode_jxr_bgr101010(decoded, pixels, read_wic_icc());
+    decode_jxr_bgr101010(decoded, options, pixels, read_wic_icc());
   } else if (format == GUID_WICPixelFormat8bppGray ||
              format == GUID_WICPixelFormat16bppGray ||
              format == GUID_WICPixelFormat24bppRGB ||
@@ -526,7 +517,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
     std::vector<uint8_t> pixels(stride * decoded.info.height);
     require_hr(frame->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(pixels.size()),
                                  pixels.data()), "decode SDR JPEG XR");
-    decode_sdr_jxr_samples(decoded, pixels, channels, wide, bgr, alpha, read_wic_icc());
+    decode_sdr_jxr_samples(decoded, options, pixels, channels, wide, bgr, alpha, read_wic_icc());
   } else {
     throw std::runtime_error("JPEG XR pixel layout is outside the supported RGB/Gray/FP16/FP32 formats");
   }
@@ -688,7 +679,7 @@ Verification decode_jxr(const std::filesystem::path& path,
   }
 }
 
-DecodedImage decode_jxr_input(const std::filesystem::path& path) {
+DecodedImage decode_jxr_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options) {
   PKCodecFactory* codecs = nullptr;
   PKImageDecode* decoder = nullptr;
   PKFormatConverter* converter = nullptr;
@@ -787,6 +778,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
       }
       std::vector<uint8_t> pixels(stride * static_cast<size_t>(height));
       const PKRect rect{0, 0, width, height};
+      decoder->WMP.wmiSCP.uAlphaMode = alpha ? 2 : 0;
       require_jxr(decoder->Copy(decoder, &rect, pixels.data(), static_cast<U32>(stride)),
                   "decode SDR JPEG XR");
       U32 icc_size = 0;
@@ -797,11 +789,11 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
       }
       decoded.info.icc_status = icc_size ? "read-error" : "absent";
       if (is_555 || is_565) {
-        decode_jxr_packed_555_565(decoded, pixels, is_565, icc);
+        decode_jxr_packed_555_565(decoded, options, pixels, is_565, icc);
       } else if (is_101010) {
-        decode_jxr_bgr101010(decoded, pixels, icc);
+        decode_jxr_bgr101010(decoded, options, pixels, icc);
       } else {
-        decode_sdr_jxr_samples(decoded, pixels, channels, wide, bgr, alpha, icc);
+        decode_sdr_jxr_samples(decoded, options, pixels, channels, wide, bgr, alpha, icc);
       }
 #endif
       cleanup();
@@ -829,6 +821,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
       }
       std::vector<uint8_t> raw(stride * static_cast<size_t>(height));
       const PKRect rect{0, 0, width, height};
+      decoder->WMP.wmiSCP.uAlphaMode = has_alpha ? 2 : 0;
       require_jxr(decoder->Copy(decoder, &rect, raw.data(), static_cast<U32>(stride)),
                   "decode float JPEG XR input pixels");
       U32 icc_size = 0;
@@ -860,7 +853,7 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
       decoded.info.xmp_status = "unsupported";
       decoded.info.icc_status = icc_size ? "read-error" : "absent";
       decoded.info.orientation_status = "unsupported";
-      decode_jxr_linear_float(decoded, raw, channels, fp16, has_alpha, icc);
+      decode_jxr_linear_float(decoded, options, raw, channels, fp16, has_alpha, icc);
       cleanup();
       return decoded;
     }
@@ -904,6 +897,17 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path) {
     decoded.info.icc_status = "unsupported";
     decoded.info.orientation_status = "unsupported";
     const size_t pixel_count = static_cast<size_t>(width) * height;
+#ifdef __ANDROID__
+    if (options != DecodeOptions{}) {
+      SdrColorEncoding signal;
+      signal.transfer = 8;
+      interpret_rgb(decoded, options, signal, FloatSamples(pixel_count * 3, [&](size_t i) {
+        return half_to_float_finite(rgba[(i / 3) * 4 + i % 3]);
+      }));
+      cleanup();
+      return decoded;
+    }
+#endif
     decoded.rgb.resize(pixel_count * 3u);
     parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
       for (size_t pixel = begin; pixel < end; ++pixel) {

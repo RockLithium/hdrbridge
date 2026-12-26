@@ -52,6 +52,7 @@ static json source_json(const SourceInfo& i) {
                              {"transferName", public_transfer_name(i.transfer)},
                              {"matrix", i.matrix},
                              {"representation", i.asset_kind}};
+  if (!i.interpretation.empty()) result["inputInterpretation"] = i.interpretation;
   if (!i.color_model.empty()) result["colorModel"] = i.color_model;
   result["isFloat"] = i.is_float;
   result["hasAlpha"] = i.has_alpha;

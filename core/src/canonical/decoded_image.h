@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 #include "hdrbridge_core.h"
 
@@ -7,6 +8,12 @@ namespace hdrbridge::detail {
 struct DecodedImage {
   SourceInfo info;
   std::vector<uint16_t> rgb;
+  std::vector<float> linear;
+  std::optional<bool> measured_reference;
+  bool is_sdr() const {
+    return !measured_reference.value_or(info.asset_kind == "direct-hdr" || info.asset_kind == "gain-map-hdr");
+  }
+  bool has_pixels() const { return !rgb.empty() || !linear.empty(); }
   // Straight, full-range alpha retained independently from the canonical RGB
   // master. RGB color math remains unchanged; output policy decides whether
   // alpha is preserved or composited.

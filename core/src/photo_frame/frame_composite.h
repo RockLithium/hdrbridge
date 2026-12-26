@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 // Linear-light primitives for the photo-frame compositor. RGB channels share
 // the caller's luminance units; alpha is straight and is flattened on black.
@@ -14,18 +15,20 @@ struct Pixel { float r, g, b; };
 inline Pixel mix(Pixel a, Pixel b, float t) {
   return {a.r+(b.r-a.r)*t,a.g+(b.g-a.g)*t,a.b+(b.b-a.b)*t};
 }
-inline Pixel sample(const std::vector<Pixel>& p, int w, int h, float x, float y) {
+template <class Read>
+inline Pixel sample(const Read& read, int w, int h, float x, float y) {
   x=std::clamp(x,0.f,float(w-1)); y=std::clamp(y,0.f,float(h-1));
   int x0=int(x), y0=int(y), x1=std::min(x0+1,w-1), y1=std::min(y0+1,h-1);
-  return mix(mix(p[y0*w+x0],p[y0*w+x1],x-x0),
-             mix(p[y1*w+x0],p[y1*w+x1],x-x0),y-y0);
+  return mix(mix(read(size_t(y0)*w+x0),read(size_t(y0)*w+x1),x-x0),
+             mix(read(size_t(y1)*w+x0),read(size_t(y1)*w+x1),x-x0),y-y0);
 }
-inline std::vector<Pixel> resize(const std::vector<Pixel>& p, int w, int h, int nw, int nh) {
-  if (w<=0||h<=0||nw<=0||nh<=0||p.size()!=size_t(w)*h) throw std::runtime_error("invalid frame image size");
+template <class Read>
+inline std::vector<Pixel> resize(const Read& read, int w, int h, int nw, int nh) {
+  if (w<=0||h<=0||nw<=0||nh<=0) throw std::runtime_error("invalid frame image size");
   std::vector<Pixel> out(size_t(nw)*nh);
   detail::parallel_row_blocks(size_t(nh), size_t(nw), [&](size_t begin, size_t end) {
     for(size_t y=begin;y<end;++y) for(int x=0;x<nw;++x)
-      out[y*nw+x]=sample(p,w,h,(x+.5f)*w/nw-.5f,(float(y)+.5f)*h/nh-.5f);
+      out[y*nw+x]=sample(read,w,h,(x+.5f)*w/nw-.5f,(float(y)+.5f)*h/nh-.5f);
   });
   return out;
 }
@@ -57,7 +60,8 @@ inline void box_axis(std::vector<Pixel>& p, int w, int h, int radius, bool verti
   p.swap(out);
 }
 // Adaptive long-edge <= 1024 background blur (no upscaling for smaller images).
-inline std::vector<Pixel> background(const std::vector<Pixel>& source,int w,int h,int outw,int outh,std::atomic_bool* cancel = nullptr) {
+template <class Read>
+inline auto background(const Read& source,int w,int h,int outw,int outh,std::atomic_bool* cancel = nullptr) {
   const int max_src = std::max(w, h);
   int bw = w, bh = h;
   if (max_src > 1024) {
@@ -66,18 +70,22 @@ inline std::vector<Pixel> background(const std::vector<Pixel>& source,int w,int 
     bh = std::max(1, int(std::lround(h * s)));
   }
   const int r = std::max(1, int(std::lround(std::max(bw, bh) * (68.0f / 1024.0f))));
-  auto p = (bw == w && bh == h) ? source : resize(source, w, h, bw, bh);
+  std::vector<Pixel> p;
+  if (bw == w && bh == h) {
+    p.resize(size_t(w)*h);
+    for (size_t i = 0; i < p.size(); ++i) p[i] = source(i);
+  } else {
+    p = resize(source, w, h, bw, bh);
+  }
   for (int i = 0; i < 2; ++i) {
     box_axis(p, bw, bh, r, false, cancel);
     box_axis(p, bw, bh, r, true, cancel);
   }
-  auto out = resize(p, bw, bh, outw, outh);
-  detail::parallel_pixel_blocks(out.size(), [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      out[i].r *= .8f; out[i].g *= .8f; out[i].b *= .8f;
-    }
-  });
-  return out;
+  return [p = std::move(p), bw, bh, outw, outh](int x, int y) {
+    const auto q = sample([&](size_t i) { return p[i]; }, bw, bh,
+                          (x+.5f)*bw/outw-.5f, (y+.5f)*bh/outh-.5f);
+    return Pixel{q.r*.8f, q.g*.8f, q.b*.8f};
+  };
 }
 inline float coverage(float px,float py,float x,float y,float w,float h) {
   float r=.013f*h;
@@ -86,14 +94,14 @@ inline float coverage(float px,float py,float x,float y,float w,float h) {
   float d=std::hypot(std::max(dx,0.f),std::max(dy,0.f))+std::min(std::max(dx,dy),0.f)-r;
   return std::clamp(.5f-d,0.f,1.f);
 }
-inline std::vector<float> shadow(const std::vector<float>& mask,int w,int h,float sigma,std::atomic_bool* cancel = nullptr) {
+inline std::vector<float> shadow(std::vector<float> mask,int w,int h,float sigma,std::atomic_bool* cancel = nullptr) {
   if (w<=0||h<=0||mask.size()!=size_t(w)*h||sigma<=0) throw std::runtime_error("invalid frame shadow");
   int radius=int(std::ceil(3*sigma)); std::vector<double> cdf(size_t(radius)*2+1);
   double sum=0; for(int i=-radius;i<=radius;++i) {double v=std::exp(-double(i)*i/(2*double(sigma)*sigma));cdf[size_t(i+radius)]=v;sum+=v;}
   for(auto& v:cdf)v/=sum;
   for(size_t i=1;i<cdf.size();++i)cdf[i]+=cdf[i-1];
-  auto axis=[&](const std::vector<float>& input,bool vertical) {
-    std::vector<float> output(input.size());
+  // Each line is fully accumulated before any of its samples are replaced.
+  auto axis=[&](bool vertical) {
     const int lines=vertical?w:h,length=vertical?h:w;
     detail::parallel_row_blocks(size_t(lines), size_t(length), [&](size_t begin, size_t end) {
       std::vector<double> values(length),tails(size_t(length)+1);
@@ -102,21 +110,21 @@ inline std::vector<float> shadow(const std::vector<float>& mask,int w,int h,floa
         std::fill(values.begin(),values.end(),0.);std::fill(tails.begin(),tails.end(),0.);
         const auto index=[&](int x){return vertical?size_t(x)*w+line:line*w+x;};
         double previous=0;
-        for(int i=0;i<=length;++i){const double current=i==length?0.:input[index(i)],delta=current-previous;previous=current;if(delta==0.)continue;
+        for(int i=0;i<=length;++i){const double current=i==length?0.:mask[index(i)],delta=current-previous;previous=current;if(delta==0.)continue;
           const int first=std::max(0,i-radius),last=std::min(length-1,i+radius);
           for(int x=first;x<=last;++x)values[x]+=delta*cdf[size_t(x-i+radius)];
           const int tail=std::max(0,i+radius+1);if(tail<length)tails[tail]+=delta;
         }
-        double accumulated=0;for(int x=0;x<length;++x){accumulated+=tails[x];output[index(x)]=float(values[x]+accumulated);}
+        double accumulated=0;for(int x=0;x<length;++x){accumulated+=tails[x];mask[index(x)]=float(values[x]+accumulated);}
       }
     });
     if(cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
-    return output;
   };
-  auto tmp=axis(mask,false);auto out=axis(tmp,true);
-  detail::parallel_pixel_blocks(out.size(), [&](size_t begin, size_t end) {
-    for(size_t i=begin;i<end;++i) out[i]*=.4f;
+  axis(false);
+  axis(true);
+  detail::parallel_pixel_blocks(mask.size(), [&](size_t begin, size_t end) {
+    for(size_t i=begin;i<end;++i) mask[i]*=.4f;
   });
-  return out;
+  return mask;
 }
 } // namespace hdrbridge::frame

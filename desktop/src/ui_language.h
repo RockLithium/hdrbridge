@@ -17,6 +17,9 @@ namespace hdrbridge::desktop::i18n {
 
 struct Translation { std::wstring_view english; std::wstring_view chinese; };
 inline constexpr Translation translations[] = {
+  {L"\r\nInterpretation  ", L"\r\n素材解释  "},
+  {L"Interpret Image…", L"解释素材…"},
+  {L"Settings", L"设置"}, {L"Language", L"语言"}, {L"Apply", L"应用"},
   {L"Reset layout", L"重置布局"}, {L"Reset settings", L"重置设置"},
   {L"Preview", L"预览"}, {L"Hide", L"隐藏"}, {L"FILES", L"文件"},
   {L"OUTPUT", L"输出"}, {L"SOURCE INSPECTOR", L"源文件信息"},
@@ -58,7 +61,6 @@ inline constexpr Translation translations[] = {
   {L"No output yet", L"尚无输出"}, {L"No output generated", L"未生成输出"},
   {L"Ready. Detailed conversion activity appears here.", L"就绪。转换活动详情将显示在此处。"},
   {L"Check for updates", L"检查更新"},
-  {L"Switch to Simplified Chinese", L"Switch to English / 切换为英语"},
   {L"PQ / ST2084 — default", L"PQ / ST2084 — 默认"}, {L"Gain Map", L"Gain Map"},
   {L"Display P3 — default", L"Display P3 — 默认"},
   {L"Rec.2020 — default", L"Rec.2020 — 默认"},

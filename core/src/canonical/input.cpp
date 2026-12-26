@@ -1,4 +1,6 @@
 #include "canonical/input.h"
+#include "color/pq.h"
+#include "infrastructure/pixel_workers.h"
 #include "canonical/cache.h"
 #include "codecs/heif.h"
 #include "codecs/hsp.h"
@@ -174,15 +176,28 @@ std::string sniff_input_format(const std::filesystem::path& path) {
 
 DecodedImage decode_input_uncached(const std::filesystem::path& path,
                                    const ProgressCallback& progress,
-                                   std::atomic_bool* cancel) {
+                                   std::atomic_bool* cancel, DecodeOptions options) {
   const auto decode_start = Clock::now();
   const std::string fmt = sniff_input_format(path);
+  const bool fp32 = options.working == WorkingFormat::linear_fp32;
+  const auto require_auto_color = [&] {
+    if (options.color != InputColor{}) throw hdrbridge::UnsupportedInterpretation("Custom decoding is unavailable for this input");
+  };
   if (has_avif_tmap(path, fmt)) {
+    require_auto_color();
     report(progress, 6, "Parsing AVIF base/gain-map/tmap item graph and ISO metadata");
     auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel);
     DecodedImage decoded;
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
+    if (fp32) {
+      const auto& lut = pq_nits_lut();
+      decoded.linear.resize(decoded.rgb.size());
+      parallel_pixel_blocks(decoded.rgb.size(), [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) decoded.linear[i] = static_cast<float>(lut[decoded.rgb[i]]);
+      });
+      std::vector<uint16_t>().swap(decoded.rgb);
+    }
     decoded.exif = std::move(reconstructed.exif);
     decoded.xmp = std::move(reconstructed.xmp);
     decoded.timings.decode_ms = reconstructed.decode_ms;
@@ -194,11 +209,13 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
     return decoded;
   }
   if (fmt == "tiff" && tiff_has_gain_map_subifd(path)) {
+    require_auto_color();
     report(progress, 6, "Parsing TIFF base/gain-map SubIFD and ISO metadata");
-    auto reconstructed = gainmap::reconstruct_adobe_gainmap_tiff(path, cancel);
+    auto reconstructed = gainmap::reconstruct_adobe_gainmap_tiff(path, cancel, fp32);
     DecodedImage decoded;
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
+    decoded.linear = std::move(reconstructed.linear);
     decoded.exif = std::move(reconstructed.exif);
     decoded.xmp = std::move(reconstructed.xmp);
     decoded.timings.decode_ms = reconstructed.decode_ms;
@@ -210,13 +227,15 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   if (fmt == "heif" || fmt == "avif") {
     const auto gainmap = gainmap::probe_heif_gainmap(path);
     if (gainmap.detected) {
+      require_auto_color();
       report(progress, 6, gainmap.is_apple
           ? "Parsing Apple HEIC base/auxiliary/tmap item graph and metadata"
           : "Parsing HEIF/HEIC base/gain-map/tmap item graph and ISO metadata");
-      auto reconstructed = gainmap::reconstruct_heif_gainmap(path, cancel);
+      auto reconstructed = gainmap::reconstruct_heif_gainmap(path, cancel, fp32);
       DecodedImage decoded;
       decoded.info = std::move(reconstructed.info);
       decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
+      decoded.linear = std::move(reconstructed.linear);
       decoded.exif = std::move(reconstructed.exif);
       decoded.xmp = std::move(reconstructed.xmp);
       decoded.timings.decode_ms = reconstructed.decode_ms;
@@ -233,19 +252,21 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
           : "ISO tmap HEIF/HEIC gain map reconstructed to canonical high-precision HDR master");
       return decoded;
     }
-    return decode_direct_hdr(path, progress, cancel);
+    return decode_direct_hdr(path, progress, cancel, options);
   }
   if (fmt == "hsp") {
-    return decode_hsp_input(path, progress, cancel);
+    return decode_hsp_input(path, progress, cancel, options);
   }
   report(progress, 8, "Inspecting input image");
   check_cancel(cancel);
   DecodedImage decoded;
   if (fmt == "jxl" && gainmap::is_iso_gainmap_jxl(path)) {
+    require_auto_color();
     report(progress, 6, "Parsing JPEG XL jhgm base, gain-map codestream, and ISO metadata");
-    auto reconstructed = gainmap::reconstruct_iso_gainmap_jxl(path, cancel);
+    auto reconstructed = gainmap::reconstruct_iso_gainmap_jxl(path, cancel, fp32);
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
+    decoded.linear = std::move(reconstructed.linear);
     decoded.exif = std::move(reconstructed.exif);
     decoded.xmp = std::move(reconstructed.xmp);
     decoded.timings.decode_ms = reconstructed.decode_ms;
@@ -253,23 +274,25 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
     report(progress, 42, "JPEG XL jhgm reconstructed to canonical high-precision HDR master");
     return decoded;
   }
-  if (fmt == "jxl") decoded = decode_jxl_input(path);
+  if (fmt == "jxl") decoded = decode_jxl_input(path, options);
 #if defined(_WIN32) || defined(__ANDROID__)
-  else if (is_raster_input(fmt)) decoded = decode_raster_input(path, fmt);
+  else if (is_raster_input(fmt)) decoded = decode_raster_input(path, fmt, options);
 #endif
-  else if (fmt == "jxr") decoded = decode_jxr_input(path);
-  else if (fmt == "png") decoded = decode_png_input(path);
-  else if (fmt == "tiff") decoded = decode_tiff_input(path);
-  else if (fmt == "jpeg") decoded = gainmap::decode_jpeg_asset(path, progress, cancel);
+  else if (fmt == "jxr") decoded = decode_jxr_input(path, options);
+  else if (fmt == "png") decoded = decode_png_input(path, options);
+  else if (fmt == "tiff") decoded = decode_tiff_input(path, options);
+  else if (fmt == "jpeg") decoded = gainmap::decode_jpeg_asset(path, progress, cancel, options);
   else throw std::runtime_error("unsupported input format: " + fmt);
   check_cancel(cancel);
   if (decoded.timings.decode_ms == 0.0) decoded.timings.decode_ms = elapsed_ms(decode_start);
   const auto orientation_start = Clock::now();
-  if (!decoded.rgb.empty() && decoded.info.original_orientation != 1 &&
+  if (decoded.has_pixels() && decoded.info.original_orientation != 1 &&
       !decoded.info.orientation_normalized) {
     const uint32_t source_width = decoded.info.width;
     const uint32_t source_height = decoded.info.height;
-    const auto transformed = orientation::normalize_rgb16(
+    const auto transformed = !decoded.linear.empty()
+        ? orientation::normalize_rgb_float(decoded.linear, source_width, source_height, decoded.info.original_orientation)
+        : orientation::normalize_rgb16(
         decoded.rgb, decoded.info.width, decoded.info.height,
         decoded.info.original_orientation);
     if (!decoded.alpha.empty()) {
@@ -293,7 +316,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   return decoded;
 }
 
-SourceInfo inspect_any(const std::filesystem::path& path) {
+SourceInfo inspect_any(const std::filesystem::path& path, WorkingFormat working) {
   const std::string fmt = sniff_input_format(path);
   if (has_avif_tmap(path, fmt)) {
     return gainmap::inspect_adobe_tmap_avif(path);
@@ -319,7 +342,7 @@ SourceInfo inspect_any(const std::filesystem::path& path) {
 #endif
   ) {
     TimingDiagnostics timings;
-    return decode_input(path, {}, nullptr, timings)->info;
+    return decode_input(path, {}, nullptr, timings, {{}, working})->info;
   }
   if (fmt == "jpeg") {
     return gainmap::inspect_jpeg_asset(path);

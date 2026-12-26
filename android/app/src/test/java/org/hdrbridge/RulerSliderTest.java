@@ -7,6 +7,10 @@ import org.junit.Test;
 
 public class RulerSliderTest {
   @Test public void typedValuesAllowTheFullRangeAndZero() {
+    assertEquals("500000", AdjustmentInput.NITS.format(500000));
+    assertEquals("999999", AdjustmentInput.NITS.format(999999));
+    assertEquals("1E+06", AdjustmentInput.NITS.format(1e6));
+    assertEquals("3.4E+38", AdjustmentInput.NITS.format(Float.MAX_VALUE));
     assertEquals(10000, AdjustmentInput.NITS.parse(" 10000 "), 0);
     assertEquals(0, AdjustmentInput.NITS.parse("0"), 0);
     assertEquals(50, AdjustmentInput.MULTIPLIER.parse("50.00"), 0);

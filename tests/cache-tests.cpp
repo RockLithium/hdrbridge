@@ -144,6 +144,44 @@ int main() {
     require(second.success && second.timings.canonical_cache_hit, "repeat conversion did not hit cache");
     require(read_png(second.output_path) == a, "repeat conversion returned different pixels");
 
+    hdrbridge::ConversionOptions adjusted;
+    adjusted.mode = "png-pq16";
+    adjusted.luma_mode = "mult";
+    adjusted.luma_multiplier = .5;
+    const auto dim = hdrbridge::convert(source, root / "dim.png", adjusted);
+    require(dim.timings.canonical_cache_hit && read_png(dim.output_path) != a,
+            "adjustment did not use the cached master");
+    require(read_png(convert(source, root / "original.png").output_path) == a,
+            "adjusted pixels leaked into a subsequent export");
+
+    const auto red = root / "red.png";
+    write_png(red, Pixels{65535,0,0, 65535,0,0, 65535,0,0, 65535,0,0}, true);
+    hdrbridge::ConversionOptions manual;
+    manual.mode = "png-pq16";
+    manual.output_gamut = "p3";
+    manual.decode.color = {hdrbridge::InputGamut::p3_d65, hdrbridge::InputTransfer::st2084};
+    const auto pq = hdrbridge::convert(red, root / "bounded.png", manual);
+    manual.decode.working = hdrbridge::WorkingFormat::linear_fp32;
+    const auto fp = hdrbridge::convert(red, root / "linear.png", manual);
+    require(!fp.timings.canonical_cache_hit && read_png(pq.output_path)[2] > 20000 &&
+            read_png(fp.output_path)[2] <= 16, "P3 blue residual lost or stale working format");
+    const auto preview = hdrbridge::decode_preview(red, 1, {}, nullptr, manual.decode);
+    require(preview.timings.canonical_cache_hit && preview.rgba_fp32.size() == 4 && preview.rgba_fp16.empty(), "linear preview cache");
+    auto jxr = manual;
+    jxr.mode = "jxr-scrgb-fp16";
+    jxr.output_gamut = "rec2020";
+    jxr.luma_mode = "mult";
+    jxr.luma_multiplier = .5;
+    const auto sc = hdrbridge::convert(red, root / "signed.jxr", jxr);
+    const auto signed_preview = hdrbridge::decode_preview(sc.output_path, 2, {}, nullptr,
+        {{}, hdrbridge::WorkingFormat::linear_fp32});
+    require(signed_preview.rgba_fp32[2] < 0,
+            "adjusted JXR must preserve negative Rec.2020 blue");
+    manual.decode.color = {hdrbridge::InputGamut::automatic, hdrbridge::InputTransfer::srgb};
+    const auto automatic = hdrbridge::convert(red, root / "auto.png", manual);
+    require(!automatic.timings.canonical_cache_hit && read_png(automatic.output_path) != read_png(fp.output_path),
+            "input interpretation must invalidate the master");
+    hdrbridge::inspect(source);
     hdrbridge::discard_cached_input(source);
     const auto discarded = convert(source, root / "discarded.png");
     require(discarded.success && !discarded.timings.canonical_cache_hit,

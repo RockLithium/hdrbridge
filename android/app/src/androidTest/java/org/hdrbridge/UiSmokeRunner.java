@@ -521,29 +521,25 @@ final class UiSmokeRunner {
         suffix.setText(draft); suffix.setSelection(3);
         String language = UiStrings.language(context);
         String targetLanguage = "zh-CN".equals(language) ? "en" : "zh-CN";
-        View title = findTag(activity.getWindow().getDecorView(), "language_toggle");
+        View title = findTag(activity.getWindow().getDecorView(), "settings_toggle");
         title.performClick();
-        android.widget.PopupMenu menu = activity.languageMenu;
-        boolean menuCorrect = menu != null && menu.getMenu().size() == 2
-            && "English".contentEquals(menu.getMenu().getItem(0).getTitle())
-            && "简体中文".contentEquals(menu.getMenu().getItem(1).getTitle())
-            && menu.getMenu().getItem("zh-CN".equals(language) ? 1 : 0).isChecked();
-        int targetItem = "zh-CN".equals(targetLanguage) ? 2 : 1;
-        if (menu != null) menu.getMenu().performIdentifierAction(targetItem, 0);
+        android.widget.Spinner languages = settingsLanguage();
+        boolean menuCorrect = languages.getCount() == 2
+            && "English".equals(languages.getItemAtPosition(0))
+            && "简体中文".equals(languages.getItemAtPosition(1))
+            && languages.getSelectedItemPosition() == ("zh-CN".equals(language) ? 1 : 0);
+        applyLanguage(targetLanguage);
         retained[0] = menuCorrect && activity.current == options && draft.equals(activity.current.suffix)
             && suffix == findTag(activity.getWindow().getDecorView(), "output_suffix")
             && format == findTag(activity.getWindow().getDecorView(), "output_format")
             && draft.contentEquals(suffix.getText()) && suffix.getSelectionStart() == 3
             && targetLanguage.equals(UiStrings.language(context)) && "HDR Bridge".contentEquals(((TextView) title).getText());
         title.performClick();
-        android.widget.PopupMenu currentMenu = activity.languageMenu;
-        if (currentMenu != null) currentMenu.getMenu().performIdentifierAction(targetItem, 0);
+        applyLanguage(targetLanguage);
         retained[0] &= targetLanguage.equals(UiStrings.language(context)) && draft.contentEquals(suffix.getText());
         title.performClick();
-        android.widget.PopupMenu cancelMenu = activity.languageMenu;
-        if (cancelMenu != null) cancelMenu.dismiss();
-        retained[0] &= targetLanguage.equals(UiStrings.language(context));
-        activity.setLanguage(language);
+        applyLanguage(language);
+        retained[0] &= language.equals(UiStrings.language(context));
       } finally { suffix.setText(original); }
     });
     require("Language toggle preserves unfinished editable draft and original controls", retained[0]);
@@ -560,20 +556,18 @@ final class UiSmokeRunner {
         ArrayList<AppModel.Task> tasks = new ArrayList<>(model.tasks);
         ArrayList<AppModel.Source> sources = new ArrayList<>(model.sources);
         ArrayList<Object> sourceObjects = new ArrayList<>();
-        for (AppModel.Source source : sources) { sourceObjects.add(source.file); sourceObjects.add(source.info); }
+        for (AppModel.Source source : sources) sourceObjects.add(source.info);
         String state = languageState();
         View format = findTag(activity.getWindow().getDecorView(), "output_format");
         View suffix = findTag(activity.getWindow().getDecorView(), "output_suffix");
-        View title = findTag(activity.getWindow().getDecorView(), "language_toggle");
+        View title = findTag(activity.getWindow().getDecorView(), "settings_toggle");
         title.performClick();
-        android.widget.PopupMenu menu = activity.languageMenu;
-        if (menu != null) menu.getMenu().performIdentifierAction("zh-CN".equals(language) ? 1 : 2, 0);
+        applyLanguage("zh-CN".equals(language) ? "en" : "zh-CN");
         boolean translated = !language.equals(UiStrings.language(context))
             && UiStrings.get(context, "Reset settings").contentEquals(
                 ((TextView) findTag(activity.getWindow().getDecorView(), "reset_settings")).getText());
         title.performClick();
-        menu = activity.languageMenu;
-        if (menu != null) menu.getMenu().performIdentifierAction("zh-CN".equals(language) ? 1 : 2, 0);
+        applyLanguage(language);
         retained[0] = translated && language.equals(UiStrings.language(context)) && current == activity.current
             && options.equals(current.save().toString()) && page == activity.tasksSelected
             && running == model.running && cancelled == model.cancelled && state.equals(languageState())
@@ -581,7 +575,7 @@ final class UiSmokeRunner {
             && format == findTag(activity.getWindow().getDecorView(), "output_format")
             && suffix == findTag(activity.getWindow().getDecorView(), "output_suffix") && !activity.isFinishing();
         for (int i = 0; i < sources.size(); i++)
-          retained[0] &= sources.get(i).file == sourceObjects.get(i * 2) && sources.get(i).info == sourceObjects.get(i * 2 + 1);
+          retained[0] &= sources.get(i).info == sourceObjects.get(i);
       } catch (Exception error) { retained[0] = false; }
     });
     require("Language toggle preserves options, source caches, task order and progress: " + phase, retained[0]);
@@ -790,4 +784,16 @@ final class UiSmokeRunner {
   private boolean hasOutput(AppModel.Source source) { for (AppModel.Task t : smokeTasks) if (t.source == source && t.output != null) return true; return false; }
   private int countOutputs(List<AppModel.Task> tasks) { int n=0; for (AppModel.Task task:tasks) if(task.output!=null)n++; return n; }
   private static JSONArray statuses(List<AppModel.Task> tasks) throws Exception { JSONArray out=new JSONArray(); for(AppModel.Task t:tasks) out.put(t.status+"|"+(t.output==null?"":t.output.toString())); return out; }
+
+  private android.widget.Spinner settingsLanguage() {
+    return activity.settingsDialog.getWindow().getDecorView().findViewWithTag("settings_language");
+  }
+
+  private void applyLanguage(String language) {
+    android.widget.Spinner spinner = settingsLanguage();
+    int index = "zh-CN".equals(language) ? 1 : 0;
+    spinner.setSelection(index, true);
+    spinner.getOnItemSelectedListener().onItemSelected(spinner, spinner.getSelectedView(), index, index);
+    activity.settingsDialog.getWindow().getDecorView().findViewWithTag("settings_save").performClick();
+  }
 }

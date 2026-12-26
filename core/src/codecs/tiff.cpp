@@ -296,8 +296,42 @@ static SdrColorEncoding tiff_sdr_color(TIFF* tiff, SourceInfo& info, bool floati
   return color;
 }
 
+// A single strip can span the whole image. Read contiguous strips in row
+// batches when the codec supports sequential scanlines. Separate planes must
+// stay strip-based because alternating channels would restart decompression.
+static bool batch_tiff_rows(TIFF* tiff, bool tiled, bool separate, size_t row_bytes,
+                            uint32_t& rows, size_t& bytes) {
+  constexpr size_t budget = 4u * 1024u * 1024u;
+  if (tiled || separate || bytes <= budget) return false;
+  uint16_t compression = COMPRESSION_NONE;
+  TIFFGetFieldDefaulted(tiff, TIFFTAG_COMPRESSION, &compression);
+  if (compression != COMPRESSION_NONE && compression != COMPRESSION_LZW &&
+      compression != COMPRESSION_DEFLATE && compression != COMPRESSION_ADOBE_DEFLATE &&
+      compression != COMPRESSION_PACKBITS) return false;
+  rows = std::min(rows, static_cast<uint32_t>(std::max<size_t>(1, budget / row_bytes)));
+  bytes = row_bytes * rows;
+  return true;
+}
+
+static void read_tiff_block(TIFF* tiff, uint8_t* dst, bool tiled, bool scanlines,
+                            uint32_t x, uint32_t y, uint16_t channel,
+                            size_t row_bytes, uint32_t rows) {
+  if (scanlines) {
+    for (uint32_t i = 0; i < rows; ++i) {
+      if (TIFFReadScanline(tiff, dst + i * row_bytes, y + i, channel) < 0)
+        throw std::runtime_error("TIFF pixel decode failed");
+    }
+    return;
+  }
+  const auto read = tiled ? TIFFReadTile(tiff, dst, x, y, 0, channel)
+      : TIFFReadEncodedStrip(tiff, TIFFComputeStrip(tiff, y, channel), dst, -1);
+  if (read < 0 || static_cast<uint64_t>(read) < static_cast<uint64_t>(row_bytes) * rows)
+    throw std::runtime_error("TIFF pixel decode failed");
+}
+
 static void read_cmyk_tiff(TIFF* tiff, DecodedImage& decoded, uint16_t samples, uint16_t bits,
-                           uint16_t sample_format, uint16_t planar) {
+                           uint16_t sample_format, uint16_t planar, DecodeOptions options) {
+  hdrbridge::detail::require_auto_cmyk(options);
   if (decoded.info.color_signaling_conflict) {
     throw std::runtime_error("CMYK color model conflicts with PQ/HLG HDR transfer tag");
   }
@@ -370,13 +404,15 @@ static void read_cmyk_tiff(TIFF* tiff, DecodedImage& decoded, uint16_t samples, 
     throw std::runtime_error("invalid CMYK TIFF scanline or tile layout");
   }
   const size_t row_bytes = static_cast<size_t>(row_bytes64);
-  const size_t storage_bytes = static_cast<size_t>(storage_bytes64);
+  size_t storage_bytes = static_cast<size_t>(storage_bytes64);
   if (static_cast<uint64_t>(block_width) > row_bytes / (static_cast<uint64_t>(stride) * bpc) ||
       storage_bytes / block_height < row_bytes) {
     throw std::runtime_error("invalid CMYK TIFF scanline or tile layout");
   }
+  const bool scanlines = batch_tiff_rows(tiff, tiled, separate, row_bytes, block_height, storage_bytes);
   const size_t planes = separate ? static_cast<size_t>(4u + (has_alpha ? 1u : 0u)) : 1u;
-  std::vector<std::vector<uint8_t>> blocks(planes, std::vector<uint8_t>(storage_bytes));
+  std::vector<std::vector<uint8_t>> blocks(planes);
+  for (auto& block : blocks) block.resize(storage_bytes);
   const auto read_val = [&](size_t plane_idx, uint32_t x, uint32_t y, size_t ch) -> double {
     const auto* ptr = blocks[plane_idx].data() +
         static_cast<size_t>(y) * row_bytes +
@@ -395,11 +431,7 @@ static void read_cmyk_tiff(TIFF* tiff, DecodedImage& decoded, uint16_t samples, 
       const uint32_t valid_w = std::min(block_width, width - bx);
       for (size_t pl = 0; pl < planes; ++pl) {
         const uint16_t ch = static_cast<uint16_t>(separate && pl == 4u ? alpha_channel : pl);
-        const auto read = tiled ? TIFFReadTile(tiff, blocks[pl].data(), bx, by, 0, ch)
-            : TIFFReadEncodedStrip(tiff, TIFFComputeStrip(tiff, by, ch), blocks[pl].data(), -1);
-        if (read < 0 || static_cast<uint64_t>(read) < static_cast<uint64_t>(row_bytes) * valid_h) {
-          throw std::runtime_error("CMYK TIFF pixel decode failed");
-        }
+        read_tiff_block(tiff, blocks[pl].data(), tiled, scanlines, bx, by, ch, row_bytes, valid_h);
       }
       parallel_row_blocks(valid_h, valid_w, [&](size_t y_begin, size_t y_end) {
         for (size_t y_sz = y_begin; y_sz < y_end; ++y_sz) {
@@ -418,15 +450,16 @@ static void read_cmyk_tiff(TIFF* tiff, DecodedImage& decoded, uint16_t samples, 
       });
     }
   }
-  convert_cmyk_input(decoded, cmyk_ink, icc);
+  blocks.clear();
+  convert_cmyk_input(decoded, cmyk_ink, icc, options);
 }
 
 static void read_tiff_raster(TIFF* tiff, DecodedImage& decoded, uint16_t samples, uint16_t bits,
                              uint16_t sample_format, uint16_t photometric, uint16_t planar,
-                             bool apply_sdr_color, const IccSignal* pre_parsed_icc = nullptr,
+                             bool apply_sdr_color, DecodeOptions options, const IccSignal* pre_parsed_icc = nullptr,
                              std::vector<float>* out_float_rgb = nullptr) {
   if (photometric == PHOTOMETRIC_SEPARATED) {
-    read_cmyk_tiff(tiff, decoded, samples, bits, sample_format, planar);
+    read_cmyk_tiff(tiff, decoded, samples, bits, sample_format, planar, options);
     return;
   }
   const bool floating = sample_format == SAMPLEFORMAT_IEEEFP;
@@ -534,7 +567,7 @@ static void read_tiff_raster(TIFF* tiff, DecodedImage& decoded, uint16_t samples
         }
       }
     }
-    if (apply_sdr_color) convert_sdr_input(decoded, color, floating_rgb);
+    if (apply_sdr_color) decode_sdr_rgb(decoded, options, color, floating_rgb);
     return;
   }
 
@@ -556,11 +589,12 @@ static void read_tiff_raster(TIFF* tiff, DecodedImage& decoded, uint16_t samples
     throw std::runtime_error("invalid TIFF scanline or tile layout");
   }
   const size_t row_bytes = static_cast<size_t>(row_bytes64);
-  const size_t storage_bytes = static_cast<size_t>(storage_bytes64);
+  size_t storage_bytes = static_cast<size_t>(storage_bytes64);
   if (static_cast<uint64_t>(block_width) > row_bytes / (static_cast<uint64_t>(stride) * bytes_per_sample) ||
       storage_bytes / block_height < row_bytes) {
     throw std::runtime_error("invalid TIFF scanline or tile layout");
   }
+  const bool scanlines = batch_tiff_rows(tiff, tiled, separate, row_bytes, block_height, storage_bytes);
   std::array<std::vector<uint8_t>, 4> blocks;
   const uint16_t planes = separate ? static_cast<uint16_t>(colors + (has_alpha ? 1 : 0)) : 1;
   for (uint16_t i = 0; i < planes; ++i) blocks[i].resize(storage_bytes);
@@ -585,11 +619,7 @@ static void read_tiff_raster(TIFF* tiff, DecodedImage& decoded, uint16_t samples
       const uint32_t valid_w = std::min(block_width, width - bx);
       for (uint16_t plane = 0; plane < planes; ++plane) {
         const uint16_t channel = separate && plane == colors ? alpha_channel : plane;
-        const auto read = tiled ? TIFFReadTile(tiff, blocks[plane].data(), bx, by, 0, channel)
-            : TIFFReadEncodedStrip(tiff, TIFFComputeStrip(tiff, by, channel), blocks[plane].data(), -1);
-        if (read < 0 || static_cast<uint64_t>(read) < static_cast<uint64_t>(row_bytes) * valid_h) {
-          throw std::runtime_error("TIFF pixel decode failed");
-        }
+        read_tiff_block(tiff, blocks[plane].data(), tiled, scanlines, bx, by, channel, row_bytes, valid_h);
       }
       parallel_row_blocks(valid_h, valid_w, [&](size_t y_begin, size_t y_end) {
         for (size_t y_sz = y_begin; y_sz < y_end; ++y_sz) {
@@ -620,8 +650,9 @@ static void read_tiff_raster(TIFF* tiff, DecodedImage& decoded, uint16_t samples
       });
     }
   }
+  for (auto& block : blocks) std::vector<uint8_t>().swap(block);
   if (apply_sdr_color) {
-    convert_sdr_input(decoded, color, floating_rgb);
+    decode_sdr_rgb(decoded, options, color, floating_rgb);
   } else if (out_float_rgb && !floating_rgb.empty()) {
     *out_float_rgb = std::move(floating_rgb);
   }
@@ -735,7 +766,7 @@ SourceInfo inspect_tiff_metadata(const std::filesystem::path& path,
   return inspect_opened_tiff(tiff.get(), path, exif, nullptr);
 }
 
-DecodedImage decode_tiff_input(const std::filesystem::path& path) {
+DecodedImage decode_tiff_input(const std::filesystem::path& path, DecodeOptions options) {
   auto tiff = open_tiff(path, "r");
   DecodedImage decoded;
   IccSignal parsed_icc;
@@ -762,7 +793,7 @@ DecodedImage decode_tiff_input(const std::filesystem::path& path) {
 #if defined(_WIN32) || defined(__ANDROID__)
   std::vector<float> hdr_float_rgb;
   read_tiff_raster(tiff.get(), decoded, samples, bits, sample_format, photometric, planar,
-                   is_sdr, &parsed_icc, is_sdr ? nullptr : &hdr_float_rgb);
+                   is_sdr, options, &parsed_icc, is_sdr ? nullptr : &hdr_float_rgb);
 #else
   if (samples != 3 || bits != 16 || sample_format != SAMPLEFORMAT_UINT ||
       photometric != PHOTOMETRIC_RGB || planar != PLANARCONFIG_CONTIG) {
@@ -782,36 +813,12 @@ DecodedImage decode_tiff_input(const std::filesystem::path& path) {
     decoded.xmp.assign(first, first + xmp_size);
   }
 #endif
-  if (decoded.info.original_orientation != 1) {
-#if defined(_WIN32) || defined(__ANDROID__)
-    const auto transformed = !hdr_float_rgb.empty()
-        ? orientation::normalize_rgb_float(
-              hdr_float_rgb, decoded.info.width, decoded.info.height,
-              decoded.info.original_orientation)
-        : orientation::normalize_rgb16(
-              decoded.rgb, decoded.info.width, decoded.info.height,
-              decoded.info.original_orientation);
-#else
-    const auto transformed = orientation::normalize_rgb16(
-        decoded.rgb, decoded.info.width, decoded.info.height,
-        decoded.info.original_orientation);
-#endif
-    if (!decoded.alpha.empty()) {
-      orientation::normalize_plane16(decoded.alpha, decoded.info.width, decoded.info.height,
-                                     decoded.info.original_orientation);
-    }
-    decoded.info.width = transformed.width;
-    decoded.info.height = transformed.height;
-  }
-  orientation::set_xmp_orientation_to_one(decoded.xmp);
-  if (is_sdr) {
-    return decoded;
-  }
-  if (decoded.info.transfer == 18 || decoded.info.transfer == 16) {
+  bool converted = false;
+  if (!is_sdr && (decoded.info.transfer == 18 || decoded.info.transfer == 16)) {
     // Floating samples have no integer bit-depth code range to expand.
     if (decoded.info.range_known && !decoded.info.full_range && sample_format == SAMPLEFORMAT_IEEEFP)
       throw std::runtime_error("narrow-range floating-point HDR TIFF is unsupported");
-    if (decoded.info.range_known && !decoded.info.full_range &&
+    if (options == DecodeOptions{} && decoded.info.range_known && !decoded.info.full_range &&
         sample_format == SAMPLEFORMAT_UINT && (bits == 8 || bits == 16)) {
       parallel_pixel_blocks(decoded.rgb.size(), [&](size_t begin, size_t end) {
         if (bits == 8) {
@@ -833,13 +840,23 @@ DecodedImage decode_tiff_input(const std::filesystem::path& path) {
     uint32_t icc_size = 0;
     void* icc_ptr = nullptr;
     TIFFGetField(tiff.get(), TIFFTAG_ICCPROFILE, &icc_size, &icc_ptr);
-    if (icc_ptr && icc_size && decoded.info.resolved_signaling_source == "ICC" &&
+    if (options != DecodeOptions{}) {
+      SdrColorEncoding signal;
+      signal.primaries = decoded.info.primaries;
+      signal.transfer = decoded.info.transfer;
+      if (icc_ptr && icc_size && decoded.info.resolved_signaling_source == "ICC" &&
+          !hdr_color(signal.primaries, signal.transfer))
+        signal.icc = {static_cast<const uint8_t*>(icc_ptr), icc_size};
+      std::array<int, 3> depths{};
+      if (decoded.info.range_known && !decoded.info.full_range) depths.fill(bits);
+      interpret_rgb(decoded, options, signal, hdr_float_rgb, depths);
+      converted = true;
+    } else if (icc_ptr && icc_size && decoded.info.resolved_signaling_source == "ICC" &&
         !hdr_color(decoded.info.primaries, decoded.info.transfer) &&
         convert_hdr_with_icc_to_rec2020_pq(decoded, {static_cast<const uint8_t*>(icc_ptr), icc_size},
                                            decoded.info.transfer, hdr_float_rgb)) {
-      return decoded;
-    }
-    if (!hdr_float_rgb.empty()) {
+      converted = true;
+    } else if (!hdr_float_rgb.empty()) {
       decoded.rgb.resize(hdr_float_rgb.size());
       parallel_pixel_blocks(hdr_float_rgb.size(), [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i) {
@@ -847,13 +864,28 @@ DecodedImage decode_tiff_input(const std::filesystem::path& path) {
         }
       });
     }
+    std::vector<float>().swap(hdr_float_rgb);
 #endif
-    if (decoded.info.transfer == 18) {
+    if (!converted && decoded.info.transfer == 18) {
       convert_hlg_to_rec2020_pq(decoded.rgb, decoded.info.primaries);
-    } else {
+    } else if (!converted) {
       convert_pq_to_rec2020_pq(decoded.rgb, decoded.info.primaries);
     }
   }
+  if (decoded.info.original_orientation != 1) {
+    const auto transformed = !decoded.linear.empty()
+        ? orientation::normalize_rgb_float(decoded.linear, decoded.info.width, decoded.info.height, decoded.info.original_orientation)
+        : orientation::normalize_rgb16(
+        decoded.rgb, decoded.info.width, decoded.info.height,
+        decoded.info.original_orientation);
+    if (!decoded.alpha.empty()) {
+      orientation::normalize_plane16(decoded.alpha, decoded.info.width, decoded.info.height,
+                                     decoded.info.original_orientation);
+    }
+    decoded.info.width = transformed.width;
+    decoded.info.height = transformed.height;
+  }
+  orientation::set_xmp_orientation_to_one(decoded.xmp);
   return decoded;
 }
 

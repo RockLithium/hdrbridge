@@ -16,13 +16,15 @@ Output representations and controls are listed in [Output formats](../docs/OUTPU
 
 **Frame** is available as a toggle on standard outputs (excluding Extract Gain Map). Enabling it clears and disables both source EXIF/XMP checkboxes. Disabling it restores their previous selections. Gain-map outputs frame the SDR/HDR pair and recompute the gain map.
 
-Tap the output path to select a folder. The folder grant, per-format parameters and suffixes are saved. Default suffixes update automatically when switching options, while manually edited suffixes are preserved until **Reset settings** or **Reset format** restores defaults. On **FILES**, **Reset settings** restores output parameters without clearing the selected folder or queued tasks. Tap **HDR Bridge** in the header to switch between English and Simplified Chinese.
+Tap the output path to select a folder. The folder grant, per-format parameters and suffixes are saved. Default suffixes update automatically when switching options, while manually edited suffixes are preserved until **Reset settings** or **Reset format** restores defaults. On **FILES**, **Reset settings** restores output parameters without clearing the selected folder or queued tasks. Tap **HDR Bridge** to open **Settings** for language, appearance, working format, update checks and third-party licenses.
+
+In **Edit & Preview**, tap the filename to override the input color space. This option is unavailable for images with gain maps and CMYK images. Selections apply immediately to the source and queued tasks using it, and refresh the preview after a short delay; a decode failure reverts to the previous interpretation. A confirmed source change resets it to Auto, while evicting the cached copy alone keeps the selection.
 
 Filenames use the source base name, optional suffix and format-controlled extension. Existing names are automatically numbered. Saving uses Android's document provider; the app cannot assume write access beside an imported document.
 
 ## HDR preview
 
-Preview uses the shared HDR decoder and requires Android 14 or later, an HDR display and a compatible native graphics surface. It opens full-screen, decodes only when opened, preserves the decoded session and framing across rotation and configuration changes, and supports pinch zoom, elastic panning, animated double-tap zoom/reset, hold-to-compare, luminance/color boost controls, histogram and Frame preview. Images larger than a single GPU texture use tiled `RGBA16F` textures with 1/2-stepped mipmaps when memory permits, falling back to the full-resolution level under memory pressure. Unsupported devices do not receive an SDR simulation.
+Preview uses the shared HDR decoder and requires Android 14 or later, an HDR display and a compatible native graphics surface. It opens full-screen, decodes only when opened, preserves the decoded session and framing across rotation and configuration changes, and supports pinch zoom, elastic panning, animated double-tap zoom/reset, hold-to-compare, luminance/color boost controls, histogram and Frame preview. Preview uploads `RGBA16F` textures in PQ16 mode or `RGBA32F` linear Rec.2020 textures in Linear FP32 mode, splitting oversized images into tiles with 1/2-stepped mipmaps when memory permits and keeping the levels already uploaded if another mip level fails to allocate or upload. Unsupported devices do not receive an SDR simulation.
 
 ## Platform limitations
 
@@ -30,7 +32,7 @@ JPEG XR uses jxrlib. Some FP16 streams it encodes cannot be read by its own deco
 
 ## Updates
 
-The app checks for a stable Android release in the background while open, reusing successful results for up to an hour. Tap the version beside **HDR Bridge** to check manually, download an update or install it. Updates are verified against the release checksum, package identity, version and pinned signing certificate before opening the system installer. Output settings and the selected folder remain in place.
+The app checks for a stable Android release in the background while open, reusing successful results for up to an hour. Tap the version beside **HDR Bridge** or use **Settings** to check manually, download an update or install it. Updates are verified against the release checksum, package identity, version and pinned signing certificate before opening the system installer. Output settings and the selected folder remain in place.
 
 Android may ask you to allow installation from HDR Bridge or confirm an update. Installation waits until conversion and inspection are idle; it does not stop an active batch. A missing Android release or a network error does not affect conversion. APKs can also be downloaded and installed manually.
 

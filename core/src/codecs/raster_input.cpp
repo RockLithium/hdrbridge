@@ -240,7 +240,7 @@ void bmp(DecodedImage& out, Bytes data, std::vector<uint8_t>& icc, std::array<in
 
 }  // namespace
 
-DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_view format) {
+DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_view format, hdrbridge::DecodeOptions options) {
   DecodedImage out;
   out.info.path = path;
   std::vector<uint8_t> icc;
@@ -263,6 +263,16 @@ DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_
   store_icc_signal(info, profile);
   const auto color = sdr_input_color(info, icc);
   if (profile.valid && hdr_transfer(profile.transfer)) {
+    if (options != DecodeOptions{}) {
+      info.asset_kind = "direct-hdr";
+      info.transfer_kind = public_transfer_kind(profile.transfer);
+      auto source = color;
+      source.transfer = profile.transfer;
+      source.icc = icc;
+      interpret_rgb(out, options, source, {}, profile.cicp_present && !profile.full_range
+          ? depths : std::array<int, 3>{});
+      return out;
+    }
     if (profile.cicp_present && !profile.full_range) {
       std::array<double, 9> matrix{};
       std::array<double, 3> weights{};
@@ -277,7 +287,7 @@ DecodedImage decode_raster_input(const std::filesystem::path& path, std::string_
     info.asset_kind = "direct-hdr";
     info.transfer_kind = public_transfer_kind(profile.transfer);
   } else {
-    convert_sdr_input(out, color);
+    decode_sdr_rgb(out, options, color);
   }
   return out;
 }

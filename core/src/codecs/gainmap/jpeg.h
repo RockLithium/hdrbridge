@@ -11,7 +11,7 @@ SourceInfo inspect_jpeg_asset(const std::filesystem::path& path);
 hdrbridge::detail::DecodedImage decode_jpeg_asset(
     const std::filesystem::path& path,
     const hdrbridge::ProgressCallback& progress = {},
-    std::atomic_bool* cancel = nullptr);
+    std::atomic_bool* cancel = nullptr, hdrbridge::DecodeOptions options = {});
 
 GainMapRaster extract_jpeg_gainmap(const std::filesystem::path& path,
                                    std::atomic_bool* cancel,
