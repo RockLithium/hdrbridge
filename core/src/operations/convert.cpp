@@ -2,6 +2,7 @@
 #include "codecs/avif.h"
 #include "codecs/jxl.h"
 #include "codecs/jxr.h"
+#include "codecs/exr.h"
 #include "codecs/png.h"
 #include "codecs/tiff.h"
 #include "codecs/ultrahdr.h"
@@ -78,7 +79,7 @@ ConversionResult convert(const std::filesystem::path& input,
       options.gainmap_scale != 2 && options.gainmap_scale != 4) {
     throw std::runtime_error("Ultra HDR gain-map scale must be 1 (full), 2 (half), or 4 (quarter)");
   }
-  if (options.output_gamut != "rec2020" && options.output_gamut != "p3") {
+  if (options.mode != "exr" && options.output_gamut != "rec2020" && options.output_gamut != "p3") {
     throw std::runtime_error("output gamut must be rec2020 or p3");
   }
   if (options.output_transfer != "pq" && options.output_transfer != "hlg") {
@@ -149,7 +150,7 @@ ConversionResult convert(const std::filesystem::path& input,
 #endif
     const bool preserves_alpha = !applying_photo_frame &&
                                  (options.mode == "png-pq16" ||
-                                  options.mode == "jxr-scrgb-fp16");
+                                  options.mode == "jxr-scrgb-fp16" || options.mode == "exr");
     // Photo Frame composites source alpha onto the blurred frame background
     // directly inside compose_photo_frame_decoded / compose_gainmap_photo_frame_pair;
     // do not flatten alpha to black beforehand.
@@ -224,6 +225,18 @@ ConversionResult convert(const std::filesystem::path& input,
     const HdrStats stats = measure_hdr(decoded);
     std::vector<uint8_t> bytes;
     Verification verification;
+#if defined(_WIN32) || defined(__ANDROID__)
+    if (options.mode == "exr") {
+      report(progress, 50, "Encoding linear OpenEXR");
+      const auto start = Clock::now();
+      write_exr(temp, decoded, effective_options, cancel);
+      timings.encode_ms = elapsed_ms(start);
+      report(progress, 88, "Verifying OpenEXR");
+      const auto verify_start = Clock::now();
+      verification = verify_exr(temp, cancel);
+      timings.verification_ms = elapsed_ms(verify_start);
+    } else
+#endif
     if (options.mode == "jxl-pq16") {
       if (options.output_representation == "gainmap") {
 #if defined(_WIN32) || defined(__ANDROID__)

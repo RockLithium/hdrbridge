@@ -150,6 +150,9 @@ struct ConversionOptions {
   int tiff_compression_level = 6;
   // Direct HDR TIFF defaults to Adobe Deflate without a horizontal predictor.
   // When false, the same single-strip RGB16 raster is written uncompressed.
+  bool exr_float = false;
+  bool exr_compressed = true;
+  int exr_compression_level = 4;
   bool tiff_compressed = true;
   // Regression-only path used to prove that an input is classified from an
   // actual embedded ICC profile. It is deliberately not exposed by the GUI.

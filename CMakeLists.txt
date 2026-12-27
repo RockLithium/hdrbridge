@@ -184,7 +184,8 @@ if(BUILD_TESTING)
   target_compile_definitions(hdrbridge-output-transaction-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 
   hdrbridge_test(format-roundtrip format-roundtrips)
-  target_link_libraries(hdrbridge-format-roundtrip-tests PRIVATE hdrbridge_core JPEG::JPEG)
+  target_include_directories(hdrbridge-format-roundtrip-tests PRIVATE core/src)
+  target_link_libraries(hdrbridge-format-roundtrip-tests PRIVATE hdrbridge_core JPEG::JPEG OpenEXR::OpenEXR)
 
   add_executable(hdrbridge-preview-ui-smoke EXCLUDE_FROM_ALL tests/preview_ui_smoke.cpp)
   target_compile_definitions(hdrbridge-preview-ui-smoke PRIVATE

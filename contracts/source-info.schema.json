@@ -6,286 +6,332 @@
     "path",
     "format",
     "assetKind",
+    "gainMapPresent",
     "width",
     "height",
+    "orientation",
+    "containerBrand",
+    "pixelFormat",
+    "colorSignalKind",
+    "isGrid",
+    "gridColumns",
+    "gridRows",
+    "tileWidth",
+    "tileHeight",
+    "codec",
+    "profile",
     "bitDepth",
     "chroma",
-    "color"
+    "range",
+    "color",
+    "nativeSignal",
+    "iccSignal",
+    "resolvedColor",
+    "isFloat",
+    "hasAlpha",
+    "exifPresent",
+    "xmpPresent",
+    "iccPresent",
+    "metadata"
   ],
   "properties": {
-    "path": {
-      "type": "string"
-    },
-    "format": {
-      "type": "string"
-    },
-    "assetKind": {
-      "enum": ["direct-hdr", "gain-map-hdr", "non-HDR"]
-    },
-    "gainMapPresent": {
-      "type": "boolean"
-    },
-    "gainMapFamily": {
-      "type": "string"
-    },
-    "gainMapDefaultExportExtension": {
-      "type": "string"
-    },
+    "path": {"type": "string", "minLength": 1},
+    "format": {"type": "string", "minLength": 1},
+    "assetKind": {"enum": ["direct-hdr", "gain-map-hdr", "non-HDR"]},
+    "gainMapPresent": {"type": "boolean"},
+    "gainMapFamily": {"type": "string"},
+    "gainMapDefaultExportExtension": {"type": "string"},
     "gainMapItems": {
       "type": "object",
       "properties": {
-        "base": { "type": "integer", "minimum": 0 },
-        "gainMap": { "type": "integer", "minimum": 0 },
-        "toneMap": { "type": "integer", "minimum": 0 }
+        "base": {"type": "integer", "minimum": 0},
+        "gainMap": {"type": "integer", "minimum": 0},
+        "toneMap": {"type": "integer", "minimum": 0}
+      },
+      "required": ["base", "gainMap", "toneMap"],
+      "additionalProperties": false,
+      "not": {
+        "properties": {"base": {"const": 0}, "gainMap": {"const": 0}, "toneMap": {"const": 0}}
       }
     },
     "gainMapSize": {
       "type": "object",
-      "properties": {
-        "width": { "type": "integer", "minimum": 0 },
-        "height": { "type": "integer", "minimum": 0 }
-      }
+      "properties": {"width": {"type": "integer", "minimum": 0}, "height": {"type": "integer", "minimum": 0}},
+      "required": ["width", "height"],
+      "additionalProperties": false
     },
     "baseRendition": {
       "type": "object",
       "properties": {
-        "width": { "type": "integer", "minimum": 0 },
-        "height": { "type": "integer", "minimum": 0 },
-        "bitDepth": { "type": "integer", "minimum": 0 },
-        "channels": { "type": "integer", "minimum": 0 },
-        "codec": { "type": "string" },
-        "colorSpace": { "type": "string" },
-        "transfer": { "type": "string" }
-      }
+        "width": {"type": "integer", "minimum": 0},
+        "height": {"type": "integer", "minimum": 0},
+        "bitDepth": {"type": "integer", "minimum": 0},
+        "channels": {"type": "integer", "minimum": 0},
+        "codec": {"type": "string"},
+        "colorSpace": {"type": "string"},
+        "transfer": {"type": "string"}
+      },
+      "required": ["width", "height", "bitDepth", "channels", "codec", "colorSpace", "transfer"],
+      "additionalProperties": false
     },
     "gainMapLayout": {
       "type": "object",
       "properties": {
-        "channels": { "type": "integer", "minimum": 0, "maximum": 4 },
-        "scaleX": { "type": "number", "minimum": 0 },
-        "scaleY": { "type": "number", "minimum": 0 }
-      }
+        "channels": {"type": "integer", "minimum": 0, "maximum": 4},
+        "scaleX": {"type": "number", "minimum": 0},
+        "scaleY": {"type": "number", "minimum": 0}
+      },
+      "required": ["channels", "scaleX", "scaleY"],
+      "additionalProperties": false
     },
     "gainMapMetadata": {
       "type": "object",
       "properties": {
-        "baseHdrHeadroom": { "type": "number" },
-        "alternateHdrHeadroom": { "type": "number" },
-        "hdrCapacityMin": { "type": "number" },
-        "hdrCapacityMax": { "type": "number" },
-        "gainMapMin": { "$ref": "#/$defs/rgbTriplet" },
-        "gainMapMax": { "$ref": "#/$defs/rgbTriplet" },
-        "gamma": { "$ref": "#/$defs/rgbTriplet" },
-        "baseOffset": { "$ref": "#/$defs/rgbTriplet" },
-        "alternateOffset": { "$ref": "#/$defs/rgbTriplet" },
-        "useBaseColorSpace": { "type": "boolean" }
-      }
+        "baseHdrHeadroom": {"type": "number"},
+        "alternateHdrHeadroom": {"type": "number"},
+        "hdrCapacityMin": {"type": "number"},
+        "hdrCapacityMax": {"type": "number"},
+        "gainMapMin": {"$ref": "#/$defs/rgbTriplet"},
+        "gainMapMax": {"$ref": "#/$defs/rgbTriplet"},
+        "gamma": {"$ref": "#/$defs/rgbTriplet"},
+        "baseOffset": {"$ref": "#/$defs/rgbTriplet"},
+        "alternateOffset": {"$ref": "#/$defs/rgbTriplet"},
+        "useBaseColorSpace": {"type": "boolean"}
+      },
+      "required": [
+        "baseHdrHeadroom",
+        "alternateHdrHeadroom",
+        "hdrCapacityMin",
+        "hdrCapacityMax",
+        "gainMapMin",
+        "gainMapMax",
+        "gamma",
+        "baseOffset",
+        "alternateOffset",
+        "useBaseColorSpace"
+      ],
+      "additionalProperties": false
     },
     "reconstructedHdr": {
       "type": "object",
       "properties": {
-        "width": { "type": "integer", "minimum": 0 },
-        "height": { "type": "integer", "minimum": 0 },
-        "colorSpace": { "type": "string" },
-        "transfer": { "type": "string" },
-        "precision": { "type": "string" }
-      }
+        "width": {"type": "integer", "minimum": 0},
+        "height": {"type": "integer", "minimum": 0},
+        "colorSpace": {"type": "string"},
+        "transfer": {"type": "string"},
+        "precision": {"type": "string"}
+      },
+      "required": ["width", "height", "colorSpace", "transfer", "precision"],
+      "additionalProperties": false
     },
-    "auxiliaryType": {
-      "type": "string"
-    },
-    "width": {
-      "type": "integer"
-    },
-    "height": {
-      "type": "integer"
-    },
+    "auxiliaryType": {"type": "string", "minLength": 1},
+    "width": {"type": "integer", "minimum": 1},
+    "height": {"type": "integer", "minimum": 1},
     "orientation": {
       "type": "object",
       "properties": {
-        "source": { "type": "integer", "minimum": 0 },
-        "canonical": { "type": "integer", "minimum": 0 }
-      }
+        "source": {"type": "integer", "minimum": 1, "maximum": 8},
+        "canonical": {"type": "integer", "minimum": 1, "maximum": 8}
+      },
+      "required": ["source", "canonical"],
+      "additionalProperties": false
     },
-    "containerBrand": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "pixelFormat": {
-      "type": "string"
-    },
-    "colorSignalKind": {
-      "type": "string"
-    },
-    "isGrid": {
-      "type": "boolean"
-    },
-    "gridColumns": {
-      "type": [
-        "integer",
-        "null"
-      ]
-    },
-    "gridRows": {
-      "type": [
-        "integer",
-        "null"
-      ]
-    },
-    "tileWidth": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "tileHeight": {
-      "type": "integer",
-      "minimum": 0
-    },
-    "codec": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "profile": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "bitDepth": {
-      "type": "integer"
-    },
-    "chroma": {
-      "type": "string"
-    },
-    "range": {
-      "$ref": "#/$defs/rangeValue"
-    },
+    "containerBrand": {"type": "string"},
+    "pixelFormat": {"type": "string"},
+    "colorSignalKind": {"type": "string"},
+    "isGrid": {"type": "boolean"},
+    "gridColumns": {"type": "integer", "minimum": 0},
+    "gridRows": {"type": "integer", "minimum": 0},
+    "tileWidth": {"type": "integer", "minimum": 0},
+    "tileHeight": {"type": "integer", "minimum": 0},
+    "codec": {"type": "string"},
+    "profile": {"type": "string"},
+    "bitDepth": {"type": "integer", "minimum": 0},
+    "chroma": {"type": "string"},
+    "range": {"$ref": "#/$defs/rangeValue"},
     "color": {
       "type": "object",
-      "required": [
-        "primaries",
-        "transfer",
-        "matrix"
-      ],
+      "required": ["primaries", "transfer", "transferName", "matrix"],
       "properties": {
-        "primaries": {
-          "type": [
-            "integer",
-            "string",
-            "null"
-          ]
-        },
-        "transfer": {
-          "type": [
-            "integer",
-            "string",
-            "null"
-          ]
-        },
-        "transferName": {
-          "type": "string"
-        },
-        "matrix": {
-          "type": [
-            "integer",
-            "string",
-            "null"
-          ]
-        },
-        "iccPresent": {
-          "type": "boolean"
-        }
-      }
+        "primaries": {"$ref": "#/$defs/colorCode"},
+        "transfer": {"$ref": "#/$defs/colorCode"},
+        "transferName": {"type": "string"},
+        "matrix": {"$ref": "#/$defs/colorCode"}
+      },
+      "additionalProperties": false
     },
     "nativeSignal": {
       "type": "object",
       "properties": {
-        "present": { "type": "boolean" },
-        "description": { "type": "string" },
-        "primaries": { "type": "integer" },
-        "transfer": { "type": "integer" },
-        "matrix": { "type": "integer" },
-        "range": { "$ref": "#/$defs/rangeValue" }
-      }
+        "present": {"type": "boolean"},
+        "description": {"type": "string"},
+        "primaries": {"$ref": "#/$defs/colorCode"},
+        "transfer": {"$ref": "#/$defs/colorCode"},
+        "matrix": {"$ref": "#/$defs/colorCode"},
+        "range": {"$ref": "#/$defs/rangeValue"}
+      },
+      "required": ["present", "description", "primaries", "transfer", "matrix", "range"],
+      "additionalProperties": false
     },
     "iccSignal": {
       "type": "object",
       "properties": {
-        "present": { "type": "boolean" },
-        "description": { "type": "string" },
-        "version": { "type": "string" },
-        "cicpPresent": { "type": "boolean" },
-        "primaries": { "type": "integer" },
-        "transfer": { "type": "integer" },
-        "transferName": { "type": "string" },
-        "matrix": { "type": "integer" },
-        "range": { "$ref": "#/$defs/rangeValue" }
+        "present": {"type": "boolean"},
+        "description": {"type": "string"},
+        "version": {"type": "string"},
+        "cicpPresent": {"type": "boolean"},
+        "primaries": {"$ref": "#/$defs/colorCode"},
+        "transfer": {"$ref": "#/$defs/colorCode"},
+        "transferName": {"type": "string"},
+        "matrix": {"$ref": "#/$defs/colorCode"},
+        "range": {"$ref": "#/$defs/rangeValue"}
+      },
+      "required": [
+        "present",
+        "description",
+        "version",
+        "cicpPresent",
+        "primaries",
+        "transfer",
+        "transferName",
+        "matrix",
+        "range"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {"cicpPresent": {"const": false}}
+      },
+      "then": {
+        "properties": {"range": {"const": "unknown"}}
+      },
+      "else": {
+        "properties": {"range": {"enum": ["limited", "full"]}}
       }
     },
     "resolvedColor": {
       "type": "object",
       "properties": {
-        "source": { "type": "string" },
-        "conflict": { "type": "boolean" },
-        "primaries": { "type": "integer" },
-        "transfer": { "type": "integer" },
-        "transferName": { "type": "string" },
-        "matrix": { "type": "integer" },
-        "representation": { "type": "string" }
-      }
+        "source": {"type": "string"},
+        "conflict": {"type": "boolean"},
+        "primaries": {"$ref": "#/$defs/colorCode"},
+        "transfer": {"$ref": "#/$defs/colorCode"},
+        "transferName": {"type": "string"},
+        "matrix": {"$ref": "#/$defs/colorCode"},
+        "representation": {"type": "string"}
+      },
+      "required": ["source", "conflict", "primaries", "transfer", "transferName", "matrix", "representation"],
+      "additionalProperties": false
     },
     "inputInterpretation": {
       "description": "Display name of the selected input color override. Omitted when both primaries and transfer are Auto.",
       "type": "string",
       "minLength": 1,
-      "examples": ["Rec.2020 ST2084", "Display P3"]
+      "examples": ["Rec.2020 ST2084", "Display P3"],
+      "not": {"const": "Auto"}
     },
-    "colorModel": {
-      "type": "string"
-    },
-    "isFloat": {
-      "type": "boolean"
-    },
-    "hasAlpha": {
-      "type": "boolean"
-    },
-    "signalWarning": {
-      "type": "string"
-    },
-    "exifPresent": {
-      "type": "boolean"
-    },
-    "xmpPresent": {
-      "type": "boolean"
-    },
-    "iccPresent": {
-      "type": "boolean"
-    },
+    "colorModel": {"type": "string", "minLength": 1},
+    "isFloat": {"type": "boolean"},
+    "hasAlpha": {"type": "boolean"},
+    "signalWarning": {"type": "string", "minLength": 1},
+    "exifPresent": {"type": "boolean"},
+    "xmpPresent": {"type": "boolean"},
+    "iccPresent": {"type": "boolean"},
     "metadata": {
       "type": "object",
       "properties": {
-        "exif": { "$ref": "#/$defs/metadataStatus" },
-        "xmp": { "$ref": "#/$defs/metadataStatus" },
-        "icc": { "$ref": "#/$defs/metadataStatus" },
-        "orientation": { "$ref": "#/$defs/metadataStatus" }
-      }
+        "exif": {"$ref": "#/$defs/metadataStatus"},
+        "xmp": {"$ref": "#/$defs/metadataStatus"},
+        "icc": {"$ref": "#/$defs/metadataStatus"},
+        "orientation": {"$ref": "#/$defs/metadataStatus"}
+      },
+      "required": ["exif", "xmp", "icc", "orientation"],
+      "additionalProperties": false
     }
   },
   "$defs": {
-    "rangeValue": {
-      "enum": ["full", "limited", "unknown"]
+    "rangeValue": {"enum": ["full", "limited", "unknown"]},
+    "metadataStatus": {"enum": ["present", "absent", "unsupported", "read-error"]},
+    "rgbTriplet": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "colorCode": {"type": "integer", "minimum": 0, "maximum": 65535}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "assetKind": {"const": "direct-hdr"},
+        "gainMapPresent": {"const": false},
+        "resolvedColor": {
+          "properties": {"representation": {"const": "direct-hdr"}}
+        }
+      }
     },
-    "metadataStatus": {
-      "enum": ["present", "absent", "unsupported", "read-error"]
+    {
+      "properties": {
+        "assetKind": {"const": "gain-map-hdr"},
+        "gainMapPresent": {"const": true},
+        "resolvedColor": {
+          "properties": {"representation": {"const": "gain-map-hdr"}}
+        }
+      }
     },
-    "rgbTriplet": {
-      "type": "array",
-      "items": { "type": "number" },
-      "minItems": 3,
-      "maxItems": 3
+    {
+      "properties": {
+        "assetKind": {"const": "non-HDR"},
+        "gainMapPresent": {"const": false},
+        "resolvedColor": {
+          "properties": {"representation": {"const": "non-HDR"}}
+        }
+      }
     }
-  }
+  ],
+  "if": {
+    "properties": {"gainMapPresent": {"const": true}}
+  },
+  "then": {
+    "required": [
+      "gainMapFamily",
+      "gainMapDefaultExportExtension",
+      "gainMapSize",
+      "baseRendition",
+      "gainMapLayout",
+      "gainMapMetadata",
+      "reconstructedHdr"
+    ],
+    "properties": {"inputInterpretation": false}
+  },
+  "else": {
+    "properties": {
+      "gainMapFamily": false,
+      "gainMapDefaultExportExtension": false,
+      "gainMapItems": false,
+      "gainMapSize": false,
+      "baseRendition": false,
+      "gainMapLayout": false,
+      "gainMapMetadata": false,
+      "reconstructedHdr": false,
+      "auxiliaryType": false
+    }
+  },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {"iccPresent": {"const": true}}
+      },
+      "then": {
+        "properties": {"iccSignal": {"properties": {"present": {"const": true}}}}
+      },
+      "else": {
+        "properties": {"iccSignal": {"properties": {"present": {"const": false}}}}
+      }
+    },
+    {
+      "if": {
+        "required": ["colorModel"],
+        "properties": {"colorModel": {"const": "CMYK"}}
+      },
+      "then": {
+        "properties": {"inputInterpretation": false}
+      }
+    }
+  ]
 }

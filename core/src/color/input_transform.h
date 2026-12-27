@@ -9,6 +9,12 @@
 
 namespace hdrbridge::detail {
 
+inline constexpr std::array<double,8> kAdobeRGB{.3127,.3290,.64,.33,.21,.71,.15,.06};
+inline constexpr std::array<double,8> kAP0{.32168,.33767,.7347,.2653,0,1,.0001,-.077};
+inline constexpr std::array<double,8> kAP1{.32168,.33767,.713,.293,.165,.830,.128,.044};
+inline constexpr std::array<double,8> kDWG{.3127,.329,.8,.313,.1682,.9877,.079,-.1155};
+inline constexpr std::array<double,8> kROMM{.3457,.3585,.7347,.2653,.1596,.8404,.0366,.0001};
+
 // Construct once per image, after resolving any Auto components from the decoder.
 class InputTransform {
  public:
@@ -33,10 +39,13 @@ class InputTransform {
         set_xy(chromaticities_for_primaries(11));
         break;
       case InputGamut::adobe:
-        set_xy({.3127,.3290, .64,.33, .21,.71, .15,.06});
+        set_xy(kAdobeRGB);
         break;
+      case InputGamut::aces: set_xy(kAP0); break;
+      case InputGamut::acescg: set_xy(kAP1); break;
+      case InputGamut::dwg: set_xy(kDWG); break;
       case InputGamut::prophoto:
-        set_xy({.3457,.3585, .7347,.2653, .1596,.8404, .0366,.0001});
+        set_xy(kROMM);
         break;
       default: throw std::invalid_argument("Unresolved input gamut");
     }
@@ -51,7 +60,8 @@ class InputTransform {
 
   bool measured_reference() const {
     return tc_ == InputTransfer::st2084 || tc_ == InputTransfer::hlg ||
-           tc_ == InputTransfer::linear80 || tc_ == InputTransfer::linear203;
+           tc_ == InputTransfer::linear80 || tc_ == InputTransfer::linear203 || tc_ == InputTransfer::intermediate ||
+           tc_ == InputTransfer::acescc || tc_ == InputTransfer::acescct;
   }
 
   RGB operator()(RGB signal) const {
@@ -78,6 +88,21 @@ class InputTransform {
     double linear;
     switch (tc_) {
       case InputTransfer::st2084: return transfer::extended_pq_to_nits(value);
+      case InputTransfer::acescc: {
+        // Resolve mirrors the curve around encoded black for negative linear AP1.
+        constexpr double black = (9.72 - 16) / 17.52;
+        const double code = black + std::abs(value - black);
+        const double v = std::exp2(code * 17.52 - 9.72);
+        const double magnitude = code <= (9.72 - 15) / 17.52
+            ? 2 * (v - 0x1p-16) : (std::min)(v, 65504.0);
+        return kBt2408WhiteNits * std::copysign(magnitude, value - black);
+      }
+      case InputTransfer::acescct:
+        return kBt2408WhiteNits * (value <= .155251141552511
+            ? (value - .0729055341958355) / 10.5402377416545 : std::exp2(value * 17.52 - 9.72));
+      case InputTransfer::intermediate:
+        return kBt2408WhiteNits * (value <= .02740668 ? value / 10.44426855
+            : std::exp2(value / .07329248 - 7) - .0075);
       case InputTransfer::linear80: return 80 * value;
       case InputTransfer::linear203: return kBt2408WhiteNits * value;
       case InputTransfer::adobe: linear = std::pow(x, 563.0/256); break;

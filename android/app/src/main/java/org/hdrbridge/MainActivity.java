@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
     updates = UpdateManager.get(this);
     prefs = getSharedPreferences(Options.PREFERENCES, 0);
     int savedFormat = prefs.getInt("format", 0);
-    if (savedFormat < 0 || savedFormat >= Options.MODES.length) {
+    if (!Options.validFormat(savedFormat)) {
       savedFormat = 0;
       prefs.edit().putInt("format", 0).remove("options_7").apply();
     }
@@ -613,7 +613,16 @@ public class MainActivity extends Activity {
     int f = current.format;
     boolean gamut = f == 0 || f == 1 || f == 2 || f == 3 || f == 5;
     boolean transfer = f == 1 || f == 3 || f == 5;
-    if (gamut) {
+    if (f == Options.EXR) {
+      inlineChoice(optionsPanel, false, "Color gamut", Options.EXR_LABELS,
+          Math.max(0, Arrays.asList(Options.EXR_CODES).indexOf(current.gamut)), "output_gamut",
+          n -> current.setGamut(Options.EXR_CODES[n]));
+      LinearLayout pair = row(optionsPanel);
+      inlineChoice(pair, true, "Precision", new String[]{"FP16","FP32"}, current.transfer,
+          "output_precision", n -> current.transfer = n);
+      inlineChoice(pair, true, "Compression", new String[]{"Deflate", "Uncompressed"},
+          current.compressed ? 0 : 1, "output_compression", n -> current.compressed = n == 0);
+    } else if (gamut) {
       boolean jpegOnlyGamut = f == 0;
       String[] labels = jpegOnlyGamut ? new String[]{"Display P3"}
           : current.gainmap() ? GAIN_MAP_GAMUT_LABELS : DIRECT_GAMUT_LABELS;
@@ -634,7 +643,7 @@ public class MainActivity extends Activity {
           inlineChoice(pair, true, "HDR representation", choices, current.transfer,
               "output_transfer", n -> current.applyTransfer(n));
         } else if (f == 2) {
-          inlineChoice(pair, true, "TIFF compression", new String[]{"Compressed", "Uncompressed"},
+          inlineChoice(pair, true, "TIFF compression", new String[]{"Deflate", "Uncompressed"},
               current.compressed ? 0 : 1, "output_compression", n -> current.compressed = n == 0);
         }
       }
@@ -658,7 +667,7 @@ public class MainActivity extends Activity {
           current.extraction, "output_extraction", n -> current.extraction = n);
     LinearLayout checks = row(optionsFooter);
     checks.setPadding(0, 0, 0, 0);
-    boolean forcedLossless = f == 1 || f == 2;
+    boolean forcedLossless = f == 1 || f == 2 || f == Options.EXR;
     CheckBox lossless = inlineCheck(checks, "Lossless",
         forcedLossless || current.lossless,
         "output_lossless");
@@ -708,7 +717,7 @@ public class MainActivity extends Activity {
       seek.setMax(current.compressionFormat() ? 9 : 100);
       seek.setProgress(current.quality);
       seek.setEnabled(!((f == 3 || f == 4) && current.lossless)
-          && !(f == 2 && !current.compressed));
+          && !((f == 2 || f == Options.EXR) && !current.compressed));
       qualityRow.addView(seek, new LinearLayout.LayoutParams(0, dp(36), 1));
       seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
         public void onStartTrackingTouch(SeekBar b) {}
@@ -1408,7 +1417,7 @@ public class MainActivity extends Activity {
     }
     if (exportSummaryText != null) {
       String fmt = t(Options.LABELS[current.format]);
-      String xfer = current.format == 6 ? "" : (current.gainmap() ? " · Gain Map" : (current.transfer == 1 ? " · HLG" : " · PQ"));
+      String xfer = current.format == Options.EXR ? (current.transfer == 1 ? " · FP32" : " · FP16") : current.format == 6 ? "" : (current.gainmap() ? " · Gain Map" : (current.transfer == 1 ? " · HLG" : " · PQ"));
       String q = current.format == 6 ? "" : (current.compressionFormat() ? (" · L" + current.quality) : (" · Q" + current.quality));
       exportSummaryText.setText(fmt + xfer + q);
     }
@@ -1730,12 +1739,19 @@ public class MainActivity extends Activity {
           panel.addView(t);
         }
       }
-      if (f == 2) {
+      if (f == Options.EXR) {
+        gamutControl = spinner("Gamut", Options.EXR_LABELS,
+            Math.max(0, Arrays.asList(Options.EXR_CODES).indexOf(value.gamut)));
+        transferControl = spinner("Precision", new String[]{"FP16","FP32"}, value.transfer);
+      }
+      if (f == 2 || f == Options.EXR) {
+        if (f == 2) {
         TextView fixedTransfer = new TextView(MainActivity.this);
         text(fixedTransfer, "Transfer: PQ / ST2084");
         panel.addView(fixedTransfer);
+        }
         compressionControl =
-            spinner("TIFF compression", new String[] {"Deflate", "None"}, value.compressed ? 0 : 1);
+            spinner(f == 2 ? "TIFF compression" : "Compression", new String[] {"Deflate", "Uncompressed"}, value.compressed ? 0 : 1);
         compressionControl.setOnItemSelectedListener(
             new android.widget.AdapterView.OnItemSelectedListener() {
               public void onNothingSelected(android.widget.AdapterView<?> p) {}
@@ -1769,7 +1785,7 @@ public class MainActivity extends Activity {
           if (qualitySlider != null)
             qualitySlider.setEnabled(!on);
         });
-      } else if (f == 1 || f == 2) {
+      } else if (f == 1 || f == 2 || f == Options.EXR) {
         TextView fixed = new TextView(MainActivity.this);
         text(fixed, "Lossless");
         panel.addView(fixed);
@@ -1778,7 +1794,7 @@ public class MainActivity extends Activity {
               : f == 0                                 ? "JPEG base and gain map quality (1–100)"
                                                        : "Quality (1–100)",
           Integer.toString(value.quality), true);
-      qualityControl.setEnabled((f != 2 || value.compressed) && (f != 6 || value.extraction == 3)
+      qualityControl.setEnabled(((f != 2 && f != Options.EXR) || value.compressed) && (f != 6 || value.extraction == 3)
           && ((f != 3 && f != 4) || !value.lossless));
       qualitySlider = new SeekBar(MainActivity.this);
       qualitySlider.setMax(value.compressionFormat() ? 9 : 100);
@@ -1835,7 +1851,7 @@ public class MainActivity extends Activity {
         boolean jpegOnlyGamut = f == 0;
         String[] codes = jpegOnlyGamut ? new String[] {"p3"}
             : value.gainmap() ? GAIN_MAP_GAMUT_CODES : DIRECT_GAMUT_CODES;
-        next.setGamut(codes[gamutControl.getSelectedItemPosition()]);
+        next.setGamut((f == Options.EXR ? Options.EXR_CODES : codes)[gamutControl.getSelectedItemPosition()]);
       }
       if (transferControl != null)
         next.transfer = transferControl.getSelectedItemPosition();

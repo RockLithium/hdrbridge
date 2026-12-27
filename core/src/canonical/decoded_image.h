@@ -18,6 +18,8 @@ struct DecodedImage {
   // master. RGB color math remains unchanged; output policy decides whether
   // alpha is preserved or composited.
   std::vector<uint16_t> alpha;
+  // Associated EXR color at exactly zero coverage cannot be unpremultiplied.
+  std::vector<bool> additive_alpha;
   std::vector<uint8_t> exif;
   std::vector<uint8_t> xmp;
   TimingDiagnostics timings;

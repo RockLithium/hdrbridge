@@ -26,6 +26,7 @@ std::string output_mode(std::string_view name, bool extension = false) {
   if (name == "avif") return "avif-pq10";
   if (name == "jxl") return "jxl-pq16";
   if (name == "tiff" || name == "tif") return "tiff-pq16";
+  if (name == "exr") return "exr";
   if (name == "jxr") return "jxr-scrgb-fp16";
   if (!extension) {
     for (const auto mode : {"ultrahdr", "png-pq16", "avif-pq10", "jxl-pq16",
@@ -74,9 +75,9 @@ T parse_choice(std::string_view value, const std::string_view (&choices)[N]) {
 
 bool decode_option(std::string_view flag, hdrbridge::DecodeOptions& options) {
   using namespace hdrbridge;
-  static constexpr std::string_view gamuts[]{"auto", "rec2020", "adobe", "dci-p3", "p3-d65", "prophoto", "rec709"};
-  static constexpr std::string_view curves[]{"auto", "st2084", "hlg", "adobe", "gamma18", "gamma22",
-      "gamma24", "gamma26", "linear80", "linear203", "prophoto", "rec709", "rec2020", "srgb"};
+  static constexpr std::string_view gamuts[]{"auto", "rec2020", "aces", "acescg", "adobe", "dwg", "dci-p3", "p3-d65", "prophoto", "rec709"};
+  static constexpr std::string_view curves[]{"auto", "st2084", "hlg", "acescc", "acescct", "adobe",
+      "intermediate", "gamma18", "gamma22", "gamma24", "gamma26", "linear80", "linear203", "prophoto", "rec709", "rec2020", "srgb"};
   static constexpr std::string_view formats[]{"pq16", "fp32"};
   if (flag.starts_with("--input-gamut=")) options.color.gamut = parse_choice<InputGamut>(flag.substr(14), gamuts);
   else if (flag.starts_with("--input-transfer=")) options.color.transfer = parse_choice<InputTransfer>(flag.substr(17), curves);
@@ -182,7 +183,15 @@ void validate_conversion(hdrbridge::ConversionOptions& o, const Flags& flags) {
                 "conflicts with --single-channel-gainmap");
   if (o.output_transfer != "pq" && o.output_transfer != "hlg")
     throw UsageError("--transfer expects pq or hlg");
-  flags.require("--transfer", !map && !jxr, "requires direct PNG, AVIF, JPEG XL or TIFF");
+  const bool exr = o.mode == "exr";
+  flags.require("--exr-precision", exr, "requires OpenEXR");
+  flags.require("--exr-uncompressed", exr, "requires OpenEXR");
+  flags.require("--exr-compression", exr && o.exr_compressed, "requires compressed OpenEXR");
+  if (o.output_gamut != "rec2020" && o.output_gamut != "p3" &&
+      !(exr && (o.output_gamut == "aces" || o.output_gamut == "acescg" ||
+                o.output_gamut == "srgb" || o.output_gamut == "prophoto")))
+    throw UsageError("Unsupported gamut for this format");
+  flags.require("--transfer", !map && !jxr && !exr, "requires direct PNG, AVIF, JPEG XL or TIFF");
   if (tiff && o.output_transfer == "hlg") throw UsageError("TIFF requires PQ");
   flags.require("--gamut", !jxr, "does not apply to scRGB JPEG XR");
   if (!flags.has("--gamut")) o.output_gamut = map ? "p3" : "rec2020";
@@ -212,15 +221,15 @@ void usage() {
   hdrbridge-cli verify <output> <format> [--representation=direct|gainmap]
       [--gainmap-scale=1|2|4] [--icc|--no-icc]
 
-Formats: jpeg (Ultra HDR), png, avif, jxl, tiff, jxr.
+Formats: jpeg (Ultra HDR), png, avif, jxl, tiff, jxr, exr.
 Convert infers the format from the output extension unless specified.
 For extraction use --format=gainmap-extract [--gainmap-format=original|png|tiff|jpeg].
 Legacy --mode and mode names remain accepted.
 
 Input options:
   --working=pq16|fp32  --input-space=<preset>
-  --input-gamut=auto|rec2020|adobe|dci-p3|p3-d65|prophoto|rec709
-  --input-transfer=auto|st2084|hlg|adobe|gamma18|gamma22|gamma24|gamma26|linear80|linear203|prophoto|rec709|rec2020|srgb
+  --input-gamut=auto|rec2020|aces|acescg|adobe|dwg|dci-p3|p3-d65|prophoto|rec709
+  --input-transfer=auto|st2084|hlg|acescc|acescct|adobe|intermediate|gamma18|gamma22|gamma24|gamma26|linear80|linear203|prophoto|rec709|rec2020|srgb
   Presets:
 )";
   for (const auto& preset : hdrbridge::input_presets) std::cout << "    " << preset.name << '\n';
@@ -233,6 +242,8 @@ Output options:
   --single-channel-gainmap | --rgb-gainmap
   --no-icc  --png-icc-name=<description>  --png-compression=1..9
   --tiff-compression=1..9 | --tiff-uncompressed
+  --exr-precision=fp16|fp32  --exr-compression=1..9 | --exr-uncompressed
+  EXR additionally supports --gamut=aces|acescg|prophoto|srgb (always linear).
   --photo-frame  --frame-font=<path>  --frame-logos=<directory>
   --frame-caption1=<text>  --frame-caption2=<text>
   --luma-nits=0..10000 or --luma-mult=0..50 selects the brightness mode.
@@ -377,9 +388,13 @@ int main(int argc, char** args) {
         }
         else if (flag.rfind("--gamut=", 0) == 0) {
           options.output_gamut = flag.substr(8);
-          if (options.output_gamut != "rec2020" && options.output_gamut != "p3") {
-            throw UsageError("--gamut expects rec2020 or p3");
-          }
+        }
+        else if (flag.starts_with("--exr-compression=")) options.exr_compression_level = option_value(flag, 1, 9);
+        else if (flag == "--exr-uncompressed") options.exr_compressed = false;
+        else if (flag.starts_with("--exr-precision=")) {
+          if (flag != "--exr-precision=fp16" && flag != "--exr-precision=fp32")
+            throw UsageError("Expected fp16 or fp32");
+          options.exr_float = flag == "--exr-precision=fp32";
         }
         else if (flag.rfind("--transfer=", 0) == 0) options.output_transfer = flag.substr(11);
         else if (flag.rfind("--representation=", 0) == 0) options.output_representation = flag.substr(17);

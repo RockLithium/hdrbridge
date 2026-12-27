@@ -222,6 +222,19 @@ public class OptionsTest {
     }
   }
 
+  @Test public void exrSettingsSurviveTaskEditing() throws Exception {
+    Options o = Options.defaults(Options.EXR);
+    o.setGamut("acescg");
+    o.transfer = 1;
+    o.compressed = false;
+    Options saved = o.copy();
+    assertEquals(Options.EXR, Options.formatId(Options.formatRow(saved.format)));
+    assertEquals("acescg", saved.json().getString("output_gamut"));
+    assertTrue(saved.json().getBoolean("exr_float"));
+    assertFalse(saved.json().getBoolean("exr_compressed"));
+    assertEquals("test_linear.exr", saved.filename("test.png"));
+  }
+
   @Test public void legacyPhotoFrameFormatMigratesToUltraHdrDefaults() throws Exception {
     JSONObject legacy = new JSONObject()
         .put("format", 7)

@@ -12,7 +12,7 @@ Files without a gain map are skipped when extracting gain maps; standard outputs
 
 ## Output
 
-Output representations and controls are listed in [Output formats](../docs/OUTPUT_FORMATS.md); supported inputs are shared with the core library. Output controls include gamut, PQ/HLG or gain-map representation, gain-map size/channels, quality/compression, EXIF/XMP and filename suffix where applicable.
+Output representations and controls are listed in [Output formats](../docs/OUTPUT_FORMATS.md). Output controls include gamut, PQ/HLG or gain-map representation, gain-map size/channels, OpenEXR precision, quality/compression, EXIF/XMP and filename suffix where applicable.
 
 **Frame** is available as a toggle on standard outputs (excluding Extract Gain Map). Enabling it clears and disables both source EXIF/XMP checkboxes. Disabling it restores their previous selections. Gain-map outputs frame the SDR/HDR pair and recompute the gain map.
 

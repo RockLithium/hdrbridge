@@ -22,8 +22,13 @@ Accepted HDR inputs are decoded or reconstructed in linear light into an oriente
 | Direct PQ HEIF/HSP/AVIF/PNG/TIFF/JXL | Rec.2020/PQ samples retained in PQ16; other gamuts or Linear FP32 convert in linear light | Mathematically defined and high-fidelity; source codec losses cannot be recovered |
 | Direct HLG HEIF/HSP/AVIF/PNG/TIFF/JXL | Inverse HLG OETF and BT.2100 OOTF using the reference display model | High-fidelity for the same display model, not code-value lossless |
 | FP16/FP32 scRGB JXR (FP32 on Windows/Android) | Linear scRGB at 80 nit reference white, converted to Rec.2020 | PQ16 clips negative or >10000-nit Rec.2020 values; Linear FP32 retains them |
+| OpenEXR (Windows/Android) | One flat RGB, Y or Y/RY/BY layer with optional alpha | Auto assumes linear Rec.709 when color signaling is absent; untagged wide-gamut or log sources require Interpret Image |
 
 On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Windows and Android, SDR inputs decode to Rec.2020 at a 203-nit reference white; WebP/GIF/BMP with a valid PQ or HLG ICC use the direct-HDR path, and CMYK requires a matching ICC profile while rejecting conflicting PQ/HLG tags.
+
+For multipart or multilayer OpenEXR, HDR Bridge reads the full-resolution level of one flat scanline or tiled layer (preferring RGB over Y or Y/RY/BY) and crops or pads to the display window. It skips deep data and parts tagged with the `data` color ID. A `data` ID on the first part applies to the whole file.
+
+Subsampled RY/BY channels use OpenEXR’s chroma reconstruction filter in floating point without the optional saturation correction. `HALF` and `FLOAT` channels retain their numeric scale, while `UINT` channels normalize to 0–1. Nonzero RGB at zero alpha is retained for unframed EXR output within the limits of the working and output formats. Preview and compositing treat those pixels as transparent.
 
 ## Output characterization
 
@@ -37,6 +42,7 @@ On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Wi
 | RGB ISO gain-map JPEG XL    | Display-adaptive HDR with an SDR base and full-resolution RGB map by default                                   | Not end-to-end lossless                                                                                                                                             |
 | RGB16 PQ TIFF               | High precision with HDR-aware CICP ICC signaling and an application-compatible large-strip layout              | Deflate and uncompressed modes are both exact for the target RGB16 buffer                                                                                           |
 | FP16 scRGB JPEG XR          | High-fidelity linear representation of the working image within FP16 range                                | Lossless mode is exact for the target FP16 representation                                                                                                           |
+| Linear OpenEXR | Linear values in the selected gamut; FP16 clamps to ±65504 while FP32 retains finite floats | ZIP and uncompressed modes are exact for the target FP16/FP32 buffer; alpha is clamped to 0–1 and quantized to 16 bits in the working image |
 | Gain-map extraction         | Exposes the encoded map rather than reconstructing an HDR image                                                | Original JXL is byte-exact; original JPEG and OPPO `jxrs` HEIC preserve embedded JPEG scan data; PNG/TIFF preserve decoded samples; JPEG re-encode is lossy |
 | Frame overlay (standard outputs) | Direct outputs preserve opaque interior samples before encoding; gain-map JPEG/AVIF/JXL preserve both unframed SDR/HDR interiors and recompute the gain map | Same codec scope as the underlying output format |
 

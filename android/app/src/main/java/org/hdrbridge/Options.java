@@ -6,7 +6,13 @@ import org.json.*;
 /** A detached task snapshot. Keys are also the native core option names. */
 final class Options {
   static final String PREFERENCES = "android_options_v3";
-  private static final int[] DISPLAY_ORDER = {0, 1, 5, 3, 2, 4, 6};
+  // 7 and 8 are retired Photo Frame settings.
+  static final int EXR = 9;
+  static final String[] EXR_CODES = {"rec2020","aces","acescg","p3","prophoto","srgb"};
+  static final String[] EXR_LABELS = {"Linear Rec.2020", "ACES", "ACEScg",
+      "Linear Display P3", "Linear ProPhoto RGB", "Linear sRGB"};
+  static boolean validFormat(int id) { return (id >= 0 && id <= 6) || id == EXR; }
+  private static final int[] DISPLAY_ORDER = {0, 1, 5, 3, 2, 4, EXR, 6};
   static int formatId(int row) { return DISPLAY_ORDER[row]; }
   static int formatRow(int id) {
     for (int i = 0; i < DISPLAY_ORDER.length; ++i) if (DISPLAY_ORDER[i] == id) return i;
@@ -19,9 +25,9 @@ final class Options {
   }
 
   static final String[] MODES = {"ultrahdr", "png-pq16", "tiff-pq16", "jxl-pq16", "jxr-scrgb-fp16",
-      "avif-pq10", "gainmap-extract"};
+      "avif-pq10", "gainmap-extract", "", "", "exr"};
   static final String[] LABELS = {"Ultra HDR JPEG", "HDR PNG", "HDR TIFF", "JPEG XL",
-      "JPEG XR FP16", "HDR AVIF", "Extract Gain Map"};
+      "JPEG XR FP16", "HDR AVIF", "Extract Gain Map", "", "", "OpenEXR"};
   int format, quality, transfer, scale, channels, extraction;
   boolean lossless, compressed, exif, xmp, useSuffix;
   boolean photoFrame = false;
@@ -32,11 +38,11 @@ final class Options {
   double lumaColorBoost = 0.0;
   String gamut, directGamut, gainmapGamut, suffix;
   static Options defaults(int f) {
-    int safeF = Math.max(0, Math.min(MODES.length - 1, f));
+    int safeF = validFormat(f) ? f : 0;
     Options o = new Options();
     o.format = safeF;
-    o.quality = new int[] {95, 4, 6, 90, 100, 95, 95}[safeF];
-    o.lossless = safeF == 1 || safeF == 2 || safeF == 3 || safeF == 4;
+    o.quality = new int[] {95, 4, 6, 90, 100, 95, 95, 0, 0, 4}[safeF];
+    o.lossless = safeF == 1 || safeF == 2 || safeF == 3 || safeF == 4 || safeF == EXR;
     o.compressed = true;
     o.exif = o.xmp = true;
     o.useSuffix = true;
@@ -60,6 +66,7 @@ final class Options {
         return tr == 2 ? "_gainmap" : tr == 1 ? "_hlg16" : "_pq16";
       case 4:
         return "_scrgb-fp16";
+      case EXR: return "_linear";
       case 5:
         return tr == 2 ? "_gainmap" : tr == 1 ? "_direct-hlg10" : "_direct-pq10";
       default:
@@ -77,10 +84,11 @@ final class Options {
     return !useSuffix || !suffix.matches(".*[\\\\/:*?\"<>|\\p{Cntrl}].*");
   }
   boolean compressionFormat() {
-    return format == 1 || format == 2;
+    return format == 1 || format == 2 || format == EXR;
   }
   void setGamut(String next) {
     String normalized = "p3".equals(next) ? "p3" : "rec2020";
+    if (format == EXR && java.util.Arrays.asList(EXR_CODES).contains(next)) normalized = next;
     if (format == 0) normalized = "p3";
     gamut = normalized;
     if (gainmap()) {
@@ -108,6 +116,7 @@ final class Options {
     return format == 0 || ((format == 3 || format == 5) && transfer == 2);
   }
   private String effectiveGamut() {
+    if (format == EXR && java.util.Arrays.asList(EXR_CODES).contains(gamut)) return gamut;
     if (format == 0 || "p3".equals(gamut)) return "p3";
     if ("rec2020".equals(gamut)) return "rec2020";
     return gainmap() ? "p3" : "rec2020";
@@ -123,6 +132,11 @@ final class Options {
         format == 1 ? Math.max(1, Math.min(9, quality)) : 4);
     j.put("tiff_compression_level", quality);
     j.put("tiff_compressed", compressed);
+    if (format == EXR) {
+      j.put("exr_float", transfer == 1);
+      j.put("exr_compressed", compressed);
+      j.put("exr_compression_level", quality);
+    }
     j.put("gainmap_scale", scale);
     j.put("multi_channel_gainmap", format == 0 ? channels == 1 : gainmap());
     j.put("output_gamut", effectiveGamut());
@@ -166,7 +180,7 @@ final class Options {
   }
   static Options from(JSONObject j) {
     int rawFormat = j.optInt("format", 0);
-    if (rawFormat < 0 || rawFormat >= MODES.length) {
+    if (!validFormat(rawFormat)) {
       return defaults(0);
     }
     Options o = defaults(rawFormat);
@@ -200,7 +214,7 @@ final class Options {
     return o;
   }
   static Options load(SharedPreferences p, int f) {
-    if (f < 0 || f >= MODES.length) {
+    if (!validFormat(f)) {
       return defaults(0);
     }
     try {
@@ -222,7 +236,7 @@ final class Options {
   String filename(String source, String gainMapExtension) {
     int d = source.lastIndexOf('.');
     String base = d > 0 ? source.substring(0, d) : source;
-    String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png"}[format];
+    String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png", "", "", ".exr"}[format];
     if (format == 6) {
       if (extraction == 1)
         ext = ".png";

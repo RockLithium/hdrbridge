@@ -1,5 +1,10 @@
 #include "test-directory.h"
 #include "hdrbridge_core.h"
+#include "codecs/exr.h"
+#include <OpenEXR/ImfOutputFile.h>
+#include <OpenEXR/ImfFrameBuffer.h>
+#include <OpenEXR/ImfChannelList.h>
+#include <OpenEXR/ImfHeader.h>
 #include "../core/src/codecs/gainmap/raster.h"
 #include "png-fixture.h"
 #include <tiffio.h>
@@ -46,6 +51,53 @@ double half(uint16_t bits) {
   if (!exponent) return sign * std::ldexp(static_cast<double>(fraction), -24);
   return sign * std::ldexp(1.0 + fraction / 1024.0, exponent - 15);
 }
+void exr_alpha_roundtrip(const std::filesystem::path& dir) {
+  using namespace hdrbridge;
+  detail::DecodedImage image;
+  image.info.width = 3;
+  image.info.height = 1;
+  image.linear = {203, -10, 1, 203, -10, 1, 203, -10, 1};
+  image.alpha = {0, 0, 32768};
+  image.additive_alpha = {false, true, false};
+  ConversionOptions o;
+  o.mode = "exr";
+  o.exr_float = true;
+  o.decode.working = WorkingFormat::linear_fp32;
+  const auto src = dir / "associated.exr", dst = dir / "roundtrip.exr";
+  detail::write_exr(src, image, o, nullptr);
+  require(convert(src, dst, o).success, "EXR conversion");
+  const auto result = detail::read_exr(dst, o.decode, nullptr);
+  require(result.alpha == image.alpha && result.additive_alpha == image.additive_alpha,
+          "EXR zero-alpha emission");
+  for (size_t i = 0; i < image.linear.size(); ++i)
+    require(std::abs(result.linear.at(i) - (i < 3 ? 0.f : image.linear[i])) < .0001f,
+            "EXR signed associated color");
+
+  namespace ex = OPENEXR_IMF_NAMESPACE;
+  const auto edges = dir / "alpha-edges.exr";
+  {
+    float a[] = {-0.5f, 1e-7f, 8e-6f, 2.f};
+    float rgb[] = {.25f, .25f, .25f, .25f};
+    ex::Header header(4, 1);
+    ex::FrameBuffer buffer;
+    for (auto name : {"R", "G", "B", "A"}) {
+      header.channels().insert(name, ex::Channel(ex::FLOAT));
+      buffer.insert(name, ex::Slice::Make(ex::FLOAT, *name == 'A' ? a : rgb, header.dataWindow()));
+    }
+    auto utf = edges.u8string();
+    ex::OutputFile file(reinterpret_cast<const char*>(utf.c_str()), header);
+    file.setFrameBuffer(buffer);
+    file.writePixels(1);
+  }
+  const auto edge = detail::read_exr(edges, o.decode, nullptr);
+  require(edge.alpha == std::vector<uint16_t>{0, 0, 1, 65535} &&
+          edge.additive_alpha == std::vector<bool>{true, true, false, false}, "EXR effective coverage");
+  for (size_t i = 0; i < edge.alpha.size(); ++i) {
+    double scale = edge.alpha[i] ? edge.alpha[i] / 65535. : 1.;
+    require(std::abs(edge.linear.at(3 * i) * scale - 203 * .25) < .001, "EXR associated color at alpha limits");
+  }
+}
+
 // Exercise every PQ code through the public decoder and the production FP16 path.
 void precision_regression(const std::filesystem::path& path) {
   constexpr unsigned side = 256;
@@ -183,6 +235,7 @@ int main() {
   try {
     const UniqueTempDir temp("hdrbridge-roundtrip");
     const auto& dir = temp.path;
+    exr_alpha_roundtrip(dir);
     precision_regression(dir / "precision.png");
     const auto src = dir / "source.png";
     fixture(src);
@@ -197,6 +250,7 @@ int main() {
       {"tiff-pq16", "direct.tiff", "pq", "rec2020", false, 2, 0},
       {"avif-pq10", "direct.avif", "pq", "rec2020", false, 2, .06},
       {"jxr-scrgb-fp16", "direct.jxr", "pq", "rec2020", false, 2, 0},
+      {"exr", "linear.exr", "pq", "acescg", false, 2, .002},
       {"ultrahdr", "gain.jpg", "pq", "rec2020", false, 2, .12},
       {"jxl-pq16", "gain-full.jxl", "pq", "rec2020", true, 1, .08},
       {"jxl-pq16", "gain-half.jxl", "pq", "p3", true, 2, .08},

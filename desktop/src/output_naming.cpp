@@ -28,6 +28,7 @@ std::wstring extension_for_mode(const std::wstring& mode,
   if (mode == L"ultrahdr") return L".jpg";
   if (mode == L"png-pq16") return L".png";
   if (mode == L"jxl-pq16") return L".jxl";
+  if (mode == L"exr") return L".exr";
   if (mode == L"jxr-scrgb-fp16") return L".jxr";
   if (mode == L"avif-pq10") return L".avif";
   if (mode == L"tiff-pq16") return L".tif";

@@ -15,10 +15,10 @@ struct InputDialog {
   WorkingFormat working = WorkingFormat::pq16;
 
   static constexpr const wchar_t* gamuts[] = {
-      L"Auto", L"Rec.2020", L"Adobe RGB (1998)", L"DCI-P3", L"P3-D65", L"ProPhoto RGB", L"sRGB / Rec.709"};
+      L"Auto", L"Rec.2020", L"ACES", L"ACEScg", L"Adobe RGB (1998)", L"DaVinci Wide Gamut", L"DCI-P3", L"P3-D65", L"ProPhoto RGB", L"sRGB / Rec.709"};
   static constexpr const wchar_t* curves[] = {
-      L"Auto", L"ST2084", L"HLG", L"Adobe RGB (1998)", L"Gamma 1.8", L"Gamma 2.2", L"Gamma 2.4", L"Gamma 2.6",
-      L"Linear (80 nit)", L"Linear (203 nit)", L"ProPhoto RGB", L"Rec.709 (OETF)", L"Rec.2020 (OETF)", L"sRGB"};
+      L"Auto", L"ST2084", L"HLG", L"ACEScc", L"ACEScct", L"Adobe RGB (1998)", L"DaVinci Intermediate", L"Gamma 1.8",
+      L"Gamma 2.2", L"Gamma 2.4", L"Gamma 2.6", L"Linear (80 nit)", L"Linear (203 nit)", L"ProPhoto RGB", L"Rec.709 (OETF)", L"Rec.2020 (OETF)", L"sRGB"};
 
   bool show(HWND owner) { return run(owner) == IDOK; }
 

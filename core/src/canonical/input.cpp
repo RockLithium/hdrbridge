@@ -14,6 +14,7 @@
 #include "codecs/png.h"
 #if defined(_WIN32) || defined(__ANDROID__)
 #include "codecs/raster_input.h"
+#include "codecs/exr.h"
 #include <cstring>
 #endif
 #include "codecs/tiff.h"
@@ -128,6 +129,7 @@ std::string sniff_input_format(const std::filesystem::path& path) {
   const size_t n = probe ? static_cast<size_t>(probe.read(reinterpret_cast<char*>(sig), sizeof(sig)).gcount()) : 0;
   if (n >= 3 && sig[0] == 0xFF && sig[1] == 0xD8 && sig[2] == 0xFF) return "jpeg";
 #if defined(_WIN32) || defined(__ANDROID__)
+  if (n >= 4 && sig[0] == 0x76 && sig[1] == 0x2f && sig[2] == 0x31 && sig[3] == 1) return "exr";
   if (n >= 12 && !std::memcmp(sig, "RIFF", 4) && !std::memcmp(sig + 8, "WEBP", 4)) return "webp";
   if (n >= 6 && (!std::memcmp(sig, "GIF87a", 6) || !std::memcmp(sig, "GIF89a", 6))) return "gif";
   if (n >= 2 && sig[0] == 'B' && sig[1] == 'M') return "bmp";
@@ -276,6 +278,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   }
   if (fmt == "jxl") decoded = decode_jxl_input(path, options);
 #if defined(_WIN32) || defined(__ANDROID__)
+  else if (fmt == "exr") decoded = read_exr(path, options, cancel);
   else if (is_raster_input(fmt)) decoded = decode_raster_input(path, fmt, options);
 #endif
   else if (fmt == "jxr") decoded = decode_jxr_input(path, options);
@@ -336,6 +339,9 @@ SourceInfo inspect_any(const std::filesystem::path& path, WorkingFormat working)
   if (fmt == "jxl" && gainmap::is_iso_gainmap_jxl(path)) {
     return gainmap::inspect_iso_gainmap_jxl(path);
   }
+#if defined(_WIN32) || defined(__ANDROID__)
+  if (fmt == "exr") return read_exr(path, {}, nullptr, true).info;
+#endif
   if (fmt == "jxl" || fmt == "jxr" || fmt == "png"
 #if defined(_WIN32) || defined(__ANDROID__)
       || is_raster_input(fmt)

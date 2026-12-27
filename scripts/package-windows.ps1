@@ -45,7 +45,7 @@ Get-ChildItem -LiteralPath $crt -Filter "*.dll" | Copy-Item -Destination $Destin
 Copy-Item -LiteralPath (Join-Path $repo "LICENSE") -Destination (Join-Path $Destination "LICENSE.txt")
 Copy-Item -LiteralPath (Join-Path $repo "THIRD_PARTY_NOTICES.md") -Destination $Destination
 
-foreach ($package in "libheif", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "giflib", "libwebp", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
+foreach ($package in "libheif", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "openexr", "imath", "libdeflate", "openjph", "giflib", "libwebp", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
     $copyright = Join-Path $repo "vcpkg_installed\x64-windows\share\$package\copyright"
     if (Test-Path -LiteralPath $copyright) {
         Copy-Item -LiteralPath $copyright -Destination (Join-Path $Destination "licenses\$package.txt")
@@ -88,6 +88,7 @@ Primary outputs:
 - RGB gain-map JPEG XL
 - RGB16 PQ TIFF
 - FP16 linear scRGB JPEG XR
+- FP16 or FP32 linear OpenEXR
 - Embedded Gain Map extraction (original, PNG, TIFF or JPEG)
 
 Optional Frame overlay (blurred border, camera logo and caption) and luminance

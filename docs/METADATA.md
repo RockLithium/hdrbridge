@@ -19,6 +19,7 @@ Inspector data is read from the source container. The canonical HDR working rast
 | WebP | 8-bit RGB/RGBA (first frame if animated), ICCP, Exif/Orientation and XMP |
 | GIF | GIF87a/89a indexed (first frame if animated), transparency and `ICCRGBG1012` ICC |
 | BMP | 1/4/8/16/24/32-bit uncompressed or bitfields DIB, optional alpha mask and V5 embedded ICC |
+| OpenEXR | selected part and layer, channel layout and sample type, compression, chromaticities, white luminance, color signaling source, `adobe:xmp` XMP and `hdrbridgeExif` Exif |
 
 Exif, XMP, ICC and Orientation report `Present`, `Absent`, `Unsupported` or `Read error`. JPEG range is `Unknown` when there is no authoritative signal.
 
@@ -34,6 +35,7 @@ Direct HDR classification does not require native CICP/NCLX. The resolver may ob
 | JPEG XL                     | normalized EXIF/XMP boxes and native PQ/HLG structured color (direct) or SDR base color (gain-map) | direct output uses structured color without ICC                                         |
 | Direct HDR TIFF             | XMP, HDR-aware CICP ICC, Orientation 1 and Software tag                           | arbitrary source EXIF IFD cloning is not implemented                                    |
 | FP16 scRGB JPEG XR          | WIC pixel format and codec properties                                             | current WIC encoder does not clone Exif/XMP/ICC payloads                                |
+| OpenEXR | `chromaticities`, `whiteLuminance`, `colorInteropID` where defined, `acesImageContainerFlag` for uncompressed FP16 ACES, `adobe:xmp` XMP and `hdrbridgeExif` Exif | Exif is stored in a custom `hdrbridgeExif` attribute that other readers may ignore |
 | Frame overlay (standard outputs) | target color signaling (and recomputed gain-map metadata for JPEG/AVIF/JXL); captions from source EXIF with XMP fallback | source EXIF/XMP are not copied; EXIF/XMP controls are fixed off |
 
 Apple, gain-map-container and Ultra HDR relationship metadata is input reconstruction data. It is removed after reconstruction when it would misdescribe a new direct-HDR output. Camera Exif is retained where the destination encoder supports it.

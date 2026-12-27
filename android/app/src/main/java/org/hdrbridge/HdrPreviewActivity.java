@@ -1598,10 +1598,10 @@ public final class HdrPreviewActivity extends Activity {
         formTop.addView(tr);
       }
 
-      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5) {
-        String[] labels = f == 0 ? new String[]{"Display P3"}
+      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == Options.EXR) {
+        String[] labels = f == Options.EXR ? Options.EXR_LABELS : f == 0 ? new String[]{"Display P3"}
             : gm ? new String[]{"Display P3", "Rec.2020"} : new String[]{"Rec.2020", "Display P3"};
-        String[] codes = f == 0 ? new String[]{"p3"}
+        String[] codes = f == Options.EXR ? Options.EXR_CODES : f == 0 ? new String[]{"p3"}
             : gm ? new String[]{"p3", "rec2020"} : new String[]{"rec2020", "p3"};
         formTop.addView(darkLabel(UiStrings.get(this, "Color gamut")));
         int sel = 0;
@@ -1640,20 +1640,42 @@ public final class HdrPreviewActivity extends Activity {
         }
       }
 
-      if (f == 2) {
-        formTop.addView(darkLabel(UiStrings.get(this, "TIFF compression")));
+      if (f == 2 || f == Options.EXR) {
+        LinearLayout controls = formTop;
+        if (f == Options.EXR) {
+          LinearLayout labels = new LinearLayout(this);
+          LinearLayout.LayoutParams firstLabel = new LinearLayout.LayoutParams(0, -2, 1);
+          firstLabel.rightMargin = dp(8);
+          labels.addView(darkLabel(UiStrings.get(this, "Precision")), firstLabel);
+          labels.addView(darkLabel(UiStrings.get(this, "Compression")), new LinearLayout.LayoutParams(0, -2, 1));
+          formTop.addView(labels);
+          controls = new LinearLayout(this);
+          formTop.addView(controls);
+          Spinner precision = new ChoiceSpinner(this, new String[]{"FP16","FP32"}, exportDraft.transfer);
+          precision.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+              if (p.getParent() != null && p.getParent().getParent() == formTop) exportDraft.transfer = pos;
+            }
+          });
+          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+          lp.rightMargin = dp(8);
+          controls.addView(precision, lp);
+        } else formTop.addView(darkLabel(UiStrings.get(this, "TIFF compression")));
+        final LinearLayout parent = controls;
         int cpCur = exportDraft.compressed ? 0 : 1;
-        Spinner cp = new ChoiceSpinner(this, new String[]{"Deflate", UiStrings.get(this, "None")}, cpCur);
+        Spinner cp = new ChoiceSpinner(this, new String[]{"Deflate", "Uncompressed"}, cpCur);
         cp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
             boolean next = (pos == 0);
-            if (p.getParent() != formTop || rebuilding[0] || next == exportDraft.compressed) return;
+            if (p.getParent() != parent || (parent != formTop && parent.getParent() != formTop) || rebuilding[0] || next == exportDraft.compressed) return;
             exportDraft.compressed = next;
             renderForm[0].run();
           }
         });
-        formTop.addView(cp);
+        if (f == Options.EXR) parent.addView(cp, new LinearLayout.LayoutParams(0, -2, 1));
+        else formTop.addView(cp);
       }
 
       if (f == 6) {
@@ -1673,7 +1695,7 @@ public final class HdrPreviewActivity extends Activity {
       LinearLayout checks = new LinearLayout(this);
       checks.setOrientation(LinearLayout.HORIZONTAL);
       checks.setPadding(0, dp(8), 0, dp(4));
-      boolean forcedLossless = f == 1 || f == 2;
+      boolean forcedLossless = f == 1 || f == 2 || f == Options.EXR;
       CheckBox losslessChk = darkCheck(UiStrings.get(this, "Lossless"), forcedLossless || exportDraft.lossless);
       losslessChk.setEnabled(f == 3 || f == 4);
       CheckBox exifChk = darkCheck("EXIF", !photoFrame && f != 6 && exportDraft.exif);
@@ -1712,7 +1734,7 @@ public final class HdrPreviewActivity extends Activity {
         });
         qBar.setMax(maxQ - 1);
         qBar.setProgress(exportDraft.quality - 1);
-        qBar.setEnabled(!((f == 3 || f == 4) && exportDraft.lossless) && !(f == 2 && !exportDraft.compressed));
+        qBar.setEnabled(!((f == 3 || f == 4) && exportDraft.lossless) && !((f == 2 || f == Options.EXR) && !exportDraft.compressed));
         qBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
           @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
             exportDraft.quality = p + 1;
@@ -2064,16 +2086,17 @@ public final class HdrPreviewActivity extends Activity {
     long version = displayedVersion;
     boolean zh = UiStrings.chinese(this);
     String auto = zh ? "自动" : "Auto";
-    String[] spaces = {auto, "Rec.2020 ST2084", "Rec.2020 HLG", "Adobe RGB (1998)", "DCI-P3",
+    String[] spaces = {auto, "Rec.2020 ST2084", "Rec.2020 HLG", "ACES", "ACEScc", "ACEScct", "ACEScg", "Adobe RGB (1998)",
+        "DaVinci Wide Gamut / DaVinci Intermediate", "DaVinci Wide Gamut / Linear", "DCI-P3",
         "Display P3", "P3-D65 Gamma 2.4", "P3-D65 Gamma 2.6", "P3-D65 ST2084", "ProPhoto RGB",
         "Rec.709 (OETF)", "Rec.709 Gamma 2.2", "Rec.709 Gamma 2.4", "Rec.2020 (OETF)",
         "Rec.2020 Gamma 2.4", "scRGB", "sRGB"};
-    int[] pairs = {0, 0x101, 0x201, 0x302, 0x703, 0xd04, 0x604, 0x704, 0x104, 0xa05,
-        0xb06, 0x506, 0x606, 0xc01, 0x601, 0x806, 0xd06};
-    String[] gamuts = {auto, "Rec.2020", "Adobe RGB (1998)", "DCI-P3", "P3-D65", "ProPhoto RGB", "sRGB / Rec.709"};
-    String[] curves = {auto, "ST2084", "HLG", "Adobe RGB (1998)", "Gamma 1.8", "Gamma 2.2",
-        "Gamma 2.4", "Gamma 2.6", "Linear (80 nit)", "Linear (203 nit)", "ProPhoto RGB",
-        "Rec.709 (OETF)", "Rec.2020 (OETF)", "sRGB"};
+    int[] pairs = {0, 0x101, 0x201, 0xc02, 0x303, 0x403, 0xc03, 0x504, 0x605, 0xc05, 0xa06, 0x1007, 0x907, 0xa07, 0x107, 0xd08,
+        0xe09, 0x809, 0x909, 0xf01, 0x901, 0xb09, 0x1009};
+    String[] gamuts = {auto, "Rec.2020", "ACES", "ACEScg", "Adobe RGB (1998)", "DaVinci Wide Gamut", "DCI-P3", "P3-D65", "ProPhoto RGB", "sRGB / Rec.709"};
+    String[] curves = {auto, "ST2084", "HLG", "ACEScc", "ACEScct", "Adobe RGB (1998)",
+        "DaVinci Intermediate", "Gamma 1.8", "Gamma 2.2", "Gamma 2.4", "Gamma 2.6",
+        "Linear (80 nit)", "Linear (203 nit)", "ProPhoto RGB", "Rec.709 (OETF)", "Rec.2020 (OETF)", "sRGB"};
     android.content.SharedPreferences prefs = getSharedPreferences(Options.PREFERENCES, 0);
     boolean separateInitially = prefs.getBoolean("separateInputColor", false);
     int[] draft = {source.color};

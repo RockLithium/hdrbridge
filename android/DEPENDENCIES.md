@@ -16,6 +16,7 @@ The triplet builds static, position-independent libraries for Android API 26 and
 | Little CMS | ICC interpretation and generation |
 | Expat | XMP parsing |
 | jxrlib | FP16 scRGB JPEG XR |
+| OpenEXR + Imath + libdeflate + OpenJPH | OpenEXR |
 | nlohmann/json | JNI data exchange |
 
 libheif enables libde265 and AOM; x265 is disabled. Ultra HDR is built by the application CMake configuration from its pinned revision and repository patch.

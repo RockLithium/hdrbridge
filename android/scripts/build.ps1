@@ -49,7 +49,7 @@ $requiredNativeFiles = @(
   'lib/libavif.a', 'lib/libexpat.a',
   'lib/libwebp.a', 'lib/libwebpdemux.a', 'lib/libsharpyuv.a',
   'include/webp/decode.h', 'include/webp/demux.h', 'share/WebP/WebPConfig.cmake',
-  'lib/libgif.a', 'include/gif_lib.h'
+  'include/OpenEXR/ImfInputPart.h', 'lib/libgif.a', 'include/gif_lib.h'
 )
 $missingNativeFiles = $requiredNativeFiles | Where-Object {
   -not (Test-Path -LiteralPath (Join-Path $nativePrefix $_) -PathType Leaf)

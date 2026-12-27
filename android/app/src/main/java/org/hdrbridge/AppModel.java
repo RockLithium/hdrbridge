@@ -525,6 +525,7 @@ final class AppModel {
       return "image/webp";
     if (s.endsWith(".bmp"))
       return "image/bmp";
+    if (s.endsWith(".exr")) return "image/x-exr";
     if (s.endsWith(".gif"))
       return "image/gif";
     if (s.endsWith(".png"))

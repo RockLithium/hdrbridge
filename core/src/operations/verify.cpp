@@ -4,6 +4,7 @@
 #include "codecs/gainmap/jxl.h"
 #include "codecs/gainmap/verification.h"
 #include "codecs/jxr.h"
+#include "codecs/exr.h"
 #include "codecs/png.h"
 #include "codecs/tiff.h"
 #include "codecs/ultrahdr.h"
@@ -39,6 +40,9 @@ Verification verify(const std::filesystem::path& output, const std::string& mode
     return verify_rgb_gainmap(reconstructed, nullptr, requirements.gainmap_scale, avif);
   }
   if (mode == "jxl-pq16") return decode_jxl(read_file(output), nullptr);
+#if defined(_WIN32) || defined(__ANDROID__)
+  if (mode == "exr") return verify_exr(output, nullptr);
+#endif
   if (mode == "jxr-scrgb-fp16") return decode_jxr(output, nullptr);
   if (mode == "png-pq16") {
     const auto bytes = read_file(output);

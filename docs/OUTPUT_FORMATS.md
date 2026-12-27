@@ -1,6 +1,6 @@
 # Output formats
 
-Compression controls affect encoding size and quality. Gamut and transfer settings determine the target color representation. Without Photo Frame, only PNG and JPEG XR preserve alpha; other outputs composite straight alpha over black in linear light.
+Compression controls affect encoding size and quality. Gamut and transfer settings determine the target color representation. Without Photo Frame, PNG, JPEG XR and OpenEXR preserve alpha. Other outputs composite straight alpha over black in linear light.
 
 ## Ultra HDR JPEG
 
@@ -25,6 +25,10 @@ RGB16 PQ with Rec.2020 or Display P3, Deflate compression and normalized metadat
 ## FP16 scRGB JPEG XR
 
 Linear scRGB FP16, encoded through Windows WIC on Windows (or jxrlib on Web and Android), with 1.0 representing 80 nits. It does not expose PQ/HLG or gamut selectors. On Windows, lossless mode is verified against the FP16 encoder representation.
+
+## OpenEXR
+
+Linear RGB or premultiplied RGBA on Windows and Android, with 1.0 representing 203 nits. Supported gamuts are Linear Rec.2020 (default), ACES (AP0), ACEScg (AP1), Linear Display P3, Linear ProPhoto RGB and Linear sRGB. Both FP16 (default) and FP32 support lossless ZIP (Deflate, level 4 by default) or uncompressed output. Output precision is independent of the working format; retaining negative Rec.2020 components and highlights above 10000 nits through conversion requires **Linear FP32** in **Settings**.
 
 ## Gain Map extraction
 

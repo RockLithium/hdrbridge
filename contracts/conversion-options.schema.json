@@ -1,215 +1,198 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ConversionOptions",
+  "description": "Explicit conversion settings. Omit inactive options. Format selects the output and mode is its canonical engine identifier, including for HLG and gain maps.",
   "type": "object",
-  "required": [
-    "format",
-    "mode"
-  ],
+  "required": ["format", "mode"],
   "properties": {
-    "format": {
-      "enum": [
-        "ultrahdr-jpeg",
-        "png",
-        "avif",
-        "jxl",
-        "tiff",
-        "jxr"
-      ]
+    "format": { "enum": ["ultrahdr-jpeg", "png", "avif", "jxl", "tiff", "jxr", "exr", "gainmap-extract"] },
+    "mode": { "enum": ["ultrahdr", "png-pq16", "avif-pq10", "jxl-pq16", "tiff-pq16", "jxr-scrgb-fp16", "exr", "gainmap-extract"] },
+    "overwrite": { "type": "boolean", "default": false }
+  },
+  "if": { "properties": { "format": { "const": "gainmap-extract" } } },
+  "then": {
+    "properties": {
+      "mode": { "const": "gainmap-extract" },
+      "gainMapExportFormat": { "enum": ["original", "png", "tiff", "jpeg"], "default": "original" }
     },
-    "mode": {
-      "enum": [
-        "ultrahdr",
-        "png-pq16",
-        "avif-pq10",
-        "jxl-pq16",
-        "tiff-pq16",
-        "jxr-scrgb-fp16",
-        "gainmap-extract"
-      ]
+    "if": {
+      "required": ["gainMapExportFormat"],
+      "properties": { "gainMapExportFormat": { "const": "jpeg" } }
     },
-    "preset": {
-      "type": [
-        "string",
-        "null"
-      ]
+    "then": {
+      "properties": {
+        "imageQuality": { "$ref": "#/$defs/quality" },
+        "baseJpegQuality": { "$ref": "#/$defs/jpegQuality" }
+      },
+      "not": { "required": ["imageQuality", "baseJpegQuality"] }
+    }
+  },
+  "else": {
+    "properties": {
+      "inputGamut": {
+        "description": "Input primaries after range and YCbCr decoding. Expand an input preset into inputGamut and inputTransfer.",
+        "enum": ["auto", "rec2020", "aces", "acescg", "adobe", "dwg", "dci-p3", "p3-d65", "prophoto", "rec709"],
+        "default": "auto"
+      },
+      "inputTransfer": {
+        "enum": [
+          "auto", "st2084", "hlg", "acescc", "acescct", "adobe", "intermediate", "gamma18",
+          "gamma22", "gamma24", "gamma26", "linear80", "linear203", "prophoto", "rec709", "rec2020", "srgb"
+        ],
+        "default": "auto"
+      },
+      "workingFormat": { "enum": ["pq16", "fp32"], "default": "pq16" },
+      "copyExif": { "type": "boolean", "default": true },
+      "copyXmp": { "type": "boolean", "default": true },
+      "photoFrame": { "type": "boolean", "default": false }
     },
+    "if": { "required": ["photoFrame"], "properties": { "photoFrame": { "const": true } } },
+    "then": {
+      "properties": {
+        "frameFontPath": { "type": "string" },
+        "frameLogoPath": { "type": "string" },
+        "frameCaption1": { "type": "string" },
+        "frameCaption2": { "type": "string" }
+      }
+    },
+    "$ref": "#/$defs/brightness",
+    "oneOf": [
+      {
+        "properties": {
+          "format": { "const": "ultrahdr-jpeg" },
+          "mode": { "const": "ultrahdr" },
+          "imageQuality": { "$ref": "#/$defs/quality" },
+          "baseJpegQuality": { "$ref": "#/$defs/jpegQuality" },
+          "multiChannelGainMap": { "type": "boolean", "default": true }
+        },
+        "$ref": "#/$defs/gainMap"
+      },
+      {
+        "properties": {
+          "format": { "const": "png" },
+          "mode": { "const": "png-pq16" },
+          "pngCompressionLevel": { "$ref": "#/$defs/compression", "default": 4 },
+          "embedHdrIcc": { "type": "boolean", "default": true }
+        },
+        "$ref": "#/$defs/directHdr",
+        "if": { "properties": { "embedHdrIcc": { "const": true }, "outputTransfer": { "const": "pq" } } },
+        "then": { "properties": { "pngIccNameOverride": { "type": "string" } } }
+      },
+      {
+        "properties": {
+          "format": { "const": "avif" },
+          "mode": { "const": "avif-pq10" },
+          "avifSpeed": { "type": "integer", "minimum": 0, "maximum": 9, "default": 6 },
+          "imageQuality": { "$ref": "#/$defs/quality" }
+        },
+        "$ref": "#/$defs/selectableRepresentation"
+      },
+      {
+        "properties": {
+          "format": { "const": "jxl" },
+          "mode": { "const": "jxl-pq16" },
+          "jxlEffort": { "type": "integer", "minimum": 1, "maximum": 10, "default": 7 }
+        },
+        "allOf": [{ "$ref": "#/$defs/selectableRepresentation" }, { "$ref": "#/$defs/lossless" }]
+      },
+      {
+        "properties": {
+          "format": { "const": "tiff" },
+          "mode": { "const": "tiff-pq16" },
+          "outputTransfer": { "const": "pq" },
+          "tiffCompressed": { "type": "boolean", "default": true }
+        },
+        "$ref": "#/$defs/directHdr",
+        "if": { "properties": { "tiffCompressed": { "const": true } } },
+        "then": { "properties": { "tiffCompressionLevel": { "$ref": "#/$defs/compression", "default": 6 } } }
+      },
+      {
+        "properties": {
+          "format": { "const": "jxr" },
+          "mode": { "const": "jxr-scrgb-fp16" },
+          "outputRepresentation": { "const": "direct" }
+        },
+        "$ref": "#/$defs/lossless"
+      },
+      {
+        "properties": {
+          "format": { "const": "exr" },
+          "mode": { "const": "exr" },
+          "outputRepresentation": { "const": "direct" },
+          "outputGamut": { "enum": ["rec2020", "p3", "aces", "acescg", "prophoto", "srgb"], "default": "rec2020" },
+          "exrFloat": { "type": "boolean", "default": false },
+          "exrCompressed": { "type": "boolean", "default": true }
+        },
+        "if": { "properties": { "exrCompressed": { "const": true } } },
+        "then": { "properties": { "exrCompressionLevel": { "$ref": "#/$defs/compression", "default": 4 } } }
+      }
+    ]
+  },
+  "unevaluatedProperties": false,
+  "$defs": {
+    "quality": {
+      "description": "Normalized CLI quality, 1 through 100 percent.",
+      "type": "number", "minimum": 0.01, "maximum": 1
+    },
+    "jpegQuality": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "compression": { "type": "integer", "minimum": 1, "maximum": 9 },
     "lossless": {
-      "type": [
-        "boolean",
-        "null"
+      "properties": { "lossless": { "type": "boolean", "default": true } },
+      "if": { "properties": { "lossless": { "const": true } } },
+      "then": { "not": { "required": ["gainMapQuality"] } },
+      "else": { "properties": { "imageQuality": { "$ref": "#/$defs/quality" } } }
+    },
+    "directHdr": {
+      "properties": {
+        "outputRepresentation": { "const": "direct", "default": "direct" },
+        "outputGamut": { "enum": ["rec2020", "p3"], "default": "rec2020" },
+        "outputTransfer": { "enum": ["pq", "hlg"], "default": "pq" }
+      }
+    },
+    "gainMap": {
+      "properties": {
+        "outputRepresentation": { "const": "gainmap", "default": "gainmap" },
+        "outputGamut": { "enum": ["rec2020", "p3"], "default": "p3" },
+        "gainMapScale": { "enum": [1, 2, 4], "default": 1 },
+        "gainMapQuality": { "$ref": "#/$defs/jpegQuality" }
+      }
+    },
+    "selectableRepresentation": {
+      "if": {
+        "required": ["outputRepresentation"],
+        "properties": { "outputRepresentation": { "const": "gainmap" } }
+      },
+      "then": {
+        "$ref": "#/$defs/gainMap",
+        "properties": { "multiChannelGainMap": { "const": true } }
+      },
+      "else": { "$ref": "#/$defs/directHdr" }
+    },
+    "brightness": {
+      "properties": {
+        "lumaMode": { "enum": ["identity", "nits", "mult"], "description": "A single target implies its mode. Both targets require an explicit mode." },
+        "lumaTargetNits": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "lumaMultiplier": { "type": "number", "minimum": 0, "maximum": 50 },
+        "lumaMidtoneFollow": { "type": "number", "minimum": 0.05, "maximum": 0.95, "default": 0.5 },
+        "lumaColorBoost": { "type": "number", "minimum": 0, "maximum": 1, "default": 0 }
+      },
+      "if": { "required": ["lumaTargetNits", "lumaMultiplier"] },
+      "then": { "required": ["lumaMode"] },
+      "else": {
+        "dependentSchemas": {
+          "lumaTargetNits": { "properties": { "lumaMode": { "const": "nits" } } },
+          "lumaMultiplier": { "properties": { "lumaMode": { "const": "mult" } } },
+          "lumaMidtoneFollow": { "$ref": "#/$defs/activeBrightness" },
+          "lumaColorBoost": { "$ref": "#/$defs/activeBrightness" }
+        }
+      }
+    },
+    "activeBrightness": {
+      "anyOf": [
+        { "required": ["lumaTargetNits"] },
+        { "required": ["lumaMultiplier"] },
+        { "required": ["lumaMode"], "properties": { "lumaMode": { "enum": ["nits", "mult"] } } }
       ]
-    },
-    "imageQuality": {
-      "type": [
-        "number",
-        "null"
-      ],
-      "minimum": 0,
-      "maximum": 1
-    },
-    "baseJpegQuality": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "minimum": 0,
-      "maximum": 100
-    },
-    "gainMapQuality": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "minimum": 0,
-      "maximum": 100
-    },
-    "gainMapScale": {
-      "type": "integer",
-      "enum": [1, 2, 4],
-      "default": 1
-    },
-    "multiChannelGainMap": {
-      "type": "boolean",
-      "default": true
-    },
-    "gainMapExportFormat": {
-      "enum": ["original", "png", "tiff", "jpeg"],
-      "default": "original"
-    },
-    "inputGamut": {
-      "description": "Input RGB primaries after range and YCbCr decoding. Input presets select both inputGamut and inputTransfer.",
-      "enum": ["auto", "rec2020", "adobe", "dci-p3", "p3-d65", "prophoto", "rec709"],
-      "default": "auto"
-    },
-    "inputTransfer": {
-      "description": "Input transfer function. Linear values use 80 or 203 nits per unit.",
-      "enum": [
-        "auto", "st2084", "hlg", "adobe", "gamma18", "gamma22", "gamma24", "gamma26",
-        "linear80", "linear203", "prophoto", "rec709", "rec2020", "srgb"
-      ],
-      "default": "auto"
-    },
-    "workingFormat": {
-      "description": "Rec.2020 working RGB stored as unsigned 16-bit PQ or linear 32-bit floats in nits.",
-      "enum": ["pq16", "fp32"],
-      "default": "pq16"
-    },
-    "outputGamut": {
-      "enum": ["rec2020", "p3"],
-      "default": "rec2020"
-    },
-    "outputRepresentation": {
-      "description": "Output HDR representation for formats supporting both direct HDR and ISO gain maps (AVIF, JPEG XL).",
-      "enum": ["direct", "gainmap"],
-      "default": "direct"
-    },
-    "outputTransfer": {
-      "description": "Direct HDR transfer. PNG, AVIF, and JPEG XL support HLG with Rec.2020 or Display P3.",
-      "enum": ["pq", "hlg"],
-      "default": "pq"
-    },
-    "embedHdrIcc": {
-      "type": "boolean",
-      "default": true
-    },
-    "pngCompressionLevel": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 9,
-      "default": 4
-    },
-    "tiffCompressionLevel": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 9,
-      "default": 6
-    },
-    "tiffCompressed": {
-      "type": "boolean",
-      "default": true
-    },
-    "avifSpeed": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 9,
-      "default": 6
-    },
-    "jxlDistance": {
-      "type": [
-        "number",
-        "null"
-      ],
-      "minimum": 0
-    },
-    "jxlEffort": {
-      "type": [
-        "integer",
-        "null"
-      ]
-    },
-    "photoFrame": {
-      "description": "Enable optional Frame overlay on standard image outputs (disabled for gain-map extraction).",
-      "type": "boolean",
-      "default": false
-    },
-    "frameFontPath": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "frameCaption1": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "frameCaption2": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "lumaMode": {
-      "enum": ["identity", "nits", "mult"],
-      "default": "identity"
-    },
-    "lumaTargetNits": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 10000,
-      "default": 1000
-    },
-    "lumaMultiplier": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 50,
-      "default": 1
-    },
-    "lumaMidtoneFollow": {
-      "type": "number",
-      "minimum": 0.05,
-      "maximum": 0.95,
-      "default": 0.5
-    },
-    "lumaColorBoost": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 1,
-      "default": 0
-    },
-    "copyExif": {
-      "type": "boolean",
-      "default": true
-    },
-    "copyXmp": {
-      "type": "boolean",
-      "default": true
-    },
-    "overwrite": {
-      "type": "boolean",
-      "default": false
     }
   }
 }

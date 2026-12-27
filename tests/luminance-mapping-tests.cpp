@@ -32,12 +32,25 @@ int main() try {
       require(input_preset(preset.color) == &preset, "ambiguous preset");
       if (preset.color == InputColor{}) continue;
       const detail::InputTransform decode(preset.color);
-      const auto white = decode({1,1,1});
+      const auto tc = preset.color.transfer;
+      const double unit = tc == InputTransfer::intermediate ? .513837 :
+          tc == InputTransfer::acescc || tc == InputTransfer::acescct ? 9.72 / 17.52 : 1.;
+      const auto white = decode({unit,unit,unit});
       const double reference = preset.color.transfer == InputTransfer::st2084 ? 10000 :
           preset.color.transfer == InputTransfer::hlg ? 1000 :
           preset.color.transfer == InputTransfer::linear80 ? 80 : 203;
       for (double c : white) require(std::abs(c - reference) < .001, "input white adaptation");
     }
+    const detail::InputTransform cc({InputGamut::rec2020, InputTransfer::acescc});
+    const detail::InputTransform cct({InputGamut::rec2020, InputTransfer::acescct});
+    const auto a = cc({(9.72 - 16) / 17.52, (9.72 - 15) / 17.52, 2});
+    require(std::abs(cc({-.822136104, 0, 0})[0] / 203 + .00425632625) < 1e-8,
+            "Resolve signed ACEScc");
+    const auto b = cct({.0729055341958355, .155251141552511, 0});
+    require(std::abs(a[0]) < 1e-12 && std::abs(a[1] - 203. / 32768) < 1e-12 &&
+            a[2] == 203. * 65504, "ACEScc toe and ceiling");
+    require(std::abs(b[0]) < 1e-12 && std::abs(b[1] - 203. / 128) < 1e-12 &&
+            b[2] < 0, "ACEScct linear toe");
     const detail::InputTransform p3({InputGamut::p3_d65, InputTransfer::srgb});
     require(p3({1,0,0})[2] < 0, "keep signed P3 residual before storage");
   }

@@ -4,6 +4,10 @@ HDR Bridge reads actual source signaling rather than assuming a camera model or 
 
 On Windows and Android, **Interpret Image** overrides the input primaries and transfer together or separately. Auto follows the decoded signal for each component. Overrides apply to decoded RGB values after range expansion and YCbCr conversion, where applicable. Images with gain maps and CMYK images retain their original interpretation. ICC profiles without separable primaries and transfer curves require either Auto for both components or a full override. Manual Linear interpretation uses 80 or 203 nits per unit and a measured luminance reference.
 
+OpenEXR Auto assumes linear values and uses `acesImageContainerFlag`, then a recognized `colorInteropID`, then `chromaticities`, falling back to Rec.709 primaries. In multipart files, the first part’s color ID takes precedence over the selected part’s ID. Inspector flags conflicting color signals. A positive, finite `whiteLuminance` sets the nits per unit, defaulting to 203.
+
+**Interpret Image** also includes DaVinci Wide Gamut Linear and three log presets — ACEScc (AP1), ACEScct (AP1) and DaVinci Intermediate (DaVinci Wide Gamut) — all decoding to 203 nits per linear unit. Below encoded black, ACEScct follows its linear segment, while ACEScc mirrors the curve to recover negative linear values from DaVinci Resolve exports.
+
 ## Canonical working representation
 
 The cached HDR image is an oriented Rec.2020 RGB raster with an optional separate straight-alpha plane; source signaling stays separate in Inspector. Working format defaults to PQ16, while Windows and Android also offer Linear FP32 in **Settings** and Web uses Auto and PQ16. In PQ16, pixels are stored as unsigned Rec.2020/PQ RGB16 at 6 bytes per pixel: direct Rec.2020/PQ inputs can retain decoded samples, whereas other gamuts and transfers convert in linear light and clip each channel independently to 0–10000 nits. In Linear FP32, pixels are stored as linear Rec.2020 floats in nits at 12 bytes per pixel, retaining negative components and highlights above 10000 nits.
@@ -28,11 +32,11 @@ Direct outputs compose the frame on the canonical HDR raster, blending source al
 
 On Windows and Android, SDR inputs expand to Rec.2020 at a 203-nit reference white. Optional luminance mapping adjusts peak luminance in the PQ domain with a Schlick-bias curve (inverse for dimming) and optional ICtCp color boost when raising luminance. For HDR input, preview and export use the full-resolution, alpha-weighted Rec.2020 luminance at the 99.95th percentile, or the maximum visible luminance when that percentile is zero; a zero reference bypasses mapping. For SDR input the reference is 203 nits. The multiplier scales the reference, `1×` bypasses mapping, highlights above the reference can exceed the target, and `0×` or `0 nits` maps the reference to black while retaining any excess PQ signal from brighter pixels.
 
-In PQ16, multiplier targets cap at 10000 nits and mapped linear Rec.2020 channels clip independently to 0–10000 nits after mapping; color boost clips negative RGB to zero and restores pre-boost luminance within that 10000-nit channel limit. In Linear FP32, multiplier adjustments extend the PQ formula above 10000 nits, pixels with nonpositive luminance pass through unchanged, and color boost adds the ICtCp delta computed within 0–10000 nits back onto the unclipped linear RGB.
+In PQ16, multiplier targets cap at 10000 nits and mapped linear Rec.2020 channels clip independently to 0–10000 nits after mapping; color boost clips negative RGB to zero and restores pre-boost luminance within that 10000-nit channel limit. In Linear FP32, multiplier adjustments extend the PQ formula above 10000 nits, and color boost adds the ICtCp delta computed within 0–10000 nits back onto the unclipped linear RGB. Because negative RGB components can cancel positive ones in the luminance sum, pixels with nonpositive luminance pass through unchanged, while pixels with luminance just above zero can have individual channels strongly amplified when brightening.
 
-## scRGB output
+## Linear output
 
-FP16 JPEG XR converts the working image to linear scRGB using 1.0 = 80 nits, decoding PQ16 to linear light when using PQ16.
+FP16 JPEG XR converts the working image to linear scRGB at 1.0 = 80 nits, and OpenEXR converts it to the selected linear gamut at 1.0 = 203 nits (premultiplied when alpha is present, with FP16 clamping channels to ±65504); both decode PQ16 to linear light when PQ16 is active.
 
 ## Presentation
 

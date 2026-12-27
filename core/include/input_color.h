@@ -14,10 +14,10 @@ class UnsupportedInterpretation : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-enum class InputGamut { automatic, rec2020, adobe, dci_p3, p3_d65, prophoto, rec709 };
+enum class InputGamut { automatic, rec2020, aces, acescg, adobe, dwg, dci_p3, p3_d65, prophoto, rec709 };
 enum class InputTransfer {
-  automatic, st2084, hlg, adobe, gamma18, gamma22, gamma24, gamma26,
-  linear80, linear203, prophoto, rec709, rec2020, srgb
+  automatic, st2084, hlg, acescc, acescct, adobe, intermediate, gamma18,
+  gamma22, gamma24, gamma26, linear80, linear203, prophoto, rec709, rec2020, srgb
 };
 
 struct InputColor {
@@ -43,7 +43,13 @@ inline constexpr InputPreset input_presets[] = {
     {"Auto", {}},
     {"Rec.2020 ST2084", {InputGamut::rec2020, InputTransfer::st2084}},
     {"Rec.2020 HLG", {InputGamut::rec2020, InputTransfer::hlg}},
+    {"ACES", {InputGamut::aces, InputTransfer::linear203}},
+    {"ACEScc", {InputGamut::acescg, InputTransfer::acescc}},
+    {"ACEScct", {InputGamut::acescg, InputTransfer::acescct}},
+    {"ACEScg", {InputGamut::acescg, InputTransfer::linear203}},
     {"Adobe RGB (1998)", {InputGamut::adobe, InputTransfer::adobe}},
+    {"DaVinci Wide Gamut / DaVinci Intermediate", {InputGamut::dwg, InputTransfer::intermediate}},
+    {"DaVinci Wide Gamut / Linear", {InputGamut::dwg, InputTransfer::linear203}},
     {"DCI-P3", {InputGamut::dci_p3, InputTransfer::gamma26}},
     {"Display P3", {InputGamut::p3_d65, InputTransfer::srgb}},
     {"P3-D65 Gamma 2.4", {InputGamut::p3_d65, InputTransfer::gamma24}},
@@ -67,11 +73,11 @@ constexpr const InputPreset* input_preset(InputColor color) {
 
 inline std::string input_color_name(InputColor color) {
   if (auto* preset = input_preset(color)) return std::string(preset->name);
-  static constexpr const char* gamuts[]{"Auto", "Rec.2020", "Adobe RGB (1998)", "DCI-P3", "P3-D65",
-                                        "ProPhoto RGB", "sRGB / Rec.709"};
-  static constexpr const char* curves[]{"Auto", "ST2084", "HLG", "Adobe RGB (1998)", "Gamma 1.8", "Gamma 2.2",
-      "Gamma 2.4", "Gamma 2.6", "Linear (80 nit)", "Linear (203 nit)", "ProPhoto RGB",
-      "Rec.709 (OETF)", "Rec.2020 (OETF)", "sRGB"};
+  static constexpr const char* gamuts[]{"Auto", "Rec.2020", "ACES", "ACEScg", "Adobe RGB (1998)",
+                                        "DaVinci Wide Gamut", "DCI-P3", "P3-D65", "ProPhoto RGB", "sRGB / Rec.709"};
+  static constexpr const char* curves[]{"Auto", "ST2084", "HLG", "ACEScc", "ACEScct", "Adobe RGB (1998)",
+      "DaVinci Intermediate", "Gamma 1.8", "Gamma 2.2", "Gamma 2.4", "Gamma 2.6",
+      "Linear (80 nit)", "Linear (203 nit)", "ProPhoto RGB", "Rec.709 (OETF)", "Rec.2020 (OETF)", "sRGB"};
   return std::string(gamuts[static_cast<int>(color.gamut)]) + " / " + curves[static_cast<int>(color.transfer)];
 }
 

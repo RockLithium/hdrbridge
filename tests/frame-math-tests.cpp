@@ -42,6 +42,15 @@ static void mathTests() {
   checkShadow(mask,25,21,1.7f);
   near(frame::coverage(10,10,3,4,17,13),1,1e-7,"coverage center");
   near(frame::coverage(-10,-10,3,4,17,13),0,1e-7,"coverage exterior");
+  for(float offset:{-.5f,.5f}) {
+    const float expected=offset+.5f;
+    require(frame::coverage(278+offset,1000.5f,278,185,6960,4640)==expected &&
+            frame::coverage(7238-offset,1000.5f,278,185,6960,4640)==expected &&
+            frame::coverage(1000.5f,185+offset,278,185,6960,4640)==expected &&
+            frame::coverage(1000.5f,4825-offset,278,185,6960,4640)==expected,
+            "straight frame edges must have exact coverage");
+  }
+  near(frame::coverage(2.5f,1.5f,0,0,800,500),7-std::hypot(4.,5.),1e-6,"rounded corner coverage");
   std::vector<frame::Pixel> line={{1,2,3},{4,5,6},{7,8,9}};
   frame::box_axis(line,3,1,2,false);
   near(line[0].r,2.8,1e-6,"box left edge"); near(line[2].r,5.2,1e-6,"box right edge");

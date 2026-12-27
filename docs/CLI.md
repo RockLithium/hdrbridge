@@ -28,6 +28,7 @@ These PowerShell examples assume the current directory contains the executable.
 | `jxl` | `.jxl` | RGB16 PQ or HLG, or RGB gain map | `jxl-pq16` |
 | `tiff` | `.tif`, `.tiff` | RGB16 PQ | `tiff-pq16` |
 | `jxr` | `.jxr` | FP16 linear scRGB | `jxr-scrgb-fp16` |
+| `exr` | `.exr` | FP16 or FP32 linear RGB/RGBA | `exr` |
 
 Existing scripts can keep using `--mode=<legacy mode>`. The JSON result retains the legacy mode identifier. Specify the transfer and representation separately. Scripts that previously relied on implicit JPEG XL output should use `--format=jxl` or a `.jxl` filename.
 
@@ -37,6 +38,7 @@ Existing scripts can keep using `--mode=<legacy mode>`. The JSON result retains 
 - `--quality=1..100` applies to JPEG, AVIF, lossy JPEG XL and lossy JPEG XR. It defaults to 90 for JPEG XL and 95 otherwise. For JPEG XL and JPEG XR, specify `--lossy` to enable quality control. JPEG XL supports `--effort=1..10` and AVIF supports `--avif-speed=0..9`.
 - `--gainmap-scale=1|2|4` sets full, half or quarter resolution per dimension. Ultra HDR supports `--single-channel-gainmap` or the default `--rgb-gainmap`. AVIF and JPEG XL use RGB maps. Use `--base-quality=0..100` and `--gainmap-quality=0..100` for separate Ultra HDR JPEG quality settings. For gain-map AVIF or lossy gain-map JPEG XL, use `--quality` for the base and `--gainmap-quality` for the map.
 - PNG accepts `--png-compression=1..9` and `--no-icc`. Only PQ PNG with an embedded ICC profile accepts `--png-icc-name=<description>`. TIFF accepts either `--tiff-compression=1..9` or `--tiff-uncompressed`.
+- OpenEXR accepts `--gamut=rec2020|aces|acescg|p3|prophoto|srgb`, `--exr-precision=fp16|fp32` and either `--exr-compression=1..9` or `--exr-uncompressed`. Defaults are linear Rec.2020, FP16 and ZIP level 4.
 
 ```powershell
 .\hdrbridge-cli.exe convert screenshot.jxr hdr.avif --representation=gainmap --gainmap-scale=2
@@ -55,6 +57,7 @@ Use `--input-space=<preset>` to override both primaries and transfer, or `--inpu
 ```powershell
 .\hdrbridge-cli.exe inspect sample.png "--input-space=Rec.2020 HLG"
 .\hdrbridge-cli.exe convert sample.png hdr.jxl --working=fp32 --input-gamut=p3-d65 --input-transfer=linear203
+.\hdrbridge-cli.exe convert log.exr linear.exr --input-space=ACEScct --working=fp32 --gamut=acescg --exr-precision=fp32
 .\hdrbridge-cli.exe convert photo.HIF bright.jpg --luma-mult=2 --luma-color-boost=0.5
 ```
 

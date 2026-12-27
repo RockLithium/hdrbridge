@@ -1,6 +1,6 @@
 # HDR Bridge
 
-HDR Bridge is a local HDR still-image converter for Windows, Android and the Web. It understands both direct PQ/HLG images and gain-map formats, normalizes them to a Rec.2020 working image (PQ16 by default, with optional linear FP32 on Windows and Android), then writes direct HDR and gain-map output formats. HDR reconstruction and color transforms are calculated in linear light.
+HDR Bridge is a local HDR still-image converter for Windows, Android and the Web. It normalizes direct PQ/HLG, linear and gain-map images to a Rec.2020 working image (PQ16 by default, with optional linear FP32 on Windows and Android), then writes direct HDR and gain-map output formats. HDR reconstruction and color transforms are calculated in linear light.
 
 Files are processed on the device. HDR previews use native display paths on supported systems.
 
@@ -14,7 +14,7 @@ All platforms share the C++ core and support these principal HDR input families:
 - gain-map AVIF, JPEG XL (`jhgm`) and TIFF;
 - FP16 scRGB JPEG XR.
 
-Windows and Android also accept SDR still images, including JPEG/JFIF, WebP, GIF and BMP. Animated WebP and GIF inputs use the first frame.
+Windows and Android also accept OpenEXR and SDR still images, including JPEG/JFIF, WebP, GIF and BMP. Animated WebP and GIF inputs use the first frame.
 
 ## Windows application
 
@@ -28,6 +28,7 @@ Available outputs:
 - RGB gain-map JPEG XL;
 - 16-bit PQ HDR TIFF with optional lossless Deflate compression;
 - FP16 linear scRGB JPEG XR;
+- FP16 or FP32 linear OpenEXR;
 - embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images.
 
 Optional Frame overlay (blurred border, camera logo and caption) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs.

@@ -107,6 +107,7 @@ DecodedImage take_working_image(const std::shared_ptr<const DecodedImage>& input
     result.info = input->info;
     result.measured_reference = input->measured_reference;
     result.alpha = input->alpha;
+    result.additive_alpha = input->additive_alpha;
     result.exif = input->exif;
     result.xmp = input->xmp;
     return result;
@@ -118,6 +119,7 @@ DecodedImage take_working_image(const std::shared_ptr<const DecodedImage>& input
   result.rgb = std::move(src.rgb);
   result.linear = std::move(src.linear);
   result.alpha = std::move(src.alpha);
+  result.additive_alpha = std::move(src.additive_alpha);
   result.info = src.info;
   result.measured_reference = src.measured_reference;
   result.exif = std::move(src.exif);

@@ -68,6 +68,7 @@ hdrbridge::ConversionOptions options_from_json(const std::string& input) {
   OPTION(multi_channel_gainmap); OPTION(output_gamut);
   OPTION(output_representation); OPTION(output_transfer); OPTION(embed_hdr_icc);
   OPTION(png_icc_name_override); OPTION(png_compression_level);
+  OPTION(exr_float); OPTION(exr_compressed); OPTION(exr_compression_level);
   OPTION(tiff_compression_level); OPTION(tiff_compressed); OPTION(diagnostic_icc_only);
   OPTION(diagnostic_icc_profile_path); OPTION(diagnostic_tiff_metadata_source);
   OPTION(diagnostic_windows_compatible_icc); OPTION(copy_exif); OPTION(copy_xmp);

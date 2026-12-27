@@ -88,11 +88,12 @@ inline auto background(const Read& source,int w,int h,int outw,int outh,std::ato
   };
 }
 inline float coverage(float px,float py,float x,float y,float w,float h) {
-  float r=.013f*h;
-  float dx=std::abs(px-(x+w*.5f))-(w*.5f-r);
-  float dy=std::abs(py-(y+h*.5f))-(h*.5f-r);
-  float d=std::hypot(std::max(dx,0.f),std::max(dy,0.f))+std::min(std::max(dx,dy),0.f)-r;
-  return std::clamp(.5f-d,0.f,1.f);
+  const float r=.013f*h;
+  const float dx=std::min(px-x,x+w-px);
+  const float dy=std::min(py-y,y+h-py);
+  // Keep half-pixel distances exact on straight edges, independent of the corner radius.
+  const float inset=dx>=r || dy>=r ? std::min(dx,dy) : r-std::hypot(r-dx,r-dy);
+  return std::clamp(.5f+inset,0.f,1.f);
 }
 inline std::vector<float> shadow(std::vector<float> mask,int w,int h,float sigma,std::atomic_bool* cancel = nullptr) {
   if (w<=0||h<=0||mask.size()!=size_t(w)*h||sigma<=0) throw std::runtime_error("invalid frame shadow");

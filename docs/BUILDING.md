@@ -78,6 +78,7 @@ The root `VERSION` supplies the CMake project versions, desktop label and file r
 | Little CMS | ICC handling |
 | Expat | XMP parsing across Windows, Android and Web |
 | WIC / jxrlib | JPEG XR, depending on platform |
+| OpenEXR + Imath + libdeflate + OpenJPH | OpenEXR on Windows and Android |
 | stb_truetype + NanoSVG | Photo Frame font and SVG rasterization |
 
 ## Runtime resources and licenses

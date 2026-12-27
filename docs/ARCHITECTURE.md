@@ -62,7 +62,7 @@ The desktop posts each completed task's verification and timing to Activity imme
 
 ## Platform boundaries
 
-HEIF/AVIF, JPEG/JPEG XL, PNG, TIFF, ICC and Ultra HDR processing use portable libraries. Windows JPEG XR uses WIC; Android and Web use jxrlib for FP16 linear scRGB encoding. Platform-specific code handles file access, presentation and task scheduling.
+HEIF/AVIF, JPEG/JPEG XL, PNG, TIFF, ICC and Ultra HDR processing use portable libraries. Windows and Android also use OpenEXR for linear input and output. Windows JPEG XR uses WIC; Android and Web use jxrlib for FP16 linear scRGB encoding. Platform-specific code handles file access, presentation and task scheduling.
 
 ## Testing
 

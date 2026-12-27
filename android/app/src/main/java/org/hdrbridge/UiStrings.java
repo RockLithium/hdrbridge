@@ -31,6 +31,10 @@ final class UiStrings {
     add("Switch to English", "切换为 English");
     add("Switch to Simplified Chinese", "切换为简体中文");
     add("Working format", "工作格式"); add("Interpret Image", "解释素材");
+    add("Linear Rec.2020", "线性 Rec.2020");
+    add("Linear Display P3", "线性 Display P3");
+    add("Linear ProPhoto RGB", "线性 ProPhoto RGB");
+    add("Linear sRGB", "线性 sRGB");
     add("Separate color gamut and transfer function", "独立设置色域和传递函数");
     add("Settings", "设置"); add("Language", "语言"); add("Discard", "不保存");
     add("Save changes to settings?", "保存设置更改？");
@@ -65,6 +69,9 @@ final class UiStrings {
     add("Gain Map", "Gain Map"); add("Gain map", "Gain Map");
     add("Transfer / representation", "传递函数 / HDR 模式");
     add("TIFF compression", "TIFF 压缩"); add("Compressed", "压缩");
+    add("Precision", "精度"); add("Compression", "压缩");
+    add("Encoding linear OpenEXR", "正在编码线性 OpenEXR");
+    add("Verifying OpenEXR", "正在验证 OpenEXR");
     add("Uncompressed", "不压缩"); add("None", "无");
     add("Gain map size", "Gain Map 尺寸"); add("Gain map resolution", "Gain Map 分辨率");
     add("Gain map channels", "Gain Map 通道"); add("Gain map channels: RGB", "Gain Map 通道：RGB");
