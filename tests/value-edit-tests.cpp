@@ -76,8 +76,8 @@ int main() {
   namespace ui = hdrbridge::desktop::i18n;
   const auto latin = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   const auto cjk = static_cast<HFONT>(GetStockObject(SYSTEM_FONT));
-  auto language = [&](bool chinese) {
-    ui::chinese = chinese;
+  auto language = [&](ui::Language selected) {
+    ui::language = selected;
     ui::refresh();
     panel.set_fonts(latin, cjk);
     panel.set_bounds(0, 0, 900, 600, 96);
@@ -86,6 +86,9 @@ int main() {
   CHECK(zoom);
   HWND fullscreen = GetDlgItem(root, GetDlgCtrlID(zoom) + 1);
   CHECK(fullscreen);
+  HWND canvas = FindWindowExW(root, nullptr, L"HDRBridgeEditCanvas", nullptr);
+  CHECK(canvas);
+  auto visible = [](HWND h) { return (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0; };
   for (int dpi : {96, 120, 144, 192, 96}) {
     panel.set_bounds(0, 0, 900, 800, dpi);
     for (bool full : {true, false}) {
@@ -93,9 +96,19 @@ int main() {
       RECT a{}, b{};
       CHECK(GetWindowRect(zoom, &a) && GetWindowRect(fullscreen, &b));
       CHECK(a.top == b.top && a.bottom == b.bottom);
+      CHECK(visible(zoom) == !full && visible(fullscreen) == !full);
+      if (full) {
+        RECT before{}, after{};
+        CHECK(GetClientRect(canvas, &before) && before.bottom == 800);
+        SendMessageW(canvas, WM_MOUSEMOVE, 0, MAKELPARAM(400, 799));
+        CHECK(visible(zoom) && visible(fullscreen));
+        CHECK(GetClientRect(canvas, &after) && EqualRect(&before, &after));
+        SendMessageW(canvas, WM_MOUSEMOVE, 0, MAKELPARAM(400, 200));
+        CHECK(!visible(zoom) && !visible(fullscreen));
+      }
     }
   }
-  language(true);
+  language(ui::Language::simplifiedChinese);
   for (auto text : {L"预览", L"目标峰值", L"亮度倍数", L"中灰跟随", L"色彩增强", L"相框"}) {
     HWND label = FindWindowExW(root, nullptr, nullptr, text);
     CHECK(label && SendMessageW(label, WM_GETFONT, 0, 0) == reinterpret_cast<LRESULT>(cjk));
@@ -105,9 +118,25 @@ int main() {
   CHECK(std::wstring(fit) == L"适应");
   GetWindowTextW(zoom, fit, 64);
   CHECK(std::wstring(fit).starts_with(L"适应"));
-  language(false);
+  language(ui::Language::russian);
+  CHECK(FindWindowExW(root, nullptr, nullptr, L"Рамка"));
+  CHECK(SendMessageW(zoom, CB_GETLBTEXT, 0, reinterpret_cast<LPARAM>(fit)) > 0);
+  CHECK(std::wstring(fit) == L"Вписать");
+  language(ui::Language::english);
   CHECK(SendMessageW(zoom, CB_GETLBTEXT, 0, reinterpret_cast<LPARAM>(fit)) > 0);
   CHECK(std::wstring(fit) == L"Fit" && updates == 0);
+  COMBOBOXINFO combo{sizeof(combo)};
+  CHECK(GetComboBoxInfo(zoom, &combo));
+  auto typed_zoom = [&](const wchar_t* text) {
+    SetWindowTextW(combo.hwndItem, text);
+    SendMessageW(root, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(zoom), CBN_EDITCHANGE), reinterpret_cast<LPARAM>(zoom));
+    SendMessageW(combo.hwndItem, WM_KEYDOWN, VK_RETURN, 0);
+    GetWindowTextW(zoom, fit, 64);
+    return std::wstring(fit);
+  };
+  CHECK(typed_zoom(L"125,75%") == L"126%");
+  CHECK(typed_zoom(L"12,3.5") == L"126%");
+  CHECK(typed_zoom(L"100.25%") == L"100%");
   HWND frame = FindWindowExW(root, nullptr, L"BUTTON", L"Frame");
   HWND number = FindWindowExW(root, nullptr, L"STATIC", L"358 nit");
   CHECK(frame && number);
@@ -204,7 +233,7 @@ int main() {
     CHECK(panel.midtone_follow() == std::stod(text));
   }
   panel.set_params("mult", 1000, .5, .5, .1, false);
-  language(true);
+  language(ui::Language::simplifiedChinese);
   CHECK(FindWindowExW(root, nullptr, L"STATIC", L"增强仅限提亮"));
   panel.set_extraction(true, "identity", false);
   CHECK(FindWindowExW(root, nullptr, L"STATIC", L"提取 Gain Map"));

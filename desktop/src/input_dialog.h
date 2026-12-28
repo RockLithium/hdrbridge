@@ -10,8 +10,19 @@ struct InputDialog {
   std::vector<InputColor> draft;
   AppState* state{};
   bool settings = false;
+  FramePreferences frame;
+  HWND picker=nullptr;
+  int page=0;
+  void select_page(HWND w,int i) {
+    page=i;
+    for(int id:{heading,language,appearanceLabel,appearance}) ShowWindow(GetDlgItem(w,id),i==0?SW_SHOWNA:SW_HIDE);
+    for(int id:{formatLabel,format,resolutionLabel,resolution}) ShowWindow(GetDlgItem(w,id),i==1?SW_SHOWNA:SW_HIDE);
+    for(int id:{version,updates,github,licenses}) ShowWindow(GetDlgItem(w,id),i==3?SW_SHOWNA:SW_HIDE);
+    ShowWindow(picker,i==2?SW_SHOWNA:SW_HIDE);
+    for(int k=0;k<4;k++) InvalidateRect(GetDlgItem(w,9800+k),nullptr,FALSE);
+    InvalidateRect(w,nullptr,TRUE);
+  }
   bool confirmation = false;
-  bool chinese = i18n::chinese;
   WorkingFormat working = WorkingFormat::pq16;
 
   static constexpr const wchar_t* gamuts[] = {
@@ -35,7 +46,7 @@ struct InputDialog {
   }
 
  private:
-  enum { preset = 101, gamut, curve, separate, heading, language, format, appearance, appearanceLabel, formatLabel, hint, version, updates, github, licenses, discard };
+  enum { preset = 101, gamut, curve, separate, heading, language, format, appearance, appearanceLabel, formatLabel, resolutionLabel, resolution, hint, version, updates, github, licenses, discard };
   static int selected(HWND w, int id) {
     return static_cast<int>(SendDlgItemMessageW(w, id, CB_GETCURSEL, 0, 0));
   }
@@ -46,7 +57,7 @@ struct InputDialog {
     const bool extra = SendDlgItemMessageW(w, id, CB_GETCOUNT, 0, 0) > count;
     if (extra) SendDlgItemMessageW(w, id, CB_DELETESTRING, count, 0);
     if (index == count) {
-      const auto* label = custom.empty() ? (chinese ? L"混合" : L"Mixed") : custom.c_str();
+      const auto* label = custom.empty() ? i18n::tr(L"Mixed") : custom.c_str();
       SendDlgItemMessageW(w, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
     }
     if (selected(w, id) != index) select(w, id, index);
@@ -56,8 +67,8 @@ struct InputDialog {
     if (!changed) {
       ShowWindow(GetDlgItem(w, preset), split ? SW_HIDE : SW_SHOW);
       for (int id : {gamut, curve}) ShowWindow(GetDlgItem(w, id), split ? SW_SHOW : SW_HIDE);
-      SetDlgItemTextW(w, heading, split ? (chinese ? L"色域和传递函数" : L"Color gamut and transfer function")
-                                      : (chinese ? L"输入色彩空间" : L"Input color space"));
+      SetDlgItemTextW(w, heading, split ? i18n::tr(L"Color gamut and transfer function")
+                                      : i18n::tr(L"Input color space"));
     }
     if (split) {
       if (!changed || changed == gamut)
@@ -71,9 +82,9 @@ struct InputDialog {
       if (uniform && !item) {
         const auto g = static_cast<size_t>(*values.gamut);
         const auto t = static_cast<size_t>(*values.transfer);
-        custom = chinese && !g ? L"自动" : gamuts[g];
+        custom = !g ? i18n::tr(L"Auto") : gamuts[g];
         custom += L" / ";
-        custom += chinese && !t ? L"自动" : curves[t];
+        custom += !t ? i18n::tr(L"Auto") : curves[t];
       }
       const int count = int(std::size(input_presets));
       choice(w, preset, item ? int(item - input_presets) : count, count, custom);
@@ -85,7 +96,12 @@ struct InputDialog {
     DwmSetWindowAttribute(w, 20, &dark, sizeof(dark));
     for (HWND h = GetWindow(w, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
       SetWindowTheme(h, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-      SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(state->font), TRUE);
+      if (h == picker) {
+        for (HWND item = GetWindow(h, GW_CHILD); item; item = GetWindow(item, GW_HWNDNEXT))
+          SetWindowTheme(item, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        continue;
+      }
+      SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(i18n::label_font(state->font, state->cjk_font)), TRUE);
       wchar_t cls[32]{};
       GetClassNameW(h, cls, 32);
       if (!_wcsicmp(cls, WC_COMBOBOXW)) {
@@ -101,11 +117,12 @@ struct InputDialog {
     RedrawWindow(w, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
   }
 
-  bool original_language = chinese;
+  i18n::Language original_language = i18n::language;
   DWORD original_appearance = 0;
   bool dirty(HWND w) const {
-    return chinese != original_language || state->appearance != original_appearance ||
-           selected(w, format) != static_cast<int>(working);
+    return frame!=state->frame_defaults || i18n::language != original_language || state->appearance != original_appearance ||
+           selected(w, format) != static_cast<int>(working) ||
+           selected(w, resolution) != static_cast<int>(state->scope_resolution);
   }
 
   void finish(HWND w, int action) {
@@ -115,12 +132,20 @@ struct InputDialog {
       prompt.confirmation = true;
       action = static_cast<int>(prompt.run(w));
       if (action != IDOK && action != IDNO) {
+        if (state->install_after_settings) log_update_ready(state);
         state->install_after_settings = false;
         return;
       }
     }
     if (action == IDOK) {
+      state->frame_defaults=frame;
+      frame.save();
+      if(state->editing_task<0) sync_frame(state);
       working = static_cast<WorkingFormat>(selected(w, format));
+      state->scope_resolution = selected(w, resolution);
+      state->edit_workbench->set_scope_resolution(state->scope_resolution);
+      RegSetKeyValueW(HKEY_CURRENT_USER, kLayoutRegistryPath, L"ScopeResolution", REG_DWORD,
+                      &state->scope_resolution, sizeof(state->scope_resolution));
       ui::save_language();
       RegSetKeyValueW(HKEY_CURRENT_USER, kLayoutRegistryPath, L"Appearance", REG_DWORD,
                       &state->appearance, sizeof(state->appearance));
@@ -134,44 +159,51 @@ struct InputDialog {
     EndDialog(w, action == IDOK ? IDOK : IDCANCEL);
   }
 
-  void describe(HWND w) {
-    const bool fp = selected(w, format) == 1;
-    SetDlgItemTextW(w, hint, fp
-        ? (chinese ? L"保留负值和超范围 RGB，工作像素占用双倍内存。" : L"Retains extended RGB. Uses twice the pixel memory.")
-        : (chinese ? L"使用 16 位 PQ 工作像素，内存占用较低。" : L"16-bit PQ pixels use less memory."));
+  void refresh_save(HWND w) {
     EnableWindow(GetDlgItem(w, IDOK), dirty(w));
   }
 
   void labels(HWND w) {
-    SetWindowTextW(w, chinese ? L"设置" : L"Settings");
-    SetDlgItemTextW(w, heading, chinese ? L"语言" : L"Language");
-    SetDlgItemTextW(w, appearanceLabel, chinese ? L"外观" : L"Appearance");
-    SetDlgItemTextW(w, formatLabel, chinese ? L"工作格式" : L"Working format");
-    SetDlgItemTextW(w, updates, chinese ? L"检查更新" : L"Check for updates");
-    SetDlgItemTextW(w, licenses, chinese ? L"第三方许可" : L"Third-party licenses");
-    SetDlgItemTextW(w, IDOK, chinese ? L"保存" : L"Save");
-    SetDlgItemTextW(w, discard, chinese ? L"取消" : L"Cancel");
+    SetWindowTextW(w, i18n::tr(L"Settings"));
+    int tab=9800;
+    for(auto title:{L"General",L"Processing",L"Photo Frame",L"About"})
+      SetDlgItemTextW(w,tab++,i18n::tr(title));
+    if(picker) DestroyWindow(picker);
+    picker=FramePicker::create(state,&frame,w,true,MulDiv(166,GetDpiForWindow(w),96),MulDiv(16,GetDpiForWindow(w),96));
+    select_page(w,page);
+    SetDlgItemTextW(w, heading, i18n::tr(L"Language"));
+    SetDlgItemTextW(w, appearanceLabel, i18n::tr(L"Appearance"));
+    SetDlgItemTextW(w, formatLabel, i18n::tr(L"Working format"));
+    SetDlgItemTextW(w, resolutionLabel, i18n::tr(L"Scope resolution"));
+    const int current = selected(w, resolution);
+    SendDlgItemMessageW(w, resolution, CB_RESETCONTENT, 0, 0);
+    for (auto* item : {i18n::tr(L"Auto"), i18n::tr(L"Low"), i18n::tr(L"Medium"), i18n::tr(L"High")})
+      SendDlgItemMessageW(w, resolution, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+    select(w, resolution, current < 0 ? static_cast<int>(state->scope_resolution) : current);
+    SetDlgItemTextW(w, updates, i18n::tr(L"Check for updates"));
+    SetDlgItemTextW(w, licenses, i18n::tr(L"Third-party licenses"));
+    SetDlgItemTextW(w, IDOK, i18n::tr(L"Save"));
+    SetDlgItemTextW(w, discard, i18n::tr(L"Cancel"));
     SendDlgItemMessageW(w, appearance, CB_RESETCONTENT, 0, 0);
-    for (auto* item : {chinese ? L"跟随系统" : L"System", chinese ? L"浅色" : L"Light", chinese ? L"深色" : L"Dark"})
+    for (auto* item : {i18n::tr(L"System"), i18n::tr(L"Light"), i18n::tr(L"Dark")})
       SendDlgItemMessageW(w, appearance, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
     select(w, appearance, state->appearance);
-    describe(w);
+    refresh_save(w);
   }
 
   void init(HWND w) {
-    const auto title = (settings || confirmation) ? (chinese ? L"设置" : L"Settings") : (chinese ? L"解释素材" : L"Interpret Image");
+    const auto title = (settings || confirmation) ? i18n::tr(L"Settings") : i18n::tr(L"Interpret Image");
     SetWindowTextW(w, title);
     const auto px = [w](int x) { return MulDiv(x, GetDpiForWindow(w), 96); };
     RECT combo_bounds{};
     GetWindowRect(state->format, &combo_bounds);
     const int row = combo_bounds.bottom - combo_bounds.top;
     const int step = row + px(6);
-    const int hint_y = px(16) + step * 3;
-    const int about_y = hint_y + px(38);
-    const int close_y = about_y + 60 + px(22);
+    const int about_y = px(16);
+    const int close_y = px(268);
     const int check_y = px(36) + row + px(4);
     const int apply_y = check_y + px(54);
-    RECT r{0, 0, px(confirmation ? 358 : 442), confirmation ? px(80) + 30 : settings ? close_y + 30 + px(20) : apply_y + 30 + px(16)};
+    RECT r{0, 0, px(confirmation ? 358 : settings ? 590 : 442), confirmation ? px(80) + 30 : settings ? close_y + 30 + px(20) : apply_y + 30 + px(16)};
     AdjustWindowRectExForDpi(&r, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE), GetDpiForWindow(w));
     RECT parent{};
     GetWindowRect(GetWindow(w, GW_OWNER), &parent);
@@ -179,13 +211,13 @@ struct InputDialog {
     SetWindowPos(w, nullptr, (parent.left + parent.right - width)/2, (parent.top + parent.bottom - height)/2,
                  width, height, SWP_NOZORDER);
     auto control = [&](int id, const wchar_t* type, const wchar_t* text, DWORD style, int x, int y, int cx, int cy) {
-      HWND h = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style, px(x), y, px(cx), cy,
+      HWND h = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | style, px(x+(settings && id<9800?148:0)), y, px(cx), cy,
                                w, reinterpret_cast<HMENU>(INT_PTR(id)), GetModuleHandleW(nullptr), nullptr);
       const auto data = reinterpret_cast<DWORD_PTR>(state);
       if (!lstrcmpW(type, L"STATIC")) SetWindowSubclass(h, mixed_static_subclass, 1, data);
       else if (!lstrcmpW(type, L"COMBOBOX")) {
         SetWindowSubclass(h, combo_mixed_subclass, 1, data);
-      } else SetWindowSubclass(h, button_feedback, 1, 0);
+      } else if(id<9800) SetWindowSubclass(h, button_feedback, 1, 0);
     };
     auto combo = [&](int id, int x, int y, int cx) {
       control(id, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP | WS_VSCROLL, x, y, cx, 30);
@@ -194,13 +226,15 @@ struct InputDialog {
       SendDlgItemMessageW(w, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
     };
     if (confirmation) {
-      control(heading, L"STATIC", chinese ? L"保存设置更改？" : L"Save changes to settings?",
+      control(heading, L"STATIC", i18n::tr(L"Save changes to settings?"),
               SS_CENTERIMAGE, 18, px(14), 322, px(32));
-      control(IDCANCEL, L"BUTTON", chinese ? L"取消" : L"Cancel", WS_TABSTOP, 54, px(60), 90, 30);
-      control(IDNO, L"BUTTON", chinese ? L"不保存" : L"Discard", WS_TABSTOP, 152, px(60), 90, 30);
-      control(IDOK, L"BUTTON", chinese ? L"保存" : L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 250, px(60), 90, 30);
+      control(IDCANCEL, L"BUTTON", i18n::tr(L"Cancel"), WS_TABSTOP, 54, px(60), 90, 30);
+      control(IDNO, L"BUTTON", i18n::tr(L"Discard"), WS_TABSTOP, 152, px(60), 90, 30);
+      control(IDOK, L"BUTTON", i18n::tr(L"Save"), BS_DEFPUSHBUTTON | WS_TABSTOP, 250, px(60), 90, 30);
       SendMessageW(w, DM_SETDEFID, IDOK, 0);
     } else if (settings) {
+      frame=state->frame_defaults;
+      for(int i=0;i<4;i++) control(9800+i,L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,10,px(16)+i*step,142,row);
       auto setting = [&](int label, int field, int index) {
         const int y = px(16) + step * index;
         control(label, L"STATIC", L"", SS_CENTERIMAGE, 18, y, 145, row);
@@ -208,10 +242,10 @@ struct InputDialog {
       };
       setting(heading, language, 0);
       setting(appearanceLabel, appearance, 1);
-      setting(formatLabel, format, 2);
+      setting(formatLabel, format, 0);
       state->working_format_control = GetDlgItem(w, format);
       EnableWindow(state->working_format_control, !state->running);
-      control(hint, L"STATIC", L"", 0, 18, hint_y, 406, px(24));
+      setting(resolutionLabel, resolution, 1);
       state->settings_window = w;
       original_appearance = state->appearance;
       control(version, L"STATIC", L"HDR Bridge  " HDRBRIDGE_VERSION_WIDE, SS_CENTERIMAGE, 18, about_y, 254, 30);
@@ -221,37 +255,32 @@ struct InputDialog {
       for (int id : {github, licenses}) SetPropW(GetDlgItem(w, id), L"SettingsLink", reinterpret_cast<HANDLE>(1));
       control(discard, L"BUTTON", L"", WS_TABSTOP, 244, close_y, 86, 30);
       control(IDOK, L"BUTTON", L"", BS_DEFPUSHBUTTON | WS_TABSTOP, 338, close_y, 86, 30);
-      add(language, L"English");
-      add(language, L"简体中文");
+      for (const auto& item : i18n::languages) add(language, item.name);
       add(format, L"Rec.2020 PQ16");
       add(format, L"Rec.2020 Linear FP32");
-      select(w, language, chinese);
+      select(w, language, static_cast<int>(i18n::language));
       select(w, format, static_cast<int>(working));
     } else {
       control(heading, L"STATIC", L"", 0, 18, px(14), 406, px(22));
       combo(preset, 18, px(36), 406);
       combo(gamut, 18, px(36), 199);
       combo(curve, 225, px(36), 199);
-      for (const auto& item : input_presets) add(preset, std::wstring(item.name.begin(), item.name.end()).c_str());
-      for (auto label : gamuts) add(gamut, label);
-      for (auto label : curves) add(curve, label);
-      for (int id : {preset, gamut, curve}) {
-        if (chinese) {
-          SendDlgItemMessageW(w, id, CB_DELETESTRING, 0, 0);
-          SendDlgItemMessageW(w, id, CB_INSERTSTRING, 0, reinterpret_cast<LPARAM>(L"自动"));
-        }
+      for (const auto& item : input_presets) {
+        const std::wstring name(item.name.begin(), item.name.end());
+        add(preset, i18n::tr(name.c_str()));
       }
-      control(separate, L"BUTTON", chinese ? L"独立设置色域和传递函数" : L"Separate color gamut and transfer function",
+      for (auto label : gamuts) add(gamut, i18n::tr(label));
+      for (auto label : curves) add(curve, i18n::tr(label));
+      control(separate, L"BUTTON", i18n::tr(L"Separate color gamut and transfer function"),
               BS_AUTOCHECKBOX | WS_TABSTOP, 18, check_y, 406, px(22));
-      control(hint, L"STATIC", chinese ? L"含增益图的图像和 CMYK 图像将被跳过。"
-                                      : L"Images with gain maps and CMYK images will be skipped.",
+      control(hint, L"STATIC", i18n::tr(L"Images with gain maps and CMYK images will be skipped."),
               SS_CENTERIMAGE, 18, check_y + px(23), 406, px(21));
       SetPropW(GetDlgItem(w, hint), L"HBMuted", reinterpret_cast<HANDLE>(1));
       const bool split = read_layout_value(L"SeparateInputColor").value_or(0) != 0;
       CheckDlgButton(w, separate, split ? BST_CHECKED : BST_UNCHECKED);
       refresh(w, split);
-      control(IDOK, L"BUTTON", chinese ? L"应用" : L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 226, apply_y, 94, 30);
-      control(IDCANCEL, L"BUTTON", chinese ? L"取消" : L"Cancel", WS_TABSTOP, 330, apply_y, 94, 30);
+      control(IDOK, L"BUTTON", i18n::tr(L"Apply"), BS_DEFPUSHBUTTON | WS_TABSTOP, 226, apply_y, 94, 30);
+      control(IDCANCEL, L"BUTTON", i18n::tr(L"Cancel"), WS_TABSTOP, 330, apply_y, 94, 30);
     }
     if (settings) labels(w);
     theme(w);
@@ -275,13 +304,13 @@ struct InputDialog {
       PAINTSTRUCT ps{};
       HDC dc = BeginPaint(w, &ps);
       auto brush = CreateSolidBrush(tint(s->background_color, s->text_color, 15));
-      for (int id : {int(version), IDOK}) {
+      for (int id : {IDOK}) {
         RECT line{};
         GetWindowRect(GetDlgItem(w, id), &line);
         MapWindowPoints(nullptr, w, reinterpret_cast<POINT*>(&line), 2);
         line.top -= MulDiv(11, GetDpiForWindow(w), 96);
         line.left = MulDiv(18, GetDpiForWindow(w), 96);
-        line.right = MulDiv(424, GetDpiForWindow(w), 96);
+        line.right = MulDiv(572, GetDpiForWindow(w), 96);
         line.bottom = line.top + 1;
         FillRect(dc, &line, brush);
       }
@@ -312,12 +341,35 @@ struct InputDialog {
       reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight = static_cast<UINT>(SendMessageW(s->format, CB_GETITEMHEIGHT, 0, 0));
       return TRUE;
     }
+    if (msg == WM_DRAWITEM && self->settings && wp>=9800 && wp<9804) {
+      auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+      RECT r=item.rcItem;
+      const bool selected=int(wp)-9800==self->page;
+      auto dc=item.hDC;
+      FillRect(dc,&r,selected || (item.itemState&ODS_SELECTED) ? s->surface_brush : s->background_brush);
+      if(selected) {
+        RECT marker=r;
+        marker.right=MulDiv(3,GetDpiForWindow(w),96);
+        auto brush=CreateSolidBrush(s->dark?RGB(109,190,255):RGB(0,104,180));
+        FillRect(dc,&marker,brush);
+        DeleteObject(brush);
+      }
+      if((item.itemState&ODS_FOCUS) && !(SendMessageW(w,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)) DrawFocusRect(dc,&r);
+      r.left+=MulDiv(11,GetDpiForWindow(w),96);
+      SetBkMode(dc,TRANSPARENT); SetTextColor(dc,s->text_color);
+      auto old=SelectObject(dc,i18n::label_font(s->font, s->cjk_font));
+      DrawTextW(dc,control_text(item.hwndItem).c_str(),-1,&r,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
+      SelectObject(dc,old);
+      return TRUE;
+    }
     if (msg == WM_DRAWITEM)
       return draw_combobox_item(reinterpret_cast<DRAWITEMSTRUCT*>(lp), w, s->font, s->cjk_font,
                                 s->dark, s->text_color, s->muted_text_color, s->surface_color);
     if (msg != WM_COMMAND) return FALSE;
     combo_notification(wp, lp);
     const int id = LOWORD(wp);
+    if(self->settings && id==9901) { self->refresh_save(w);return TRUE; }
+    if(self->settings && id>=9800 && id<9804) { self->select_page(w,id-9800);return TRUE; }
     if (self->confirmation && id == IDNO) { EndDialog(w, IDNO); return TRUE; }
     if (id == IDOK || id == IDCANCEL || id == discard) {
       if (self->settings) self->finish(w, id == IDCANCEL ? 0 : id);
@@ -327,16 +379,17 @@ struct InputDialog {
     if (self->settings) {
       if (HIWORD(wp) == CBN_SELCHANGE) {
         if (id == language) {
-          self->chinese = selected(w, language) == 1;
-          change_language(s, self->chinese);
+          const int index = selected(w, language);
+          if (index < 0 || index >= static_cast<int>(i18n::Language::count)) return TRUE;
+          change_language(s, static_cast<i18n::Language>(index));
           self->labels(w);
           self->theme(w);
         } else if (id == appearance) {
           s->appearance = selected(w, appearance);
-          self->describe(w);
+          self->refresh_save(w);
           apply_theme(s);
           self->theme(w);
-        } else if (id == format) self->describe(w);
+        } else if (id == format || id == resolution) self->refresh_save(w);
       } else if (id == updates) {
         start_update_check(s, true);
       } else if (id == github || id == licenses) {

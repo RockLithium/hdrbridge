@@ -144,7 +144,8 @@ ConversionResult convert(const std::filesystem::path& input,
       need_luma = ref_peak > 0.0 && resolve_target_peak_nits(luma_params, ref_peak, fp32) != ref_peak;
     }
 #if defined(_WIN32) || defined(__ANDROID__)
-    const bool applying_photo_frame = options.photo_frame;
+    const bool applying_photo_frame = options.photo_frame &&
+        (options.frame_style < 2 || frame_has_caption(*decoded_pointer, options));
 #else
     const bool applying_photo_frame = false;
 #endif
@@ -194,7 +195,7 @@ ConversionResult convert(const std::filesystem::path& input,
     if (options.photo_frame) {
       effective_options.copy_exif = false;
       effective_options.copy_xmp = false;
-      if (!is_gainmap_frame) {
+      if (applying_photo_frame && !is_gainmap_frame) {
         report(progress, 46, "Composing Photo Frame");
         const DecodedImage& frame_src = working_copy ? *working_copy : *decoded_pointer;
         working_copy = compose_photo_frame_decoded(frame_src, options, progress, cancel);
@@ -337,7 +338,7 @@ ConversionResult convert(const std::filesystem::path& input,
       // Preserving the subject, aspect ratio and 4% top/bottom padding
       // expands both axes by at least 8%. Reject impossible layouts before
       // making the unframed pair. The actual caption layout is checked too.
-      if (is_gainmap_frame && std::floor(1.08 * std::max(decoded.info.width, decoded.info.height)) > 65500)
+      if (is_gainmap_frame && options.frame_style==0 && std::floor(1.08 * std::max(decoded.info.width, decoded.info.height)) > 65500)
         throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
       if (decoded.info.width > 65500u || decoded.info.height > 65500u) {
         report(progress, 50, "Resampling linear HDR to the JPEG 65500-pixel codec limit");

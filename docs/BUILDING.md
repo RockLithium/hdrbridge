@@ -12,7 +12,7 @@ cmake --preset windows-release
 cmake --build --preset windows-release
 ```
 
-The GUI is `build-vs\bin\Release\hdrbridge.exe` and the CLI is `build-vs\bin\Release\hdrbridge-cli.exe`. Test executables are excluded from the Windows distribution.
+The GUI is `build-vs\bin\Release\hdrbridge.exe` and the CLI is `build-vs\bin\Release\bin\hdrbridge.exe`. Test executables are excluded from the Windows distribution.
 
 To create a portable package:
 
@@ -20,7 +20,9 @@ To create a portable package:
 .\scripts\package-windows.ps1
 ```
 
-The archive contains `hdrbridge.exe`, `hdrbridge-cli.exe`, `CLI.md`, shared runtime DLLs, assets and license texts.
+The archive contains `hdrbridge.exe`, `bin\hdrbridge.exe`, `CLI.md`, `hdrbridge-console.dll`, shared runtime DLLs, assets and license texts.
+
+The Windows installer records the paths and hashes of installed files. When moving an installation, it removes unchanged package files from the old folder and leaves user files in place; older installations without this record may leave files behind.
 
 ## Android
 

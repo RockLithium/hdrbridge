@@ -30,6 +30,7 @@ final class Options {
       "JPEG XR FP16", "HDR AVIF", "Extract Gain Map", "", "", "OpenEXR"};
   int format, quality, transfer, scale, channels, extraction;
   boolean lossless, compressed, exif, xmp, useSuffix;
+  FramePrefs frame = new FramePrefs();
   boolean photoFrame = false;
   String lumaMode = "identity"; // "identity" | "nits" | "mult"
   double lumaTargetNits = 1000.0;
@@ -130,9 +131,10 @@ final class Options {
     j.put("gainmap_quality", quality);
     j.put("png_compression_level",
         format == 1 ? Math.max(1, Math.min(9, quality)) : 4);
-    j.put("tiff_compression_level", quality);
-    j.put("tiff_compressed", compressed);
-    if (format == EXR) {
+    if (format == 2) {
+      j.put("tiff_compression_level", quality);
+      j.put("tiff_compressed", compressed);
+    } else if (format == EXR) {
       j.put("exr_float", transfer == 1);
       j.put("exr_compressed", compressed);
       j.put("exr_compression_level", quality);
@@ -146,6 +148,7 @@ final class Options {
     j.put("output_representation", (supportsGainmapRep && transfer == 2) ? "gainmap" : "direct");
     j.put("gainmap_export_format", new String[] {"original", "png", "tiff", "jpeg"}[extraction]);
     boolean pf = photoFrame && format != 6;
+    frame.write(j);
     j.put("photo_frame", pf);
     j.put("luma_mode", format == 6 ? "identity" : lumaMode);
     j.put("luma_target_nits", lumaTargetNits);
@@ -184,6 +187,7 @@ final class Options {
       return defaults(0);
     }
     Options o = defaults(rawFormat);
+    o.frame.read(j);
     o.photoFrame = j.optBoolean("photoFrame", j.optBoolean("photo_frame", false));
     o.lumaMode = j.optString("lumaMode", j.optString("luma_mode", j.optString("luma_adjust_mode", "identity")));
     o.lumaTargetNits = j.optDouble("lumaTargetNits", j.optDouble("luma_target_nits", 1000.0));
@@ -200,7 +204,10 @@ final class Options {
     o.channels = j.optInt("channelsIndex", o.channels);
     o.extraction = j.optInt("extractionIndex", 0);
     if (o.format == 3 || o.format == 4) o.lossless = j.optBoolean("lossless", o.lossless);
-    o.compressed = j.optBoolean("tiff_compressed", true);
+    if (o.format == 2 || o.format == EXR) {
+      o.compressed = j.optBoolean("tiff_compressed", o.compressed);
+      if (o.format == EXR) o.compressed = j.optBoolean("exr_compressed", o.compressed);
+    }
     o.exif = j.optBoolean("rawExif", j.optBoolean("copy_exif", true));
     o.xmp = j.optBoolean("rawXmp", j.optBoolean("copy_xmp", true));
     o.gamut = j.optString("output_gamut", o.gamut);

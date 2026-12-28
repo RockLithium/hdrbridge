@@ -353,6 +353,39 @@ int main() {
       gm_options.effort = 3;
       gm_options.copy_exif = copy_exif;
       gm_options.copy_xmp = copy_xmp;
+      auto jpeg_options = gm_options;
+      jpeg_options.mode = "ultrahdr";
+      const auto jpeg_out = dir / ("gain-meta-" + std::to_string(mask) + ".jpg");
+      const auto jpeg_result = hdrbridge::convert(dir / "oriented.png", jpeg_out, jpeg_options);
+      require(jpeg_result.success && jpeg_result.verification.passed, "Ultra HDR metadata verification");
+      const auto jpeg_info = hdrbridge::inspect(jpeg_out);
+      require(jpeg_info.gain_map_present && jpeg_info.exif_present == copy_exif &&
+              jpeg_info.xmp_present == copy_xmp, "Ultra HDR metadata mask=" + std::to_string(mask));
+      if (copy_xmp) {
+        const auto expected = hdrbridge::decode_preview(jpeg_out, 64).xmp;
+        require(!expected.empty(), "Ultra HDR descriptive XMP reimport");
+        if (mask == 2) {
+          // Prepend a relationship packet before the descriptive APP1, keeping MPF offsets relative.
+          std::ifstream input(jpeg_out, std::ios::binary);
+          std::string bytes((std::istreambuf_iterator<char>(input)), {});
+          constexpr char packet[] = "http://ns.adobe.com/xap/1.0/\0"
+              "<x:xmpmeta xmlns:x='adobe:ns:meta/' xmlns:Container='http://ns.google.com/photos/1.0/container/'/>";
+          std::string app1{"\xff\xe1\0",3};
+          app1.push_back(char(sizeof(packet)+1));
+          app1.append(packet,sizeof(packet)-1);
+          const auto mpf = bytes.find("MPF\0MM",2,6);
+          require(mpf!=std::string::npos && mpf+62<=bytes.size(), "fixture MP index");
+          uint32_t primary=0;
+          for(int i=0;i<4;++i) primary=primary*256+uint8_t(bytes[mpf+58+i]);
+          primary+=uint32_t(app1.size());
+          for(int i=0;i<4;++i) bytes[mpf+58+i]=char(primary>>(24-8*i));
+          bytes.insert(2,app1);
+          const auto multi=dir/"two-xmp.jpg";
+          std::ofstream(multi,std::ios::binary)<<bytes;
+          require(hdrbridge::inspect(multi).gain_map_present &&
+                  hdrbridge::decode_preview(multi,64).xmp==expected,"descriptive XMP after relationship XMP");
+        }
+      }
       const auto gm_out = dir / ("gain-meta-" + std::to_string(mask) + ".jxl");
       const auto gm_result = hdrbridge::convert(dir / "oriented.png", gm_out, gm_options);
       require(gm_result.success && gm_result.verification.passed,

@@ -23,7 +23,7 @@ static std::vector<float> reference(const std::vector<float>& m,int w,int h,doub
     double v=0;
     for(int j=-r;j<=r;++j) for(int i=-r;i<=r;++i)
       if(x+i>=0 && x+i<w && y+j>=0 && y+j<h) v+=m[(y+j)*w+x+i]*k[i+r]*k[j+r];
-    result[y*w+x]=float(v*.4);
+    result[y*w+x]=float(1-std::pow(std::clamp(1-.95*v,0.,1.),2.4));
   }
   return result;
 }
@@ -32,6 +32,8 @@ static void checkShadow(const std::vector<float>& m,int w,int h,float sigma) {
   for(size_t i=0;i<a.size();++i) near(a[i],b[i],1e-6,"shadow differs from direct convolution");
 }
 static void mathTests() {
+  for (int bg : {0, 1, 2})
+    require(frame::ink(1, bg) == 1.f, "Inset SDR captions must stay white on every border");
   std::mt19937 gen(23); std::uniform_real_distribution<float> d(0,1);
   for(int h=1;h<=8;++h) for(int w=1;w<=9;++w) {
     std::vector<float> m(w*h); for(auto& x:m)x=d(gen);

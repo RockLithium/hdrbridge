@@ -1,9 +1,13 @@
 #pragma once
+#include "frame_presets.h"
 
 #include "hdrbridge_core.h"
 #include "finite_float.h"
 #include <format>
+#include <optional>
+#include <memory>
 #include "hdr_preview_tiles.h"
+#include "hdr_rgb_scope.h"
 #include "lucide_icons.h"
 #include "ui_language.h"
 #include "slider_steps.h"
@@ -23,6 +27,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -95,14 +100,6 @@ inline double ep_map_pq(double x, double P, double T, double b) {
 inline float ep_half_to_float(uint16_t bits) {
   return hdrbridge::preview::detail::half_to_float_finite(bits);
 }
-inline std::wstring ep_widen(const std::string& s) {
-  if (s.empty()) return {};
-  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-  std::wstring out(n, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-  return out;
-}
-
 struct FlatSliderState : SliderScale {
   explicit FlatSliderState(SliderScale scale) : SliderScale(scale) {}
   double value = 0.0;
@@ -120,6 +117,7 @@ struct FlatSliderState : SliderScale {
 class EditWorkbench {
  public:
   std::function<void()> on_changed;
+  std::function<void(HWND)> on_frame_menu;
   std::function<void(bool)> on_frame_changed;
   std::function<void()> on_toggle_left;
   std::function<void()> on_toggle_right;
@@ -175,6 +173,8 @@ class EditWorkbench {
     readout_top_ = mk(L"STATIC", L"P99.95 —", SS_RIGHT | SS_CENTERIMAGE | SS_PATHELLIPSIS, 0);
     frame_btn_ = mk(L"BUTTON", HB_UI("Frame"), BS_OWNERDRAW, kIdFrameBtn);
     hist_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdHistBtn);
+    probe_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdProbeBtn);
+    probe_row_ = mk(L"STATIC", L"", SS_OWNERDRAW, kIdProbeRow);
     reset_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdResetBtn);
     toggle_right_btn_ = mk(L"BUTTON", L"", BS_OWNERDRAW, kIdToggleRight);
 
@@ -287,9 +287,12 @@ class EditWorkbench {
     if (gdip_token_) Gdiplus::GdiplusShutdown(gdip_token_);
   }
 
-  void set_fonts(HFONT font, HFONT cjk) {
+  void set_fonts(HFONT font, HFONT cjk, HFONT small_font = nullptr) {
+    plot_font_ = small_font;
+    scope_labels_.clear();
+    hist_dirty_ = true;
     font_ = font;
-    label_font_ = i18n::chinese && cjk ? cjk : font;
+    label_font_ = i18n::label_font(font, cjk);
     for (HWND h : {header_label_, frame_btn_, zoom_combo_, zoom_edit_,
                    lbl_nits_, lbl_mult_, lbl_bias_, lbl_color_}) {
       if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(label_font_), TRUE);
@@ -320,7 +323,7 @@ class EditWorkbench {
     }
     if (root_) InvalidateRect(root_, nullptr, TRUE);
     for (HWND h : {sl_nits_, sl_mult_, sl_bias_, sl_color_, curve_, hist_,
-                   eye_lift_, eye_color_, frame_btn_, hist_btn_, reset_btn_,
+                   eye_lift_, eye_color_, frame_btn_, hist_btn_, probe_btn_, reset_btn_,
                    toggle_left_btn_, toggle_right_btn_, sliders_toggle_btn_}) {
       if (h) InvalidateRect(h, nullptr, TRUE);
     }
@@ -354,8 +357,14 @@ class EditWorkbench {
     frame_logo_dir_ = std::move(logo_dir);
   }
   void set_fullscreen_state(bool fs) {
+    if (fs) cursor_.reset();
+    if (fs == fullscreen_) return;
+    if (zoom_combo_) SendMessageW(zoom_combo_, CB_SHOWDROPDOWN, FALSE, 0);
+    commit_zoom_edit();
     fullscreen_ = fs;
     if (root_) {
+      SetFocus(canvas_);
+      set_fullscreen_bar(false);
       RECT rc{}; GetClientRect(root_, &rc);
       layout(std::max(100, static_cast<int>(rc.right)), std::max(100, static_cast<int>(rc.bottom)));
       resize_swapchain();
@@ -382,14 +391,15 @@ class EditWorkbench {
   void set_image(const hdrbridge::PreviewImage& img,
                  std::vector<hdrbridge::preview::MipLevel> mips = {}) {
     finish_value_edit(false);
+    clear_probe();
     fp32_ = img.linear_fp32;
     img_w_ = img.width;
     img_h_ = img.height;
     reference_nits_ = img.reference_nits;
     sparse_highlights_ = img.peak_p9995_nits == 0.0 && reference_nits_ > 0.0;
     is_sdr_ = img.is_sdr;
-    cap1_ = ep_widen(img.frame_caption1);
-    cap2_ = ep_widen(img.frame_caption2);
+    has_camera_ = img.frame_has_logo || !img.frame_caption1.empty();
+    has_parameters_ = !img.frame_caption2.empty();
     exif_ = img.exif;
     xmp_ = img.xmp;
     overlay_ready_ = false;
@@ -397,12 +407,12 @@ class EditWorkbench {
     hist_dirty_ = true;
     fit_ = true; zoom_ = 1.0f; pan_x_ = pan_y_ = 0.0f;
     auto upload = [&](const auto& pixels) {
-      compute_source_histogram(pixels, img.width, img.height);
+      sample_frame_background(pixels, img.width, img.height);
       upload_texture(pixels, img.width, img.height, mips);
     };
     if (fp32_) upload(img.rgba_fp32);
     else upload(img.rgba_fp16);
-    if (frame_on_) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    if (frame_visible()) { ensure_frame_overlay(); rebuild_frame_bg(); }
     sync_controls();
     sync_zoom_combo();
     if (curve_) InvalidateRect(curve_, nullptr, TRUE);
@@ -410,7 +420,27 @@ class EditWorkbench {
     render();
   }
 
+  bool unpin_probe() {
+    if (!pinned_) return false;
+    pinned_.reset();
+    render();
+    return true;
+  }
+
+  void release_scope() {
+    clear_probe();
+    probe_slots_ = {};
+    marker_srv_.Reset();
+    scope_ = {};
+    scope_buffers_[0] = {};
+    scope_buffers_[1] = {};
+    hist_srv_.Reset();
+    has_hist_ = false;
+    hist_dirty_ = true;
+  }
+
   void clear_image() {
+    clear_probe();
     finish_value_edit(false);
     if (ctx_) {
       ID3D11ShaderResourceView* nulls[5]{};
@@ -430,8 +460,8 @@ class EditWorkbench {
     upload_error_.clear();
     hist_dirty_ = true;
     overlay_ready_ = false; frame_ov_ = {}; exif_.clear(); xmp_.clear();
-    sample_20_.clear(); bg_src_20_.clear(); bg_w_ = bg_h_ = 0;
-    cap1_.clear(); cap2_.clear();
+    scope_.invalidate(); bg_src_20_.clear(); bg_w_ = bg_h_ = 0;
+    has_camera_ = has_parameters_ = false;
     if (hist_) InvalidateRect(hist_, nullptr, TRUE);
     render();
   }
@@ -445,12 +475,22 @@ class EditWorkbench {
     bias_ = std::clamp(bias, 0.005, 0.995);
     color_boost_ = std::clamp(color_boost, 0.0, 1.0);
     frame_on_ = !extracting_ && frame_on;
-    if (frame_on_) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    if (frame_visible()) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    clamp_pan();
+    sync_zoom_combo();
     if (frame_btn_) InvalidateRect(frame_btn_, nullptr, TRUE);
     hist_dirty_ = true;
     sync_controls();
     if (curve_) InvalidateRect(curve_, nullptr, TRUE);
     render();
+  }
+
+  void set_scope_resolution(int resolution) {
+    if (scope_resolution_ == resolution) return;
+    scope_resolution_ = resolution;
+    scope_.invalidate();
+    hist_dirty_ = true;
+    if (img_w_) render();
   }
 
   void set_extraction(bool extract, const std::string& mode, bool frame_on) {
@@ -459,11 +499,28 @@ class EditWorkbench {
     set_params(mode, target_nits_, mult_, bias_, color_boost_, frame_on);
   }
 
+  void frame_options(const hdrbridge::ConversionOptions& o) {
+    if(frame_options_.frame_style==o.frame_style && frame_options_.frame_background==o.frame_background &&
+       frame_options_.frame_camera==o.frame_camera && frame_options_.frame_parameters==o.frame_parameters &&
+       frame_options_.frame_caption1==o.frame_caption1 && frame_options_.frame_caption2==o.frame_caption2) return;
+    const bool surface_changed=frame_options_.frame_background!=o.frame_background;
+    if(surface_changed) bg_cache_valid_=false;
+    const bool was_visible=frame_visible();
+    frame_options_=o;
+    overlay_ready_=false;
+    if (frame_visible()) {
+      ensure_frame_overlay();
+      if (surface_changed || !was_visible) rebuild_frame_bg();
+    }
+    if (was_visible || frame_visible()) { clamp_pan(); sync_zoom_combo(); render(); }
+  }
   void set_frame_preview(bool frame_on) {
     if (extracting_) return;
     if (frame_on_ == frame_on) return;
     frame_on_ = frame_on;
-    if (frame_on_) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    if (frame_visible()) { ensure_frame_overlay(); rebuild_frame_bg(); }
+    clamp_pan();
+    sync_zoom_combo();
     if (frame_btn_) InvalidateRect(frame_btn_, nullptr, TRUE);
     render();
   }
@@ -488,15 +545,15 @@ class EditWorkbench {
     kIdHistBtn = 7101, kIdResetBtn, kIdFrameBtn,
     kIdToggleLeft, kIdToggleRight, kIdToggleSliders,
     kIdZoomCombo, kIdFullscreen,
-    kIdEyeLift, kIdEyeColor, kIdPresetBase = 7120,
-    kTimerRender = 7201,
+    kIdEyeLift, kIdEyeColor, kIdProbeBtn, kIdProbeRow, kIdPresetBase = 7120,
+    kTimerRender = 7201, kTimerFullscreenBar, kTimerProbe,
   };
   struct ShaderCB {
     float map0[4];  // ref_peak, target_nits, bias, color_boost
     float map1[4];  // bypass_lift, frame_on, frame_aspect, img_aspect
     float rect[4];  // u_scale, v_scale, u_off, v_off
     float fbox[4];  // ox_norm, oy_norm, w_norm, h_norm
-    float fprm[4];  // radius_norm, shadow_sigma_norm, has_overlay, 0
+    float fprm[4];  // radius_norm, shadow_sigma_norm, has_overlay, unused
     float hrect[4]; // hist x0, y0, w, h in viewport UV (w <= 0 hides)
     float uv0[4];   // tile0 sub-rect scale.xy, offset.zw
     float uv1[4];   // tile1 sub-rect scale.xy, offset.zw
@@ -512,10 +569,16 @@ class EditWorkbench {
     std::vector<TileTex> textures;
   };
 
+  bool frame_visible() const {
+    return frame_on_ && hdrbridge::frame::visible(frame_options_, has_camera_, has_parameters_);
+  }
+  float frame_ratio() const {
+    return frame_visible() && frame_ov_.width ? frame_ov_.w_norm/frame_ov_.h_norm : 1.f;
+  }
   float fitted_scale(const RECT& rc) const {
     if (!img_w_ || !img_h_ || rc.right <= 0 || rc.bottom <= 0) return 1.0f;
     return std::min(static_cast<float>(rc.right) / img_w_,
-                    static_cast<float>(rc.bottom) / img_h_);
+                    static_cast<float>(rc.bottom) / (img_h_*frame_ratio()));
   }
 
   void place_zoom(int x, int y, int width, int height) {
@@ -531,14 +594,51 @@ class EditWorkbench {
     }
   }
 
+  int fullscreen_bar_height() const { return MulDiv(38, dpi_, 96); }
+
+  void set_fullscreen_bar(bool visible) {
+    fullscreen_bar_ = visible;
+    // Clip only the exposed area. Fit, pan and the swap chain keep the full viewport.
+    if (visible) {
+      RECT rc{};
+      GetClientRect(canvas_, &rc);
+      HRGN region = CreateRectRgn(0, 0, rc.right, rc.bottom - fullscreen_bar_height());
+      if (!SetWindowRgn(canvas_, region, TRUE)) DeleteObject(region);
+      SetTimer(root_, kTimerFullscreenBar, 50, nullptr);
+    } else {
+      KillTimer(root_, kTimerFullscreenBar);
+      SetWindowRgn(canvas_, nullptr, TRUE);
+    }
+    const int show = visible || !fullscreen_ ? SW_SHOWNA : SW_HIDE;
+    ShowWindow(zoom_combo_, show);
+    ShowWindow(fullscreen_btn_, show);
+    InvalidateRect(canvas_, nullptr, FALSE);
+  }
+
+  void update_fullscreen_bar(POINT pt) {
+    if (!fullscreen_ || dragging_) return;
+    RECT bar{};
+    GetClientRect(root_, &bar);
+    bar.top = bar.bottom - fullscreen_bar_height();
+    const bool inside = PtInRect(&bar, pt);
+    if (inside == fullscreen_bar_) return;
+    if (!inside) {
+      if (GetCapture() || zoom_edit_dirty_ || SendMessageW(zoom_combo_, CB_GETDROPPEDSTATE, 0, 0)) return;
+      HWND focus = GetFocus();
+      if (focus == zoom_edit_ || focus == zoom_combo_ || focus == fullscreen_btn_) SetFocus(canvas_);
+    }
+    set_fullscreen_bar(inside);
+  }
+
   void layout(int w, int h) {
     if (fullscreen_ || sliders_collapsed_) finish_value_edit(true);
     const int d = dpi_;
     const int btn_s = MulDiv(26, d, 96);
     const int bar_h = MulDiv(30, d, 96);
+    ShowWindow(probe_row_, show_probe_ && !fullscreen_ ? SW_SHOW : SW_HIDE);
     if (fullscreen_) {
       for (HWND ctl : {toggle_left_btn_, header_label_, readout_top_, frame_btn_,
-                       hist_btn_, reset_btn_, toggle_right_btn_, sliders_toggle_btn_, hist_,
+                       hist_btn_, probe_btn_, reset_btn_, toggle_right_btn_, sliders_toggle_btn_, hist_,
                        curve_, lbl_nits_, sl_nits_, readout_nits_, eye_lift_,
                        lbl_mult_, sl_mult_, readout_mult_,
                        lbl_bias_, sl_bias_, readout_bias_,
@@ -546,20 +646,22 @@ class EditWorkbench {
                        lbl_color_, sl_color_, readout_color_, eye_color_}) {
         if (ctl) ShowWindow(ctl, SW_HIDE);
       }
-      const int ch = std::max(80, h - bar_h - MulDiv(8, d, 96));
-      MoveWindow(canvas_, 0, 0, w, ch, TRUE);
-      const int by = ch + MulDiv(4, d, 96);
+      MoveWindow(canvas_, 0, 0, w, h, TRUE);
+      const int by = h - fullscreen_bar_height() + MulDiv(4, d, 96);
       const int pad = MulDiv(10, d, 96);
       MoveWindow(fullscreen_btn_, w - btn_s - pad, by, btn_s, btn_s, TRUE);
       place_zoom(w - btn_s - pad - MulDiv(122, d, 96), by, MulDiv(116, d, 96), btn_s);
+      if (fullscreen_bar_) set_fullscreen_bar(true);
       return;
     }
     for (HWND ctl : {toggle_left_btn_, header_label_, readout_top_, frame_btn_,
-                     hist_btn_, reset_btn_, toggle_right_btn_, sliders_toggle_btn_}) {
+                     hist_btn_, probe_btn_, reset_btn_, toggle_right_btn_, sliders_toggle_btn_}) {
       if (ctl) ShowWindow(ctl, SW_SHOW);
     }
-    const int hdr_h = MulDiv(28, d, 96);
-    const int frame_w = MulDiv(54, d, 96);
+    const int row = show_probe_ ? btn_s : 0;
+    const int hdr_h = MulDiv(28, d, 96) + row;
+    if (row) MoveWindow(probe_row_, 0, hdr_h - row, w, row, TRUE);
+    const int frame_w = MulDiv(76, d, 96);
     const int row_h = MulDiv(26, d, 96);
     const int row_gap = MulDiv(4, d, 96);
     const int panel_h = sliders_collapsed_ ? 0 : (row_h * 5 + row_gap * 4 + MulDiv(10, d, 96));
@@ -567,14 +669,16 @@ class EditWorkbench {
 
     MoveWindow(toggle_left_btn_, 0, 0, btn_s, btn_s, TRUE);
     constexpr int title_height = 26;
+    constexpr int title_width = 76;
     MoveWindow(header_label_, btn_s + MulDiv(6, d, 96), (btn_s - title_height) / 2,
-               MulDiv(68, d, 96), title_height, TRUE);
+               MulDiv(title_width, d, 96), title_height, TRUE);
     MoveWindow(toggle_right_btn_, w - btn_s, 0, btn_s, btn_s, TRUE);
     MoveWindow(reset_btn_, w - btn_s * 2 - MulDiv(4, d, 96), 0, btn_s, btn_s, TRUE);
-    MoveWindow(hist_btn_, w - btn_s * 3 - MulDiv(8, d, 96), 0, btn_s, btn_s, TRUE);
-    MoveWindow(frame_btn_, w - btn_s * 3 - frame_w - MulDiv(12, d, 96), 0, frame_w, btn_s, TRUE);
-    MoveWindow(readout_top_, btn_s + MulDiv(74, d, 96), 0,
-               std::max(20, w - btn_s * 4 - frame_w - MulDiv(92, d, 96)), btn_s, TRUE);
+    MoveWindow(probe_btn_, w - btn_s * 3 - MulDiv(8, d, 96), 0, btn_s, btn_s, TRUE);
+    MoveWindow(hist_btn_, w - btn_s * 4 - MulDiv(12, d, 96), 0, btn_s, btn_s, TRUE);
+    MoveWindow(frame_btn_, w - btn_s * 4 - frame_w - MulDiv(16, d, 96), 0, frame_w, btn_s, TRUE);
+    MoveWindow(readout_top_, btn_s + MulDiv(title_width + 6, d, 96), 0,
+               std::max(20, w - btn_s * 5 - frame_w - MulDiv(title_width + 28, d, 96)), btn_s, TRUE);
 
     MoveWindow(canvas_, 0, hdr_h, w, canvas_h, TRUE);
     // Keep child hist_ HWND hidden; histogram is composited directly in D3D11.
@@ -603,7 +707,7 @@ class EditWorkbench {
                  panel_h - MulDiv(6, d, 96), TRUE);
 
       const int gap = MulDiv(4, d, 96);
-      const int lbl_w = MulDiv(94, d, 96);
+      const int lbl_w = MulDiv(98, d, 96);
       const int eye_w = MulDiv(28, d, 96);
       const int val_w = MulDiv(64, d, 96);
       const int eye_x = left_w - eye_w;
@@ -692,7 +796,9 @@ class EditWorkbench {
       SendMessageW(readout_top_, WM_SETFONT, reinterpret_cast<WPARAM>(top_font), TRUE);
     set_text_if_changed(readout_top_, !img_w_ ? L"" : extracting_
         ? i18n::render(HB_UI("Extract Gain Map")).c_str() : summary.c_str());
-    std::wstring nt = target + L" nit";
+    std::wstring nt = target;
+    if (target.find_first_of(L"eE") == std::wstring::npos &&
+        (target.size() < 6 || target.find(L'.') != std::wstring::npos)) nt += L" nit";
     if (tgt > st_nits_.max_v) nt += L"↑";
     set_text_if_changed(readout_nits_, nt.c_str());
     const auto multiplier = ratio + (m > st_mult_.max_v ? L"×↑" : L"×");
@@ -715,7 +821,7 @@ class EditWorkbench {
     render_dirty_ = false;
     if (frame_bg_dirty_) {
       frame_bg_dirty_ = false;
-      if (frame_on_) rebuild_frame_bg();
+      if (frame_visible()) rebuild_frame_bg();
     }
     if (curve_) InvalidateRect(curve_, nullptr, FALSE);
     last_render_ms_ = GetTickCount64();
@@ -726,7 +832,7 @@ class EditWorkbench {
     if (on_changed) on_changed();
     hist_dirty_ = true;
     render_dirty_ = true;
-    if (frame_on_) frame_bg_dirty_ = true;
+    if (frame_visible()) frame_bg_dirty_ = true;
     if (!any_slider_dragging()) {
       flush_notify(true);
       return;
@@ -776,7 +882,7 @@ class EditWorkbench {
         float2 p[3] = { float2(-1,-1), float2(-1,3), float2(3,-1) };
         VSOut o; o.pos = float4(p[id],0,1); o.uv = float2((p[id].x+1)*0.5, 1-(p[id].y+1)*0.5); return o;
       })";
-    static constexpr char kPS[] = R"(
+    static constexpr char kColor[] = R"(
       Texture2D tex0 : register(t0);
       Texture2D tex_bg : register(t1);
       Texture2D tex_cap : register(t2);
@@ -829,17 +935,15 @@ class EditWorkbench {
                       dot(lms,float3(-0.79132956,1.98360045,-0.19227090)),
                       dot(lms,float3(-0.02594990,-0.09891371,1.12486361)));
       }
-      float3 map_sc(float3 sampleRGB) {
-        float3 sc = lod.w > 0.5 ? clamp(to709(sampleRGB) * 1.6, -65504.0, 65504.0) : sampleRGB;
-        // Wide-gamut colors can have negative scRGB components.
-        if (map1.x > 0.5) return sc;
+      float3 input20(float3 sampleRGB) {
+        return lod.w > 0.5 ? clamp(sampleRGB * 128.0, -3.4028234e38, 3.4028234e38)
+                           : max(to20(sampleRGB) * 80.0, 0.0);
+      }
+      float3 adjust20(float3 c20) {
         float p_n = map0.x, t_n = map0.y;
         float bias = clamp(map0.z, 0.005, 0.995), boost = max(map0.w, 0.0);
-        if (p_n <= 0.0 || t_n == p_n) return sc;
-        float3 c20 = lod.w > 0.5 ? clamp(sampleRGB * 128.0, -3.4028234e38, 3.4028234e38) : to20(sc) * 80.0;
-        if (lod.w < 0.5) c20 = max(c20, 0.0);
         float y = dot(c20, float3(0.2627, 0.6780, 0.0593));
-        if (y <= 0.0) return lod.w > 0.5 ? sc : float3(0,0,0);
+        if (y <= 0.0) return lod.w > 0.5 ? c20 : float3(0,0,0);
         float y_out = y, dp = 0.0;
         {
           float P = nits_to_pq(p_n), T = nits_to_pq(t_n), x = nits_to_pq(y), y_pq = x;
@@ -863,8 +967,15 @@ class EditWorkbench {
           float ey = dot(er, weights);
           if (ey > 0.0) m = min(er * (dot(m, weights) / ey), 10000.0);
         }
-        if (lod.w < 0.5) return to709(m) / 80.0;
-        float3 rgb = original + (m - bounded);
+        return lod.w < 0.5 ? m : original + (m - bounded);
+      }
+    )";
+    static const std::string kPS = std::string(kColor) + R"(
+      float3 map_sc(float3 sampleRGB) {
+        float3 sc = lod.w > 0.5 ? clamp(to709(sampleRGB) * 1.6, -65504.0, 65504.0) : sampleRGB;
+        if (map1.x > 0.5 || map0.x <= 0.0 || map0.y == map0.x) return sc;
+        float3 rgb = adjust20(input20(sampleRGB));
+        if (lod.w < 0.5) return to709(rgb) / 80.0;
         float3 display = any(abs(rgb) > 1e38) ? to709(rgb / 80.0) : to709(rgb) / 80.0;
         return clamp(display, -65504.0, 65504.0);
       }
@@ -924,7 +1035,7 @@ class EditWorkbench {
             float2 half_sz = float2(0.5, 0.5) * metric;
             float rad = max(fprm.x / max(fbox.w, 0.01), 0.001);
             float d = rounded_sdf((puv - float2(0.5, 0.5)) * metric, half_sz, rad);
-            float mask = 1.0 - smoothstep(-0.0018, 0.0018, d);
+            float mask = fprm.x==0 ? 1.0 : 1.0 - smoothstep(-0.0018, 0.0018, d);
             return float4(mapped, mask * a);
           }
           // Lift straight RGB before compositing over black.
@@ -932,13 +1043,13 @@ class EditWorkbench {
         }
         float2 uv = inp.uv * rect.xy + rect.zw;
         if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)
-          return composite_hist(inp.uv, float3(0.015, 0.016, 0.018));
+          return composite_hist(inp.uv, float3(0, 0, 0));
         if (map1.y < 0.5) {
           float4 s = tex0.Sample(smp0, uv);
           return composite_hist(inp.uv, s.a > 0.0 ? map_sc(s.rgb / s.a) * saturate(s.a) : float3(0,0,0));
         }
         // Draw the background and shadow before the tiled photo and captions.
-        float3 bg = tex_bg.Sample(smp0, uv).rgb;
+        float3 bg = tex_bg.Sample(smp0, float2(uv.x,fprm.x==0 ? (uv.y-(uv.y>=fbox.w ? 1-fbox.w : 0))/fbox.w : uv.y)).rgb;
         float2 bmin = fbox.xy;
         float2 bmax = fbox.xy + fbox.zw;
         float fa = max(map1.z, 0.1);
@@ -948,15 +1059,102 @@ class EditWorkbench {
         float rad = max(fprm.x, 0.001);
         float sig = max(fprm.y, 0.002);
         float d = rounded_sdf(p, half_sz, rad);
-        float shadow = 0.40 * exp(-max(d, 0.0) * max(d, 0.0) / (2.0 * sig * sig));
-        bg *= (1.0 - shadow);
+        float dist=max(d,0.0)/sig;
+        if(fprm.y>0) bg*=pow(saturate(1-0.5*fprm.w*exp(-dist*(0.8+0.35*dist))),2.4);
         return float4(clamp(bg, -65504.0, 65504.0), 1.0);
       })";
     Microsoft::WRL::ComPtr<ID3DBlob> vsb, psb, eb;
     if (FAILED(D3DCompile(kVS, std::strlen(kVS), "vs", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsb, &eb))) return;
-    if (FAILED(D3DCompile(kPS, std::strlen(kPS), "ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psb, &eb))) return;
+    if (FAILED(D3DCompile(kPS.data(), kPS.size(), "ps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psb, &eb))) return;
     dev_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &vs_);
     dev_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &ps_);
+    static const std::string kScope = std::string(kColor) + R"(
+      RWBuffer<uint> bins : register(u0);
+      float4 readPixel(uint2 pos) {
+        float4 s = tex0.Load(int3(pos, 0));
+        float a = saturate(s.a);
+        float3 rgb = input20(a > 0.0 ? s.rgb / a : float3(0,0,0));
+        if (map0.x > 0.0 && map0.x != map0.y) rgb = adjust20(rgb);
+        return float4(rgb, a);
+      }
+      [numthreads(1,1,1)]
+      void probe() {
+        uint4 v = asuint(readPixel(uint2(rect.xy)));
+        bins[0] = v.x; bins[1] = v.y; bins[2] = v.z; bins[3] = v.w;
+      }
+      uint scopeMix(uint col, uint row) {
+        uint h = col * 0x9E3779B9u + row * 0x85EBCA6Bu;
+        h ^= h >> 16;
+        h *= 0x7FEB352Du;
+        h ^= h >> 15;
+        h *= 0x846CA68Bu;
+        return h ^ (h >> 16);
+      }
+      // Keep in sync with ScopeAxis::pixel.
+      uint scopePixel(uint i, uint n, uint m, uint fraction, uint seed) {
+        uint stride = n / m, rem = n % m;
+        if (rem == 0u) return i * stride + ((fraction * stride) >> 16);
+        uint span = n - m;
+        uint drop = (seed >> 16) % (min(span, 0xffffffffu / m) + 1u);
+        uint limit = min(drop, span - drop);
+        uint f = seed & 65535u;
+        uint phase = f * (n >> 16) + ((f * (n & 65535u)) >> 16);
+        uint offset = (phase + n - i * drop % n + ((fraction * (limit + 1u)) >> 16)) % n;
+        return i * stride + (i * rem + offset) / m;
+      }
+      #ifdef HISTOGRAM
+      groupshared uint localBins[768];
+      #endif
+      void accumulatePixel(uint2 id) {
+        if (any(id.xy >= uint2(rect.xy))) return;
+        uint2 sampleId = id.xy + uint2(rect.zw);
+        uint2 sourceSize = uint2(fbox.xy), sampleSize = uint2(fbox.zw);
+        uint4 bounds = uint4(hrect);
+        uint2 pos = sampleId;
+        if (any(sourceSize != sampleSize)) {
+          uint h = scopeMix(sampleId.x, sampleId.y);
+          pos.x = scopePixel(sampleId.x, sourceSize.x, sampleSize.x, h & 65535u, scopeMix(sampleId.y, 726u));
+          pos.y = scopePixel(sampleId.y, sourceSize.y, sampleSize.y, h >> 16, scopeMix(pos.x, 1726u));
+        }
+        if (any(pos < bounds.xy) || any(pos >= bounds.zw)) return;
+        float4 value = readPixel(pos - uint2(fprm.xy));
+        float3 rgb = value.rgb;
+        float a = value.a;
+        uint col = (pos.x * 1024u) / sourceSize.x;
+        [unroll] for (uint c = 0; c < 3; ++c) {
+          uint code = uint(saturate(nits_to_pq(rgb[c] * a)) * 1020.0);
+          if (code == 1020u) code = 1023u;
+          #ifdef HISTOGRAM
+          InterlockedAdd(localBins[c * 256u + code / 4u], 1u);
+          #else
+          InterlockedAdd(bins[(c * 1024u + code) * 1024u + col], 1u);
+          #endif
+        }
+      }
+      [numthreads(16,8,1)]
+      void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+        #ifdef HISTOGRAM
+        for (uint i = lane; i < 768u; i += 128u) localBins[i] = 0;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = 0; i < 8u; ++i) accumulatePixel(uint2((id.x / 16u) * 128u + id.x % 16u + i * 16u, id.y));
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = lane; i < 768u; i += 128u)
+          if (localBins[i]) InterlockedAdd(bins[i], localBins[i]);
+        #else
+        accumulatePixel(id.xy);
+        #endif
+      })";
+    const D3D_SHADER_MACRO histDefines[] = {{"HISTOGRAM", "1"}, {nullptr, nullptr}};
+    for (bool wave : {false, true}) {
+      Microsoft::WRL::ComPtr<ID3DBlob> cs;
+      if (SUCCEEDED(D3DCompile(kScope.data(), kScope.size(), "scope", wave ? nullptr : histDefines,
+                               nullptr, "main", "cs_5_0", 0, 0, &cs, &eb)))
+        dev_->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &scope_cs_[wave]);
+    }
+    Microsoft::WRL::ComPtr<ID3DBlob> probe;
+    if (SUCCEEDED(D3DCompile(kScope.data(), kScope.size(), "probe", nullptr, nullptr, "probe",
+                             "cs_5_0", 0, 0, &probe, &eb)))
+      dev_->CreateComputeShader(probe->GetBufferPointer(), probe->GetBufferSize(), nullptr, &probe_cs_);
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
@@ -1004,8 +1202,23 @@ class EditWorkbench {
         const T* ptr = rgba.data() + (static_cast<size_t>(y.sample_offset) * w + x.sample_offset) * 4u;
         D3D11_SUBRESOURCE_DATA init{ptr, UINT(w * 4u * sizeof(T)), 0};
         Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
-        if (FAILED(dev_->CreateTexture2D(&td, &init, &tex)) ||
-            FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &tt.srv))) {
+        // Some drivers truncate source row pitches above the maximum texture width.
+        // Repack wide, horizontally tiled uploads in bounded strips.
+        if (init.SysMemPitch >= 256u * 1024u && td.Width < w) {
+          td.Usage = D3D11_USAGE_DEFAULT;
+          if (FAILED(dev_->CreateTexture2D(&td, nullptr, &tex))) return false;
+          const UINT pitch = td.Width * 4u * sizeof(T);
+          const UINT rows = std::min(td.Height, std::max(1u, (4u << 20) / pitch));
+          std::vector<T> strip(size_t(rows) * td.Width * 4);
+          for (UINT top = 0; top < td.Height; top += rows) {
+            const UINT n = std::min(td.Height - top, rows);
+            for (UINT row = 0; row < n; ++row)
+              std::memcpy(strip.data() + size_t(row) * td.Width * 4, ptr + size_t(top + row) * w * 4, pitch);
+            D3D11_BOX box{0, top, 0, td.Width, top + n, 1};
+            ctx_->UpdateSubresource(tex.Get(), 0, &box, strip.data(), pitch, 0);
+          }
+        } else if (FAILED(dev_->CreateTexture2D(&td, &init, &tex))) return false;
+        if (FAILED(dev_->CreateShaderResourceView(tex.Get(), nullptr, &tt.srv))) {
           return false;
         }
         out.textures.push_back(std::move(tt));
@@ -1051,27 +1264,106 @@ class EditWorkbench {
     // Full native resolution (capped only so padded frame stays within D3D11 16384 limit).
     const uint32_t max_src = std::min<uint32_t>(std::max(img_w_, img_h_), 13000u);
     frame_ov_ = hdrbridge::render_preview_frame_overlay(
-        img_w_, img_h_, exif_, xmp_, frame_font_path_, frame_logo_dir_, max_src);
+        img_w_, img_h_, exif_, xmp_, frame_font_path_, frame_logo_dir_, max_src, frame_options_);
     if (!frame_ov_.width || !frame_ov_.height || frame_ov_.text_alpha.empty()) return;
     D3D11_TEXTURE2D_DESC td{};
-    td.Width = frame_ov_.width; td.Height = frame_ov_.height;
+    td.Width = frame_ov_.width; td.Height = UINT(frame_ov_.text_alpha.size()/(2*frame_ov_.width));
+    cap_scale_=float(frame_ov_.height)/td.Height;
     td.MipLevels = 0; td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8_UNORM; td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R8G8_UNORM; td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     if (SUCCEEDED(dev_->CreateTexture2D(&td, nullptr, &tex))) {
-      ctx_->UpdateSubresource(tex.Get(), 0, nullptr, frame_ov_.text_alpha.data(), frame_ov_.width, 0);
+      ctx_->UpdateSubresource(tex.Get(), 0, nullptr, frame_ov_.text_alpha.data(), 2*frame_ov_.width, 0);
       D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
-      srvd.Format = DXGI_FORMAT_R8_UNORM;
+      srvd.Format = DXGI_FORMAT_R8G8_UNORM;
       srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
       srvd.Texture2D.MipLevels = static_cast<UINT>(-1);
       srvd.Texture2D.MostDetailedMip = 0;
       if (SUCCEEDED(dev_->CreateShaderResourceView(tex.Get(), &srvd, &cap_srv_))) {
         ctx_->GenerateMips(cap_srv_.Get());
+        std::vector<uint8_t>().swap(frame_ov_.text_alpha);
       }
     }
+  }
+
+  struct ScopeBuffers {
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer, read;
+  } scope_buffers_[2];
+  bool ensure_buffers(ScopeBuffers& buffers, UINT elements) {
+    if (!buffers.uav) {
+      D3D11_BUFFER_DESC desc{};
+      desc.ByteWidth = elements * sizeof(uint32_t);
+      desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+      view.Format = DXGI_FORMAT_R32_UINT;
+      view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+      view.Buffer.NumElements = elements;
+      if (FAILED(dev_->CreateBuffer(&desc, nullptr, buffers.buffer.ReleaseAndGetAddressOf()))) return false;
+      desc.BindFlags = 0;
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(dev_->CreateBuffer(&desc, nullptr, buffers.read.ReleaseAndGetAddressOf())) ||
+          FAILED(dev_->CreateUnorderedAccessView(buffers.buffer.Get(), &view, &buffers.uav))) return false;
+    }
+    return true;
+  }
+
+  std::array<float, 4> adjustment_key() const {
+    const float ref = finite_float(ref_peak());
+    return {ref, bypass_lift_ || mode_ == "identity" ? ref : finite_float(eff_target()),
+            float(bias_), bypass_color_ ? 0.f : float(color_boost_)};
+  }
+
+  bool update_scope() {
+    using Scope = hdrbridge::preview::RgbScope;
+    auto& buffers = scope_buffers_[waveform_];
+    if (!scope_cs_[waveform_] || levels_.empty() || !cb_) return false;
+    const auto key = adjustment_key();
+    if (scope_.matches(key, scope_resolution_, waveform_)) return true;
+    if (!ensure_buffers(buffers, waveform_ ? Scope::count : Scope::bins)) return false;
+    const UINT zeros[4]{};
+    ctx_->ClearUnorderedAccessViewUint(buffers.uav.Get(), zeros);
+    ctx_->CSSetShader(scope_cs_[waveform_].Get(), nullptr, 0);
+    ctx_->CSSetUnorderedAccessViews(0, 1, buffers.uav.GetAddressOf(), nullptr);
+    ctx_->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const auto grid = hdrbridge::preview::ScopeGrid::make(img_w_, img_h_, scope_resolution_);
+    bool ok = true;
+    for (const auto& tex : levels_.front().textures) {
+      const auto& [x,y] = tex.tile;
+      const unsigned sx = grid.x.first(x.offset), sy = grid.y.first(y.offset);
+      const unsigned nx = grid.x.end(x.offset + x.length) - sx, ny = grid.y.end(y.offset + y.length) - sy;
+      if (!nx || !ny) continue;
+      if (FAILED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) { ok = false; break; }
+      auto* cb = static_cast<ShaderCB*>(mapped.pData);
+      std::copy(key.begin(), key.end(), cb->map0);
+      cb->rect[0] = float(nx); cb->rect[1] = float(ny);
+      cb->rect[2] = float(sx); cb->rect[3] = float(sy);
+      cb->fbox[0] = float(grid.x.length); cb->fbox[1] = float(grid.y.length);
+      cb->fbox[2] = float(grid.x.size); cb->fbox[3] = float(grid.y.size);
+      cb->fprm[0] = float(x.sample_offset); cb->fprm[1] = float(y.sample_offset);
+      cb->hrect[0] = float(x.offset); cb->hrect[1] = float(y.offset);
+      cb->hrect[2] = float(x.offset + x.length); cb->hrect[3] = float(y.offset + y.length);
+      cb->lod[3] = fp32_ ? 1.f : 0.f;
+      ctx_->Unmap(cb_.Get(), 0);
+      ctx_->CSSetShaderResources(0, 1, tex.srv.GetAddressOf());
+      const unsigned groupWidth = waveform_ ? 16 : 128;
+      ctx_->Dispatch((nx + groupWidth - 1) / groupWidth, (ny + 7) / 8, 1);
+    }
+    ID3D11ShaderResourceView* noSrv = nullptr;
+    ID3D11UnorderedAccessView* noUav = nullptr;
+    ctx_->CSSetShaderResources(0, 1, &noSrv);
+    ctx_->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+    if (!ok) return false;
+    ctx_->CopyResource(buffers.read.Get(), buffers.buffer.Get());
+    if (FAILED(ctx_->Map(buffers.read.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    scope_.update(static_cast<const uint32_t*>(mapped.pData), grid.x.size * grid.y.size, key, scope_resolution_, waveform_);
+    ctx_->Unmap(buffers.read.Get(), 0);
+    return true;
   }
 
   void ensure_hist_texture() {
@@ -1079,15 +1371,24 @@ class EditWorkbench {
     if (!hist_dirty_ && hist_srv_) return;
     hist_dirty_ = false;
     hist_srv_.Reset();
+    has_hist_ = update_scope();
+    if (!has_hist_) return;
     const int hw = std::max(64, MulDiv(236, dpi_, 96));
-    const int hh = std::max(40, MulDiv(128, dpi_, 96));
+    const int hh = std::max(40, MulDiv(140, dpi_, 96));
     std::vector<uint32_t> px(static_cast<size_t>(hw) * hh, 0);
-    Gdiplus::Bitmap bmp(hw, hh, hw * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(px.data()));
     {
+      Gdiplus::Bitmap bmp(hw, hh, hw * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(px.data()));
       Gdiplus::Graphics g(&bmp);
       RECT rc{0, 0, hw, hh};
       draw_histogram_gp(g, rc);
     }
+    apply_scope_labels(px, hw, hh);
+    hist_srv_ = overlay_texture(px, hw, hh);
+    hist_w_ = hw; hist_h_ = hh;
+  }
+
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> overlay_texture(std::vector<uint32_t>& px, int hw, int hh) {
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
     // GDI+ ARGB (BGRA bytes) -> DXGI_FORMAT_R8G8B8A8_UNORM (RGBA bytes)
     for (auto& v : px) {
       const uint32_t a = (v >> 24) & 0xFF, r = (v >> 16) & 0xFF, gr = (v >> 8) & 0xFF, b = v & 0xFF;
@@ -1100,9 +1401,9 @@ class EditWorkbench {
     D3D11_SUBRESOURCE_DATA init{px.data(), static_cast<UINT>(hw * 4), 0};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     if (SUCCEEDED(dev_->CreateTexture2D(&td, &init, &tex))) {
-      dev_->CreateShaderResourceView(tex.Get(), nullptr, &hist_srv_);
+      dev_->CreateShaderResourceView(tex.Get(), nullptr, &view);
     }
-    hist_w_ = hw; hist_h_ = hh;
+    return view;
   }
 
   void draw_preview_error(const wchar_t* message) {
@@ -1112,11 +1413,235 @@ class EditWorkbench {
       FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
       SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, RGB(230, 120, 120));
-      HGDIOBJ old = font_ ? SelectObject(dc, font_) : nullptr;
+      HGDIOBJ old = label_font_ ? SelectObject(dc, label_font_) : nullptr;
       DrawTextW(dc, message, -1, &rc, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
       if (old) SelectObject(dc, old);
       ReleaseDC(canvas_, dc);
     }
+  }
+
+  struct Probe {
+    unsigned x, y;
+    std::array<float, 4> adjustment;
+    bool operator==(const Probe&) const = default;
+  };
+  std::optional<POINT> cursor_, pinned_;
+  struct ProbeSlot {
+    ScopeBuffers buffers;
+    std::optional<Probe> pending;
+  };
+  std::array<ProbeSlot, 2> probe_slots_;
+  unsigned latest_slot_ = 0;
+  bool probe_timer_ = false;
+  std::chrono::steady_clock::time_point last_probe_{};
+  std::optional<Probe> shown_probe_;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> probe_cs_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> marker_srv_;
+  int marker_size_ = 0;
+  std::optional<std::array<float,4>> reading_;
+  struct PhotoRect { float x, y, w, h, radius; } photo_{};
+
+  void set_probe_timer(bool active) {
+    if (active == probe_timer_ || !canvas_) return;
+    if (active) probe_timer_ = SetTimer(canvas_, kTimerProbe, USER_TIMER_MINIMUM, nullptr) != 0;
+    else {
+      KillTimer(canvas_, kTimerProbe);
+      probe_timer_ = false;
+    }
+  }
+
+  void stop_probe_reads() {
+    set_probe_timer(false);
+    for (auto& slot : probe_slots_) slot.pending.reset();
+  }
+
+  void clear_probe() {
+    stop_probe_reads();
+    cursor_.reset();
+    pinned_.reset();
+    last_probe_ = {};
+    shown_probe_.reset();
+    set_reading({});
+  }
+
+  RECT scope_box() const {
+    if (!show_hist_ || !hist_srv_) return {};
+    RECT rc{}; GetClientRect(canvas_, &rc);
+    const int pad = MulDiv(10, dpi_, 96);
+    const LONG left = std::max(0L, rc.right - hist_w_ - pad);
+    return {left, pad, left + hist_w_, pad + hist_h_};
+  }
+
+  bool inside_photo(float u, float v) const {
+    if (u < 0 || v < 0 || u >= 1 || v >= 1) return false;
+    if (photo_.radius <= 0) return true;
+    const float x = std::max(0.f, photo_.radius - std::min(u, 1-u) * std::max(.1f, float(img_w_)/img_h_));
+    const float y = std::max(0.f, photo_.radius - std::min(v, 1-v));
+    return x*x + y*y <= photo_.radius * photo_.radius;
+  }
+
+  std::optional<POINT> image_pixel(POINT pt) const {
+    if (photo_.w <= 0 || photo_.h <= 0 || !img_w_ || !img_h_) return {};
+    const float u = (pt.x + .5f - photo_.x) / photo_.w;
+    const float v = (pt.y + .5f - photo_.y) / photo_.h;
+    if (!inside_photo(u, v)) return {};
+    return POINT{LONG(u * img_w_), LONG(v * img_h_)};
+  }
+
+  std::optional<Probe> current_probe() const {
+    if (!show_probe_ || fullscreen_ || levels_.empty() || !probe_cs_) return {};
+    auto pos = pinned_;
+    if (pos && !inside_photo((pos->x + .5f) / img_w_, (pos->y + .5f) / img_h_)) return {};
+    if (!pos && cursor_) pos = image_pixel(*cursor_);
+    if (!pos) return {};
+    return Probe{unsigned(pos->x), unsigned(pos->y), adjustment_key()};
+  }
+
+  void set_reading(std::optional<std::array<float,4>> value) {
+    if (reading_ == value) return;
+    reading_ = value;
+    if (probe_row_) InvalidateRect(probe_row_, nullptr, FALSE);
+  }
+
+  void draw_probe(HDC dc, RECT rc) const {
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bitmap = mem ? CreateCompatibleBitmap(dc, rc.right, rc.bottom) : nullptr;
+    HGDIOBJ old = bitmap ? SelectObject(mem, bitmap) : nullptr;
+    if (old) {
+      paint_probe(mem, rc);
+      BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+      SelectObject(mem, old);
+    } else paint_probe(dc, rc);
+    if (bitmap) DeleteObject(bitmap);
+    if (mem) DeleteDC(mem);
+  }
+
+  void paint_probe(HDC dc, RECT rc) const {
+    const int saved = SaveDC(dc);
+    SetDCBrushColor(dc, RGB(20,20,20));
+    FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (reading_) {
+      const auto& [r,g,b,a] = *reading_;
+      const double values[]{r,g,b,.2627*r+.6780*g+.0593*b,a};
+      const COLORREF colors[]{RGB(255,133,133),RGB(128,229,162),RGB(130,186,255),
+                              RGB(237,242,250),RGB(196,204,216)};
+      SelectObject(dc, font_);
+      SetBkMode(dc, TRANSPARENT);
+      const int count = a < 1 ? 5 : 4;
+      std::wstring fields[5];
+      int widths[5]{}, total = 0;
+      for (int i = 0; i < count; ++i) {
+        double v = values[i], m = std::abs(v);
+        auto number = m >= 1e6 || (m > 0 && m < .001) ? std::format(L"{:.2e}", v)
+            : std::format(L"{:.{}f}", v, m < 1 ? 3 : m < 100 ? 2 : m < 10000 ? 1 : 0);
+        fields[i] = std::format(L"{} {}{}", L"RGBYA"[i], number, i == 3 ? L" nit" : L"");
+        SIZE size{};
+        GetTextExtentPoint32W(dc, fields[i].c_str(), int(fields[i].size()), &size);
+        widths[i] = std::max(MulDiv(i == 3 ? 90 : 72, dpi_, 96), int(size.cx) + MulDiv(6, dpi_, 96));
+        total += widths[i];
+      }
+      if (total > rc.right && plot_font_) {
+        SelectObject(dc, plot_font_);
+        total = 0;
+        for (int i = 0; i < count; ++i) {
+          SIZE size{};
+          GetTextExtentPoint32W(dc, fields[i].c_str(), int(fields[i].size()), &size);
+          widths[i] = int(size.cx) + MulDiv(4, dpi_, 96);
+          total += widths[i];
+        }
+      }
+      rc.left = (rc.right - total)/2;
+      for (int i = 0; i < count; ++i) {
+        rc.right = rc.left + widths[i];
+        SetTextColor(dc, colors[i]);
+        DrawTextW(dc, fields[i].c_str(), -1, &rc, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        rc.left = rc.right;
+      }
+    }
+    RestoreDC(dc, saved);
+  }
+
+  void request_probe(bool presenting = false) {
+    const auto next = current_probe();
+    if (!next) {
+      stop_probe_reads();
+      shown_probe_.reset();
+      if ((cursor_ || pinned_) && img_w_ && show_probe_ && !fullscreen_) set_reading(std::array<float,4>{0,0,0,1});
+      else set_reading({});
+      return;
+    }
+    // Read the newest available result without waiting for either GPU copy.
+    for (unsigned index : {latest_slot_, latest_slot_ ^ 1u}) {
+      auto& slot = probe_slots_[index];
+      if (!slot.pending) continue;
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      HRESULT hr = ctx_->Map(slot.buffers.read.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+      if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
+      const Probe done = *slot.pending;
+      slot.pending.reset();
+      if (FAILED(hr)) {
+        stop_probe_reads();
+        return;
+      }
+      std::array<float,4> rgba;
+      std::memcpy(rgba.data(), mapped.pData, sizeof(rgba));
+      ctx_->Unmap(slot.buffers.read.Get(), 0);
+      if (index == latest_slot_) probe_slots_[index ^ 1u].pending.reset();
+      if (!pinned_ || (next->x == done.x && next->y == done.y)) {
+        set_reading(rgba);
+        shown_probe_ = done;
+      }
+      break;
+    }
+    if (shown_probe_ == next) {
+      stop_probe_reads();
+      return;
+    }
+    if (probe_slots_[latest_slot_].pending == next) return;
+    auto& slot = probe_slots_[latest_slot_ ^ 1u];
+    if (slot.pending) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!presenting && now - last_probe_ < std::chrono::milliseconds(12)) {
+      set_probe_timer(true);
+      return;
+    }
+    if (!submit_probe(slot.buffers, *next, presenting)) {
+      stop_probe_reads();
+      return;
+    }
+    latest_slot_ ^= 1u;
+    slot.pending = next;
+    last_probe_ = now;
+    set_probe_timer(true);
+  }
+
+  bool submit_probe(ScopeBuffers& buffers, const Probe& next, bool presenting) {
+    if (!ensure_buffers(buffers, 4)) return false;
+    for (const auto& tex : levels_.front().textures) {
+      const auto& [x,y] = tex.tile;
+      if (next.x - x.offset >= x.length || next.y - y.offset >= y.length) continue;
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (FAILED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+      auto* cb = static_cast<ShaderCB*>(mapped.pData);
+      std::copy(next.adjustment.begin(), next.adjustment.end(), cb->map0);
+      cb->rect[0] = float(next.x - x.sample_offset);
+      cb->rect[1] = float(next.y - y.sample_offset);
+      cb->lod[3] = fp32_ ? 1.f : 0.f;
+      ctx_->Unmap(cb_.Get(), 0);
+      ctx_->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
+      ctx_->CSSetShader(probe_cs_.Get(), nullptr, 0);
+      ctx_->CSSetShaderResources(0, 1, tex.srv.GetAddressOf());
+      ctx_->CSSetUnorderedAccessViews(0, 1, buffers.uav.GetAddressOf(), nullptr);
+      ctx_->Dispatch(1, 1, 1);
+      ID3D11ShaderResourceView* noSrv = nullptr;
+      ID3D11UnorderedAccessView* noUav = nullptr;
+      ctx_->CSSetShaderResources(0, 1, &noSrv);
+      ctx_->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+      ctx_->CopyResource(buffers.read.Get(), buffers.buffer.Get());
+      if (!presenting) ctx_->Flush();
+      return true;
+    }
+    return false;
   }
 
   void render() {
@@ -1126,15 +1651,16 @@ class EditWorkbench {
     RECT rc{}; GetClientRect(canvas_, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) return;
     if (show_hist_ && !fullscreen_) ensure_hist_texture();
-    const float bgc[4] = {0.015f, 0.016f, 0.018f, 1.0f};
+    const float bgc[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     ctx_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
     ctx_->ClearRenderTargetView(rtv_.Get(), bgc);
     if ((srv_ || !levels_.empty()) && img_w_ && img_h_) {
       D3D11_VIEWPORT vp{0, 0, static_cast<float>(rc.right), static_cast<float>(rc.bottom), 0, 1};
       ctx_->RSSetViewports(1, &vp);
+      const bool framed = frame_visible();
       const float fs = fitted_scale(rc);
       const float sc = fit_ ? fs : zoom_;
-      const float dw = img_w_ * sc, dh = img_h_ * sc;
+      const float dw = img_w_ * sc, dh = img_h_ * sc * frame_ratio();
       const float dx = (vp.Width - dw) * 0.5f + pan_x_;
       const float dy = (vp.Height - dh) * 0.5f + pan_y_;
       const float us = vp.Width / std::max(1.0f, dw);
@@ -1149,8 +1675,8 @@ class EditWorkbench {
         cb->map0[2] = static_cast<float>(bias_);
         cb->map0[3] = bypass_color_ ? 0.0f : static_cast<float>(color_boost_);
         cb->map1[0] = (bypass_lift_ || mode_ == "identity") ? 1.0f : 0.0f;
-        cb->map1[1] = frame_on_ ? 1.0f : 0.0f;
-        cb->map1[2] = (frame_on_ && frame_ov_.height > 0)
+        cb->map1[1] = framed ? 1.0f : 0.0f;
+        cb->map1[2] = (framed && frame_ov_.height > 0)
             ? static_cast<float>(frame_ov_.width) / static_cast<float>(frame_ov_.height)
             : static_cast<float>(img_w_) / static_cast<float>(img_h_);
         cb->map1[3] = static_cast<float>(img_w_) / static_cast<float>(img_h_);
@@ -1159,14 +1685,15 @@ class EditWorkbench {
           cb->fbox[0] = frame_ov_.ox_norm; cb->fbox[1] = frame_ov_.oy_norm;
           cb->fbox[2] = frame_ov_.w_norm; cb->fbox[3] = frame_ov_.h_norm;
           cb->fprm[0] = frame_ov_.radius_norm; cb->fprm[1] = frame_ov_.shadow_sigma_norm;
-          cb->fprm[2] = cap_srv_ ? 1.0f : 0.0f; cb->fprm[3] = 0.0f;
+          cb->fprm[2] = cap_srv_ ? 1.0f : 0.0f;
         } else {
           const float hf = 1.0f / 1.185f;
           cb->fbox[0] = (1.0f - hf) * 0.5f; cb->fbox[1] = 0.04f * hf;
           cb->fbox[2] = hf; cb->fbox[3] = hf;
           cb->fprm[0] = 0.013f * hf; cb->fprm[1] = 0.025f * hf;
-          cb->fprm[2] = 0.0f; cb->fprm[3] = 0.0f;
+          cb->fprm[2] = 0.0f;
         }
+        cb->fprm[3] = hdrbridge::frame::strength;
         if (show_hist_ && !fullscreen_ && hist_srv_ && hist_w_ > 0 && hist_h_ > 0) {
           const float pad = static_cast<float>(MulDiv(10, dpi_, 96));
           const float hw = static_cast<float>(hist_w_);
@@ -1282,8 +1809,11 @@ class EditWorkbench {
         if (rounded_frame_fg) ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
         ctx_->RSSetViewports(1, &vp);
       };
-      auto draw_hist_overlay = [&]() {
-        if (!(show_hist_ && !fullscreen_ && hist_srv_ && hist_w_ > 0 && hist_h_ > 0)) return;
+      auto draw_overlays = [&]() {
+        if (fullscreen_) return;
+        if (show_probe_) request_probe(true);
+        const bool draw_scope = show_hist_ && hist_srv_ && hist_w_ > 0 && hist_h_ > 0;
+        if (!draw_scope && !pinned_) return;
         const float pad = static_cast<float>(MulDiv(10, dpi_, 96));
         D3D11_VIEWPORT hvp{std::max(0.0f, vp.Width - hist_w_ - pad), pad,
                            static_cast<float>(hist_w_), static_cast<float>(hist_h_), 0.0f, 1.0f};
@@ -1307,21 +1837,46 @@ class EditWorkbench {
           }
         }
         if (hist_blend_ && hist_ps_) {
-          ctx_->RSSetViewports(1, &hvp);
           ctx_->OMSetBlendState(hist_blend_.Get(), nullptr, 0xFFFFFFFFu);
           ctx_->PSSetShader(hist_ps_.Get(), nullptr, 0);
-          ctx_->PSSetShaderResources(3, 1, hist_srv_.GetAddressOf());
-          ctx_->Draw(3, 0);
+          if (pinned_) {
+            const int side = MulDiv(23, dpi_, 96) | 1;
+            if (!marker_srv_ || marker_size_ != side) {
+              marker_size_ = side;
+              std::vector<uint32_t> pixels(side * side);
+              for (int j = 0; j < side; ++j) for (int i = 0; i < side; ++i) {
+                const int x = std::abs(i - side/2), y = std::abs(j - side/2);
+                const float ring = std::abs(std::hypot(float(x),float(y)) - .34f*side);
+                const float distance = std::max(x,y) >= side/7 ? std::min(ring, float(std::min(x,y))) : ring;
+                if (distance <= side*.07f) pixels[j*side+i] = distance <= side*.023f ? 0xffffffff : 0xff000000;
+              }
+              marker_srv_ = overlay_texture(pixels, side, side);
+            }
+            const float x = photo_.x + (pinned_->x + .5f) * photo_.w / img_w_;
+            const float y = photo_.y + (pinned_->y + .5f) * photo_.h / img_h_;
+            if (marker_srv_ && x >= 0 && y >= 0 && x < vp.Width && y < vp.Height) {
+              D3D11_VIEWPORT marker{std::floor(x) - side/2, std::floor(y) - side/2, float(side), float(side), 0, 1};
+              ctx_->RSSetViewports(1, &marker);
+              ctx_->PSSetShaderResources(3, 1, marker_srv_.GetAddressOf());
+              ctx_->Draw(3, 0);
+            }
+          }
+          if (draw_scope) {
+            ctx_->RSSetViewports(1, &hvp);
+            ctx_->PSSetShaderResources(3, 1, hist_srv_.GetAddressOf());
+            ctx_->Draw(3, 0);
+          }
           ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
           ctx_->PSSetShader(ps_.Get(), nullptr, 0);
           ctx_->RSSetViewports(1, &vp);
         }
       };
       const bool has_tiles = !levels_.empty() && levels_.size() == level_extents_.size();
-      if (!frame_on_ && has_tiles) {
+      if (!framed && has_tiles) {
+        photo_ = {dx, dy, dw, dh, 0};
         draw_tiled_layer(dx, dy, sc, sc, false, 0, 0, 1, 1, 0, 0);
-        draw_hist_overlay();
-      } else if (frame_on_ && has_tiles) {
+        draw_overlays();
+      } else if (framed && has_tiles) {
         ID3D11ShaderResourceView* fallback_srv = srv_ ? srv_.Get() : levels_[0].textures[0].srv.Get();
         ID3D11ShaderResourceView* srvs[5] = {
             fallback_srv, bg_srv_ ? bg_srv_.Get() : fallback_srv,
@@ -1343,6 +1898,7 @@ class EditWorkbench {
         const float fy0 = dy + dh * oyN;
         const float fw = dw * wN;
         const float fh = dh * hN;
+        photo_ = {fx0, fy0, fw, fh, radN / std::max(hN, .01f)};
         draw_tiled_layer(fx0, fy0, fw / std::max(1.0f, static_cast<float>(img_w_)),
                          fh / std::max(1.0f, static_cast<float>(img_h_)),
                          true, oxN, oyN, wN, hN, radN, sigN);
@@ -1358,8 +1914,12 @@ class EditWorkbench {
               float4 main(VSOut inp) : SV_TARGET {
                 float2 uv = inp.uv * rect.xy + rect.zw;
                 if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return float4(0, 0, 0, 0);
-                float cap_a = tex_cap.Sample(smp0, uv).r;
-                return float4(203.0 / 80.0, 203.0 / 80.0, 203.0 / 80.0, cap_a);
+                uv.y=1-(1-uv.y)*map0.y;
+                float2 dx=ddx(uv), dy=ddy(uv);
+                if(uv.y<0) return 0;
+                float2 c = tex_cap.SampleGrad(smp0, uv, dx, dy).rg;
+                float alpha = c.x + c.y*(1-c.x);
+                return float4(map0.xxx*c.x/max(alpha,0.000001), alpha);
               })";
             Microsoft::WRL::ComPtr<ID3DBlob> cpb, ceb;
             if (SUCCEEDED(D3DCompile(kCapPS, std::strlen(kCapPS), "cps", nullptr, nullptr, "main", "ps_5_0", 0, 0, &cpb, &ceb))) {
@@ -1370,6 +1930,10 @@ class EditWorkbench {
             D3D11_MAPPED_SUBRESOURCE ms3{};
             if (SUCCEEDED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms3))) {
               auto* cb = static_cast<ShaderCB*>(ms3.pData);
+              cb->map0[1]=cap_scale_;
+              cb->map0[0] = (frame_options_.frame_style==1 ?
+                  std::clamp(float(bypass_lift_ ? ref_peak() : eff_target()),203.f,hdrbridge::frame::max_white) :
+                  203.f*hdrbridge::frame::ink(frame_options_.frame_style,frame_options_.frame_background))/80.f;
               cb->rect[0] = us; cb->rect[1] = vs; cb->rect[2] = uo; cb->rect[3] = vo;
               ctx_->Unmap(cb_.Get(), 0);
             }
@@ -1382,7 +1946,7 @@ class EditWorkbench {
             ctx_->PSSetShader(ps_.Get(), nullptr, 0);
           }
         }
-        draw_hist_overlay();
+        draw_overlays();
       } else if (srv_) {
         ID3D11ShaderResourceView* srvs[5] = {
             srv_.Get(), bg_srv_ ? bg_srv_.Get() : srv_.Get(),
@@ -1420,38 +1984,42 @@ class EditWorkbench {
       return;
     }
     bg_srv_.Reset();
-    const int bw = bg_w_, bh = bg_h_;
+    const bool solid=hdrbridge::frame::solid(frame_options_.frame_background);
+    const int bw = solid ? 1 : bg_w_, bh = solid ? 1 : bg_h_;
     const size_t n = static_cast<size_t>(bw) * bh;
     std::vector<float> buf(n * 3u), tmp(n * 3u);
-    constexpr float kInvHrSq = (203.0f / 10000.0f) * (203.0f / 10000.0f);
-    for (size_t i = 0; i < n; ++i) {
-      const auto& src = bg_src_20_[i];
-      const auto m = hdrbridge::map_preview_rgb({src[0], src[1], src[2]}, ref, bypass ? ref : tgt, bias_, boost, fp32_);
-      const float r = static_cast<float>(m[0] / 203.0), g = static_cast<float>(m[1] / 203.0), b = static_cast<float>(m[2] / 203.0);
-      const float mh = std::max({r, g, b});
-      const float ms = mh > 1e19f
-          ? mh * ((1.0f + mh * kInvHrSq) / (1.0f + mh))
-          : mh * (1.0f + mh * kInvHrSq) / (1.0f + mh);
-      const float s = mh > 0.0f ? (ms / mh) * 0.8f * (203.0f / 80.0f) * static_cast<float>(src[3]) : 0.0f;
-      buf[i * 3u] = r * s; buf[i * 3u + 1] = g * s; buf[i * 3u + 2] = b * s;
-    }
-    const int rad = std::max(1, static_cast<int>(std::lround(std::max(bw, bh) * (68.0f / 1024.0f))));
-    auto blur_axis = [&](bool vertical) {
-      const int lines = vertical ? bw : bh, len = vertical ? bh : bw;
-      const float inv = 1.0f / static_cast<float>(2 * rad + 1);
-      auto idx = [&](int l, int p) -> size_t { return (vertical ? static_cast<size_t>(p) * bw + l : static_cast<size_t>(l) * bw + p) * 3u; };
-      for (int l = 0; l < lines; ++l) {
-        double sr = 0, sg = 0, sb = 0;
-        for (int i = -rad; i <= rad; ++i) { size_t k = idx(l, std::clamp(i, 0, len - 1)); sr += buf[k]; sg += buf[k + 1]; sb += buf[k + 2]; }
-        for (int x = 0; x < len; ++x) {
-          size_t o = idx(l, x); tmp[o] = float(sr * inv); tmp[o + 1] = float(sg * inv); tmp[o + 2] = float(sb * inv);
-          size_t k1 = idx(l, std::clamp(x - rad, 0, len - 1)), k2 = idx(l, std::clamp(x + rad + 1, 0, len - 1));
-          sr += buf[k2] - buf[k1]; sg += buf[k2 + 1] - buf[k1 + 1]; sb += buf[k2 + 2] - buf[k1 + 2];
-        }
+    if (!solid) {
+      constexpr float kInvHrSq = (203.0f / 10000.0f) * (203.0f / 10000.0f);
+      for (size_t i = 0; i < n; ++i) {
+        const auto& src = bg_src_20_[i];
+        const auto m = hdrbridge::map_preview_rgb({src[0], src[1], src[2]}, ref, bypass ? ref : tgt, bias_, boost, fp32_);
+        const float r = static_cast<float>(m[0] / 203.0), g = static_cast<float>(m[1] / 203.0), b = static_cast<float>(m[2] / 203.0);
+        const float mh = std::max({r, g, b});
+        const float ms = mh > 1e19f
+            ? mh * ((1.0f + mh * kInvHrSq) / (1.0f + mh))
+            : mh * (1.0f + mh * kInvHrSq) / (1.0f + mh);
+        const float s = mh > 0.0f ? (ms / mh) * static_cast<float>(src[3]) : 0.0f;
+        buf[i * 3u] = r * s; buf[i * 3u + 1] = g * s; buf[i * 3u + 2] = b * s;
       }
-      buf.swap(tmp);
-    };
-    for (int pass = 0; pass < 2; ++pass) { blur_axis(false); blur_axis(true); }
+      const int rad = std::max(1, static_cast<int>(std::lround(std::max(bw, bh) * (68.0f / 1024.0f))));
+      auto blur_axis = [&](bool vertical) {
+        const int lines = vertical ? bw : bh, len = vertical ? bh : bw;
+        const float inv = 1.0f / static_cast<float>(2 * rad + 1);
+        auto idx = [&](int l, int p) -> size_t { return (vertical ? static_cast<size_t>(p) * bw + l : static_cast<size_t>(l) * bw + p) * 3u; };
+        for (int l = 0; l < lines; ++l) {
+          double sr = 0, sg = 0, sb = 0;
+          for (int i = -rad; i <= rad; ++i) { size_t k = idx(l, std::clamp(i, 0, len - 1)); sr += buf[k]; sg += buf[k + 1]; sb += buf[k + 2]; }
+          for (int x = 0; x < len; ++x) {
+            size_t o = idx(l, x); tmp[o] = float(sr * inv); tmp[o + 1] = float(sg * inv); tmp[o + 2] = float(sb * inv);
+            size_t k1 = idx(l, std::clamp(x - rad, 0, len - 1)), k2 = idx(l, std::clamp(x + rad + 1, 0, len - 1));
+            sr += buf[k2] - buf[k1]; sg += buf[k2 + 1] - buf[k1 + 1]; sb += buf[k2 + 2] - buf[k1 + 2];
+          }
+        }
+        buf.swap(tmp);
+      };
+      for (int pass = 0; pass < 2; ++pass) { blur_axis(false); blur_axis(true); }
+    }
+    for(auto& v:buf) v=hdrbridge::frame::surface(v,frame_options_.frame_background)*(203.f/80.f);
     std::vector<float> rgba(n * 4u);
     for (size_t i = 0; i < n; ++i) {
       const float r = buf[i * 3u], g = buf[i * 3u + 1], b = buf[i * 3u + 2];
@@ -1481,8 +2049,8 @@ class EditWorkbench {
   }
 
   template<class T>
-  void compute_source_histogram(const std::vector<T>& rgba, uint32_t w, uint32_t h) {
-    sample_20_.clear(); bg_src_20_.clear(); bg_w_ = bg_h_ = 0; has_hist_ = false;
+  void sample_frame_background(const std::vector<T>& rgba, uint32_t w, uint32_t h) {
+    scope_.invalidate(); bg_src_20_.clear(); bg_w_ = bg_h_ = 0; has_hist_ = false;
     bg_gen_++;
     bg_cache_valid_ = false;
     const size_t total = static_cast<size_t>(w) * h;
@@ -1517,17 +2085,6 @@ class EditWorkbench {
         bg_src_20_[static_cast<size_t>(y) * bg_w_ + x] = sample(idx);
       }
     }
-    const int gw = std::min(128, static_cast<int>(w));
-    const int gh = std::min(128, static_cast<int>(h));
-    sample_20_.reserve(static_cast<size_t>(gw) * gh);
-    for (int y = 0; y < gh; ++y) {
-      const uint32_t sy = std::min(h - 1u, static_cast<uint32_t>((y + 0.5) * h / gh));
-      for (int x = 0; x < gw; ++x) {
-        const uint32_t sx = std::min(w - 1u, static_cast<uint32_t>((x + 0.5) * w / gw));
-        sample_20_.push_back(sample((static_cast<size_t>(sy) * w + sx) * 4u));
-      }
-    }
-    has_hist_ = !sample_20_.empty();
   }
 
   void draw_curve(HDC hdc, const RECT& rc) {
@@ -1544,23 +2101,31 @@ class EditWorkbench {
     const float pad_r = static_cast<float>(MulDiv(12, dpi_, 96));
     const float gx = pad_l, gy = pad_t, gw = std::max(10.0f, w - pad_l - pad_r), gh = std::max(10.0f, h - pad_t - pad_b);
 
-    Gdiplus::Font font(L"Segoe UI", static_cast<Gdiplus::REAL>(MulDiv(10, dpi_, 96)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::SolidBrush txt_br(dark_ ? Color(215, 205, 214, 228) : Color(215, 35, 46, 62));
     Gdiplus::Pen grid_pen(dark_ ? Color(70, 160, 172, 192) : Color(70, 72, 84, 104), 1.0f);
     grid_pen.SetDashStyle(Gdiplus::DashStyleDash);
     static constexpr double kTicks[4] = {0.0, 203.0, 1000.0, 10000.0};
     static const wchar_t* kTickLbls[4] = {L"0", L"203", L"1k", L"10k"};
-    Gdiplus::StringFormat sf_c, sf_r;
-    sf_c.SetAlignment(Gdiplus::StringAlignmentCenter);
-    sf_r.SetAlignment(Gdiplus::StringAlignmentFar);
-    sf_r.SetLineAlignment(Gdiplus::StringAlignmentCenter);
     for (int i = 0; i < 4; ++i) {
       const float t = static_cast<float>(ep_nits_to_pq(kTicks[i]));
       const float tx = gx + t * gw, ty = gy + gh - t * gh;
       if (i > 0 && i < 3) { g.DrawLine(&grid_pen, tx, gy, tx, gy + gh); g.DrawLine(&grid_pen, gx, ty, gx + gw, ty); }
-      g.DrawString(kTickLbls[i], -1, &font, Gdiplus::RectF(tx - 18, gy + gh + 2, 36, pad_b), &sf_c, &txt_br);
-      g.DrawString(kTickLbls[i], -1, &font, Gdiplus::RectF(2, ty - 8, pad_l - 4, 16), &sf_r, &txt_br);
     }
+    HDC labels = g.GetHDC();
+    const int saved = SaveDC(labels);
+    SelectObject(labels, plot_font_ ? plot_font_ : font_);
+    SetBkMode(labels, TRANSPARENT);
+    SetTextColor(labels, dark_ ? RGB(222,228,240) : RGB(35,46,62));
+    for (int i = 0; i < 4; ++i) {
+      const float t = float(ep_nits_to_pq(kTicks[i]));
+      LONG x = std::lround(gx+t*gw), y = std::lround(gy+gh-t*gh);
+      LONG half = MulDiv(12, dpi_, 96);
+      RECT bottom{x-half, LONG(gy+gh), x+half, rc.bottom};
+      RECT left{0,y-half,LONG(gx)-MulDiv(3,dpi_,96),y+half};
+      DrawTextW(labels,kTickLbls[i],-1,&bottom,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+      DrawTextW(labels,kTickLbls[i],-1,&left,DT_SINGLELINE|DT_RIGHT|DT_VCENTER);
+    }
+    RestoreDC(labels, saved);
+    g.ReleaseHDC(labels);
     Gdiplus::Pen diag(dark_ ? Color(110, 190, 198, 212) : Color(110, 43, 57, 74), 1.0f);
     diag.SetDashStyle(Gdiplus::DashStyleDot);
     g.DrawLine(&diag, gx, gy + gh, gx + gw, gy);
@@ -1591,15 +2156,98 @@ class EditWorkbench {
   }
 
   void draw_histogram(HDC hdc, const RECT& rc) {
-    Gdiplus::Graphics g(hdc);
-    draw_histogram_gp(g, rc);
+    {
+      Gdiplus::Graphics g(hdc);
+      draw_histogram_gp(g, rc);
+    }
+    draw_scope_labels(hdc, rc.right, rc.bottom, false);
+  }
+
+  static constexpr int wave_ticks_[] = {0, 10, 203, 1000, 10000};
+  void draw_scope_labels(HDC dc, int w, int h, bool mask) const {
+    const int saved = SaveDC(dc);
+    SelectObject(dc, plot_font_ ? plot_font_ : font_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, mask ? RGB(255,255,255) : waveform_ ? RGB(222,228,240) : RGB(218,224,238));
+    if (waveform_) {
+      const int top = MulDiv(9, dpi_, 96);
+      const int right = MulDiv(32, dpi_, 96) - MulDiv(3, dpi_, 96);
+      for (int n : wave_ticks_) {
+        const LONG y = std::lround(top + (h - 2 * top) * (1 - ep_nits_to_pq(n)));
+        RECT r{0, y - top, right, y + top};
+        auto label = n >= 1000 ? std::to_wstring(n / 1000) + L"k" : std::to_wstring(n);
+        DrawTextW(dc, label.c_str(), -1, &r, DT_SINGLELINE | DT_RIGHT | DT_VCENTER);
+      }
+    } else {
+      const LONG split = std::lround(ep_nits_to_pq(203) * w);
+      const LONG top = h - 3 - MulDiv(22, dpi_, 96);
+      RECT sdr{2, top, split, h-3}, hdr{split, top, w-2, h-3};
+      DrawTextW(dc, L"SDR", -1, &sdr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+      DrawTextW(dc, L"HDR", -1, &hdr, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    }
+    RestoreDC(dc, saved);
+  }
+
+  // GDI does not preserve texture alpha. Cache the ClearType coverage separately.
+  void apply_scope_labels(std::vector<uint32_t>& pixels, int w, int h) {
+    if (scope_labels_.empty() || w != hist_w_ || h != hist_h_ || labels_waveform_ != waveform_) {
+      scope_labels_.clear();
+      labels_waveform_ = waveform_;
+      BITMAPINFO info{};
+      info.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+      void* bits = nullptr;
+      HDC dc = CreateCompatibleDC(nullptr);
+      if (!dc) return;
+      HBITMAP bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+      HGDIOBJ old = bmp ? SelectObject(dc, bmp) : nullptr;
+      if (old) {
+        auto* mask = static_cast<uint32_t*>(bits);
+        std::fill_n(mask, pixels.size(), 0u);
+        draw_scope_labels(dc, w, h, true);
+        GdiFlush();
+        for (size_t i = 0; i < pixels.size(); ++i)
+          if (mask[i] & 0xffffff) scope_labels_.push_back({i, mask[i]});
+        SelectObject(dc, old);
+      }
+      if (bmp) DeleteObject(bmp);
+      DeleteDC(dc);
+    }
+    const uint32_t ink = waveform_ ? 0xdee4f0 : 0xdae0ee;
+    for (const auto& [i, mask] : scope_labels_) {
+      const uint32_t bg = pixels[i];
+      uint32_t rgb = 0, coverage = 0;
+      for (int shift : {0, 8, 16}) {
+        const uint32_t a = (mask >> shift) & 255;
+        coverage = std::max(coverage, a);
+        rgb |= ((((ink >> shift) & 255) * a + ((bg >> shift) & 255) * (255-a) + 127) / 255) << shift;
+      }
+      const uint32_t alpha = 255 - ((255 - (bg >> 24)) * (255 - coverage) + 127) / 255;
+      pixels[i] = (alpha << 24) | rgb;
+    }
   }
 
   void draw_histogram_gp(Gdiplus::Graphics& g, const RECT& rc) {
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     const float w = static_cast<float>(rc.right - rc.left), h = static_cast<float>(rc.bottom - rc.top);
-    g.Clear(Gdiplus::Color(186, 18, 20, 24));
+    g.Clear(Gdiplus::Color(215, 18, 20, 24));
+    if (waveform_ && !scope_.waveform.empty()) {
+      const float left = float(MulDiv(32, dpi_, 96)), top = float(MulDiv(9, dpi_, 96));
+      const float gap = float(MulDiv(3, dpi_, 96));
+      const float height = h - 2 * top;
+      constexpr int side = hdrbridge::preview::RgbScope::side;
+      Gdiplus::Bitmap wave(side, side, side * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE*>(scope_.waveform.data()));
+      g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+      g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+      g.DrawImage(&wave, Gdiplus::RectF(left, top, w - left - gap, height));
+      Gdiplus::Pen grid(Gdiplus::Color(105, 190, 200, 218), 1.f);
+      grid.SetDashStyle(Gdiplus::DashStyleDash);
+      for (int n : wave_ticks_) {
+        const float y = top + height * float(1 - ep_nits_to_pq(n));
+        g.DrawLine(&grid, left, y, w - gap, y);
+      }
+      draw_plot_border(g, rc.right, rc.bottom, Gdiplus::Color(140, 110, 120, 138));
+      return;
+    }
     const float foot = static_cast<float>(MulDiv(22, dpi_, 96));
     const float gh = std::max(10.0f, h - foot - 3.0f);
     const float sdr_x = static_cast<float>(ep_nits_to_pq(203.0)) * w;
@@ -1616,21 +2264,12 @@ class EditWorkbench {
     const double tgt = eff_target(), t_pq = ep_nits_to_pq(tgt);
     if (has_hist_) {
       constexpr int kBins = 256;
-      std::array<std::array<double, kBins>, 3> raw{}, sm{};
-      const double ref = ref_peak(), boost = bypass_color_ ? 0.0 : color_boost_;
-      const bool bypass = bypass_lift_ || mode_ == "identity";
-      for (const auto& c20 : sample_20_) {
-        const auto m = hdrbridge::map_preview_rgb({c20[0], c20[1], c20[2]}, ref, bypass ? ref : tgt, bias_, boost, fp32_);
-        for (int c = 0; c < 3; ++c) {
-          const double pq = ep_nits_to_pq(m[c] * c20[3]);
-          const int ob = std::clamp(static_cast<int>(pq * (kBins - 1)), 0, kBins - 1);
-          raw[c][ob] += 1.0;
-        }
-      }
+      std::array<std::array<double, kBins>, 3> sm{};
       double max_v = 1.0;
       for (int c = 0; c < 3; ++c) {
         for (int i = 0; i < kBins; ++i) {
-          sm[c][i] = 0.25 * raw[c][std::max(0, i - 1)] + 0.50 * raw[c][i] + 0.25 * raw[c][std::min(kBins - 1, i + 1)];
+          const int* raw = scope_.histogram.data() + c * kBins;
+          sm[c][i] = 0.25 * raw[std::max(0, i - 1)] + 0.50 * raw[i] + 0.25 * raw[std::min(kBins - 1, i + 1)];
           if (i > 1 && i < kBins - 2 && sm[c][i] > max_v) max_v = sm[c][i];
         }
       }
@@ -1656,11 +2295,6 @@ class EditWorkbench {
     t_pen.SetDashStyle(Gdiplus::DashStyleDash);
     g.DrawLine(&t_pen, t_x, 2.0f, t_x, gh);
 
-    Gdiplus::Font font(L"Segoe UI", static_cast<Gdiplus::REAL>(MulDiv(11, dpi_, 96)), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-    Gdiplus::SolidBrush txt(Gdiplus::Color(225, 218, 224, 238));
-    Gdiplus::StringFormat sf; sf.SetAlignment(Gdiplus::StringAlignmentCenter); sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    g.DrawString(L"SDR", -1, &font, Gdiplus::RectF(2, gh, sdr_x - 2, foot), &sf, &txt);
-    g.DrawString(L"HDR", -1, &font, Gdiplus::RectF(sdr_x, gh, w - sdr_x - 2, foot), &sf, &txt);
     draw_plot_border(g, rc.right - rc.left, rc.bottom - rc.top, Gdiplus::Color(140, 110, 120, 138));
   }
 
@@ -1819,7 +2453,7 @@ class EditWorkbench {
     if (fit_) { pan_x_ = pan_y_ = 0.0f; return; }
     RECT rc{}; GetClientRect(canvas_, &rc);
     const float max_x = std::max(0.0f, (img_w_ * zoom_ - static_cast<float>(rc.right)) * 0.5f);
-    const float max_y = std::max(0.0f, (img_h_ * zoom_ - static_cast<float>(rc.bottom)) * 0.5f);
+    const float max_y = std::max(0.0f, (img_h_ * frame_ratio() * zoom_ - static_cast<float>(rc.bottom)) * 0.5f);
     pan_x_ = std::clamp(pan_x_, -max_x, max_x);
     pan_y_ = std::clamp(pan_y_, -max_y, max_y);
   }
@@ -1881,6 +2515,7 @@ class EditWorkbench {
     const std::wstring fit_lbl = i18n::render(HB_UI("Fit"));
     if (_wcsicmp(val.c_str(), L"fit") == 0 || val == fit_lbl) { set_fit(); return true; }
     wchar_t* end = nullptr;
+    std::replace(val.begin(), val.end(), L',', L'.');
     const double pct = wcstod(val.c_str(), &end);
     RECT rc{}; GetClientRect(canvas_, &rc);
     const float fit = fitted_scale(rc);
@@ -1915,7 +2550,7 @@ class EditWorkbench {
     wchar_t text[96]{};
     GetWindowTextW(readout, text, 96);
     // Use the actual readout, including values beyond the slider travel.
-    text[std::wcscspn(text, L" ×%")] = 0;
+    text[std::wcscspn(text, L" ×%↑")] = 0;
     editing_readout_ = readout;
     SetWindowTextW(value_edit_, text);
     SendMessageW(value_edit_, EM_SETMODIFY, FALSE, 0);
@@ -1967,6 +2602,10 @@ class EditWorkbench {
     auto* self = reinterpret_cast<EditWorkbench*>(data);
     if (msg == WM_CHAR && (wp == L'\r' || wp == L'\n' || wp == VK_ESCAPE)) return 0;
     if (msg == WM_KEYDOWN && self) {
+      if (wp == VK_ESCAPE && SendMessageW(self->zoom_combo_, CB_GETDROPPEDSTATE, 0, 0)) {
+        SendMessageW(self->zoom_combo_, CB_SHOWDROPDOWN, FALSE, 0);
+        return 0;
+      }
       if (wp == VK_RETURN) { self->commit_zoom_edit(); if (self->canvas_) SetFocus(self->canvas_); return 0; }
       if (wp == VK_ESCAPE) { self->zoom_edit_dirty_ = false; self->sync_zoom_combo(); if (self->canvas_) SetFocus(self->canvas_); return 0; }
     }
@@ -2022,9 +2661,9 @@ class EditWorkbench {
     return DefSubclassProc(ctl, msg, wp, lp);
   }
 
-  std::array<HWND, 18> feedback_controls() const {
+  std::array<HWND, 19> feedback_controls() const {
     return {toggle_left_btn_, toggle_right_btn_, sliders_toggle_btn_, fullscreen_btn_,
-            frame_btn_, hist_btn_, reset_btn_, eye_lift_, eye_color_,
+            frame_btn_, hist_btn_, probe_btn_, reset_btn_, eye_lift_, eye_color_,
             presets_[0], presets_[1], presets_[2], presets_[3], presets_[4],
             readout_nits_, readout_mult_, readout_bias_, readout_color_};
   }
@@ -2039,6 +2678,13 @@ class EditWorkbench {
   static LRESULT CALLBACK feedback_subclass(HWND ctl, UINT msg, WPARAM wp, LPARAM lp,
                                             UINT_PTR, DWORD_PTR data) {
     auto* self = reinterpret_cast<EditWorkbench*>(data);
+    if(ctl==self->frame_btn_ && (msg==WM_MOUSEMOVE || msg==WM_LBUTTONDOWN || msg==WM_LBUTTONDBLCLK)) {
+      RECT r{}; GetClientRect(ctl,&r);
+      const bool arrow=GET_X_LPARAM(lp)>=r.right-MulDiv(24,self->dpi_,96);
+      if(msg!=WM_MOUSEMOVE) self->arrow_down_=arrow;
+      if(arrow!=self->arrow_hot_) { self->arrow_hot_=arrow; InvalidateRect(ctl,nullptr,FALSE); }
+    }
+    if(ctl==self->frame_btn_ && msg==WM_KEYDOWN) self->arrow_down_=false;
     if (msg == WM_MOUSEMOVE && self->hover_ != ctl && IsWindowEnabled(ctl)) {
       RECT rect{};
       GetClientRect(ctl, &rect);
@@ -2098,6 +2744,12 @@ class EditWorkbench {
         }
         break;
       case WM_TIMER:
+        if (wp == kTimerFullscreenBar) {
+          POINT pt{};
+          if (self->fullscreen_bar_ && GetCursorPos(&pt) && ScreenToClient(hwnd, &pt))
+            self->update_fullscreen_bar(pt);
+          return 0;
+        }
         if (wp == kTimerRender) {
           self->flush_notify();
           return 0;
@@ -2127,6 +2779,7 @@ class EditWorkbench {
         const auto* di = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
         if (!di) break;
         HDC dc = di->hDC;
+        if (di->CtlID == kIdProbeRow) { self->draw_probe(dc, di->rcItem); return TRUE; }
         const bool disabled = (di->itemState & ODS_DISABLED) != 0;
         const bool hot = !disabled && self->hover_ == di->hwndItem;
         // Eye buttons capture the mouse themselves for hold-to-compare.
@@ -2134,7 +2787,7 @@ class EditWorkbench {
             (di->CtlID == kIdEyeLift && self->bypass_lift_) ||
             (di->CtlID == kIdEyeColor && self->bypass_color_));
         HBRUSH face = self->surface_brush_ ? self->surface_brush_ : GetSysColorBrush(COLOR_BTNFACE);
-        if (hot || pressed) face = self->feedback_brush(dc, pressed);
+        if (di->CtlID!=kIdFrameBtn && (hot || pressed)) face = self->feedback_brush(dc, pressed);
         FillRect(dc, &di->rcItem, self->bg_brush_ ? self->bg_brush_ : GetSysColorBrush(COLOR_WINDOW));
         HPEN bp = CreatePen(PS_SOLID, 1, self->dark_ ? RGB(68, 73, 81) : RGB(209, 215, 222));
         HGDIOBJ op = SelectObject(dc, bp), ob = SelectObject(dc, face);
@@ -2174,6 +2827,26 @@ class EditWorkbench {
           SetBkMode(dc, TRANSPARENT);
           SetTextColor(dc, text_col);
           RECT tr = di->rcItem;
+          if(!preset) {
+            RECT arrow=tr;
+            arrow.left=tr.right-MulDiv(24,self->dpi_,96);
+            tr.right=arrow.left;
+            if(hot || pressed) {
+              RECT half=(pressed?self->arrow_down_:self->arrow_hot_)?arrow:tr;
+              int saved=SaveDC(dc);
+              IntersectClipRect(dc,half.left,half.top,half.right,half.bottom);
+              SelectObject(dc,self->feedback_brush(dc,pressed));
+              SelectObject(dc,GetStockObject(NULL_PEN));
+              RoundRect(dc,rc.left+1,rc.top+1,rc.right-1,rc.bottom-1,9,9);
+              RestoreDC(dc,saved);
+            }
+            int pad=MulDiv(6,self->dpi_,96);
+            RECT line{arrow.left,pad,arrow.left+1,arrow.bottom-pad};
+            SetDCBrushColor(dc,self->muted_);
+            FillRect(dc,&line,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            InflateRect(&arrow,MulDiv(4,self->dpi_,96),0);
+            icons::draw_lucide_chevron(dc,arrow,text_col,2,self->dpi_);
+          }
           DrawTextW(dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
           if (of) SelectObject(dc, of);
           return TRUE;
@@ -2181,6 +2854,7 @@ class EditWorkbench {
         if (di->CtlID == kIdEyeLift) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_lift_ ? compare : self->fg_, self->bypass_lift_, self->dpi_);
         else if (di->CtlID == kIdEyeColor) icons::draw_lucide_eye(dc, di->rcItem, self->bypass_color_ ? compare : self->fg_, self->bypass_color_, self->dpi_);
         else if (di->CtlID == kIdHistBtn) icons::draw_lucide_histogram(dc, di->rcItem, self->show_hist_ ? active : self->fg_, self->dpi_);
+        else if (di->CtlID == kIdProbeBtn) icons::draw_dropper(dc, di->rcItem, self->show_probe_ ? active : self->fg_);
         else if (di->CtlID == kIdResetBtn) icons::draw_lucide_reset(dc, di->rcItem, self->fg_, self->dpi_);
         else if (di->CtlID == kIdToggleLeft) icons::draw_lucide_chevron(dc, di->rcItem, self->fg_, self->left_collapsed_ ? 1 : 0, self->dpi_);
         else if (di->CtlID == kIdToggleRight) icons::draw_lucide_chevron(dc, di->rcItem, self->fg_, self->right_collapsed_ ? 0 : 1, self->dpi_);
@@ -2188,6 +2862,12 @@ class EditWorkbench {
         else if (di->CtlID == kIdFullscreen) icons::draw_lucide_maximize(dc, di->rcItem, self->fg_, self->fullscreen_, self->dpi_);
         return TRUE;
       }
+      case WM_CONTEXTMENU:
+        if(reinterpret_cast<HWND>(wp)==self->frame_btn_ && self->on_frame_menu) {
+          self->on_frame_menu(self->frame_btn_);
+          return 0;
+        }
+        break;
       case WM_COMMAND: {
         const int id = LOWORD(wp);
         if (HIWORD(wp) == STN_CLICKED && self->readout_slider(reinterpret_cast<HWND>(lp))) {
@@ -2222,11 +2902,24 @@ class EditWorkbench {
           return 0;
         }
         if (id == kIdFrameBtn) {
-          self->frame_on_ = !self->frame_on_;
-          if (self->frame_on_) { self->ensure_frame_overlay(); self->rebuild_frame_bg(); }
-          InvalidateRect(self->frame_btn_, nullptr, TRUE);
-          self->render();
+          if(self->arrow_down_ && self->on_frame_menu) {
+            self->arrow_down_=false;
+            self->on_frame_menu(self->frame_btn_);
+            return 0;
+          }
+          self->set_frame_preview(!self->frame_on_);
           if (self->on_frame_changed) self->on_frame_changed(self->frame_on_);
+          return 0;
+        }
+        if (id == kIdProbeBtn) {
+          self->show_probe_ = !self->show_probe_;
+          self->clear_probe();
+          RECT rc{}; GetClientRect(hwnd, &rc);
+          self->layout(rc.right, rc.bottom);
+          self->clamp_pan();
+          self->sync_zoom_combo();
+          InvalidateRect(self->probe_btn_, nullptr, TRUE);
+          self->render();
           return 0;
         }
         if (id == kIdHistBtn) {
@@ -2260,6 +2953,16 @@ class EditWorkbench {
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
     if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+    if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) && self->show_hist_ &&
+        !self->fullscreen_ && self->hist_srv_) {
+      const RECT box = self->scope_box();
+      if (PtInRect(&box, POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)})) {
+        self->waveform_ = !self->waveform_;
+        self->hist_dirty_ = true;
+        self->render();
+        return 0;
+      }
+    }
     switch (msg) {
       case WM_SIZE:
         self->resize_swapchain();
@@ -2288,12 +2991,45 @@ class EditWorkbench {
         self->dragging_ = true; self->drag_pt_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         self->drag_px_ = self->pan_x_; self->drag_py_ = self->pan_y_;
         SetCapture(hwnd); return 0;
+      case WM_TIMER:
+        if (wp == kTimerProbe) { if (self->probe_timer_) self->request_probe(); return 0; }
+        break;
+      case WM_MOUSELEAVE:
+        self->cursor_.reset();
+        if (!self->pinned_) self->request_probe();
+        return 0;
       case WM_RBUTTONDOWN:
+        if (self->show_probe_ && !self->fullscreen_) {
+          self->commit_zoom_edit();
+          SetFocus(hwnd);
+          if (self->unpin_probe()) return 0;
+          const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+          const RECT box = self->scope_box();
+          if (!PtInRect(&box, pt)) {
+            self->pinned_ = self->image_pixel(pt);
+            if (self->pinned_) self->render();
+          }
+          return 0;
+        }
+        [[fallthrough]];
       case WM_MBUTTONDOWN:
         self->commit_zoom_edit();
         SetFocus(hwnd);
         return 0;
       case WM_MOUSEMOVE:
+        if (self->fullscreen_)
+          self->update_fullscreen_bar({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        if (self->show_probe_ && !self->fullscreen_) {
+          const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+          const RECT box = self->scope_box();
+          if (!self->cursor_) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+          }
+          if (!PtInRect(&box, pt)) self->cursor_ = pt;
+          else self->cursor_.reset();
+          if (!self->dragging_ && !self->pinned_) self->request_probe();
+        }
         if (self->dragging_) {
           const int cx = GET_X_LPARAM(lp), cy = GET_Y_LPARAM(lp);
           const float raw_x = self->drag_px_ + (cx - self->drag_pt_.x);
@@ -2373,6 +3109,7 @@ class EditWorkbench {
   HWND toggle_left_btn_ = nullptr, toggle_right_btn_ = nullptr, sliders_toggle_btn_ = nullptr;
   HWND header_label_ = nullptr, readout_top_ = nullptr, frame_btn_ = nullptr, hist_btn_ = nullptr, reset_btn_ = nullptr;
   HWND zoom_combo_ = nullptr, zoom_edit_ = nullptr, fullscreen_btn_ = nullptr;
+  bool arrow_hot_=false, arrow_down_=false;
   HWND hover_ = nullptr;
   HWND value_edit_ = nullptr, editing_readout_ = nullptr;
   HWND lbl_nits_ = nullptr, sl_nits_ = nullptr, readout_nits_ = nullptr, eye_lift_ = nullptr;
@@ -2382,17 +3119,22 @@ class EditWorkbench {
   FlatSliderState st_nits_{kNitsScale}, st_mult_{kMultiplierScale};
   FlatSliderState st_bias_{kMidtoneScale}, st_color_{kBoostScale};
   HBRUSH bg_brush_ = nullptr, surface_brush_ = nullptr;
+  std::vector<std::pair<size_t, uint32_t>> scope_labels_;
+  bool labels_waveform_ = false;
+  HFONT plot_font_ = nullptr;
   HFONT font_ = nullptr, label_font_ = nullptr;
   ULONG_PTR gdip_token_ = 0;
   bool dark_ = false;
   COLORREF bg_ = RGB(244, 246, 248), surf_ = RGB(255, 255, 255), fg_ = RGB(28, 35, 43), muted_ = RGB(92, 104, 116);
   int dpi_ = 96;
+  HWND probe_row_ = nullptr, probe_btn_ = nullptr;
+  bool show_probe_ = false;
   bool show_hist_ = false, left_collapsed_ = false, right_collapsed_ = false, sliders_collapsed_ = false;
   bool extracting_ = false;
   bool fp32_ = false;
   bool bypass_lift_ = false, bypass_color_ = false, frame_on_ = false, is_sdr_ = false, has_hist_ = false;
   std::wstring upload_error_, gpu_error_;
-  bool fit_ = true, dragging_ = false, fullscreen_ = false;
+  bool fit_ = true, dragging_ = false, fullscreen_ = false, fullscreen_bar_ = false;
   bool updating_zoom_text_ = false, zoom_edit_dirty_ = false;
   float zoom_ = 1.0f, pan_x_ = 0.0f, pan_y_ = 0.0f, drag_px_ = 0.0f, drag_py_ = 0.0f;
   POINT drag_pt_{};
@@ -2400,13 +3142,15 @@ class EditWorkbench {
   bool sparse_highlights_ = false;
   std::string mode_ = "identity";
   double target_nits_ = 1000.0, mult_ = 1.0, bias_ = 0.50, color_boost_ = 0.0;
-  std::wstring cap1_, cap2_;
+  bool has_camera_ = false, has_parameters_ = false;
   std::vector<uint8_t> exif_, xmp_;
   std::string frame_font_path_, frame_logo_dir_;
+  float cap_scale_=1;
+  hdrbridge::ConversionOptions frame_options_;
   hdrbridge::PreviewFrameOverlay frame_ov_;
   bool overlay_ready_ = false;
   uint32_t img_w_ = 0, img_h_ = 0;
-  std::vector<std::array<double, 4>> sample_20_, bg_src_20_;
+  std::vector<std::array<double, 4>> bg_src_20_;
   int bg_w_ = 0, bg_h_ = 0;
 
   Microsoft::WRL::ComPtr<ID3D11Device> dev_;
@@ -2422,6 +3166,10 @@ class EditWorkbench {
   Microsoft::WRL::ComPtr<ID3D11BlendState> hist_blend_;
   std::vector<MipTexLevel> levels_;
   std::vector<hdrbridge::preview::LevelExtent> level_extents_;
+  hdrbridge::preview::RgbScope scope_;
+  Microsoft::WRL::ComPtr<ID3D11ComputeShader> scope_cs_[2];
+  bool waveform_ = false;
+  int scope_resolution_ = 0;
   bool hist_dirty_ = true;
   bool render_dirty_ = false, frame_bg_dirty_ = false, render_timer_armed_ = false;
   uint64_t bg_gen_ = 0, bg_cache_gen_ = 0;

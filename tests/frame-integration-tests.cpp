@@ -1,5 +1,6 @@
 #include "test-directory.h"
 #include "hdrbridge_core.h"
+#include "frame_presets.h"
 #include "png-fixture.h"
 #include <algorithm>
 #include <atomic>
@@ -85,6 +86,15 @@ int main(){try{
   auto noCaption=convert(noCaptionSource,temp.path/"empty-frame.png",o);
   require(noCaption.success&&noCaption.verification.passed,"empty caption frame PNG verified");
   require(automatic.verification.height>noCaption.verification.height,"source camera EXIF still supplies automatic caption");
+  {
+    auto mixed = o;
+    mixed.frame_caption1 = "EOS \xe5\x8c\x97\xe4\xba\xac \xf4\x8f\xbf\xbd"; // Beijing and a missing glyph.
+    const auto preview = render_preview_frame_overlay(1440, 960, {}, {}, HDRBRIDGE_FRAME_FONT, {}, 1440, mixed);
+    require(std::any_of(preview.text_alpha.begin(), preview.text_alpha.end(), [](auto a) { return a != 0; }),
+            "missing glyph must not suppress the caption preview");
+    require(convert(src, temp.path/"mixed.png", mixed).verification.passed,
+            "mixed caption with missing glyph must still export");
+  }
   ConversionOptions legacy_mode;legacy_mode.mode="photo-frame";bool legacyRejected=false;
   try{convert(src,temp.path/"legacy-frame.png",legacy_mode);}catch(const std::exception& e){legacyRejected=std::string(e.what()).find("mode not implemented")!=std::string::npos;}
   require(legacyRejected&&!fs::exists(temp.path/"legacy-frame.png"),"removed standalone photo-frame mode rejected");
@@ -138,6 +148,24 @@ int main(){try{
     const size_t cx = pv.width / 2u;
     const size_t cy = pv.height / 2u;
     const uint16_t center_r_half = pv.rgba_fp16[(cy * pv.width + cx) * 4u];
+    auto bar=pf;
+    bar.frame_style=2;
+    bar.frame_background=1;
+    auto with_bar=convert(rgba_src,temp.path/"bar.png",bar);
+    require(with_bar.verification.width==32 && with_bar.verification.height==26,"short-edge bar geometry");
+    bar.frame_camera=bar.frame_parameters=false;
+    for (int style : {2,3}) {
+      bar.frame_style=style;
+      bar.frame_background=style==2 ? 1 : 0;
+      require(!frame::visible(bar,true,true),"hidden captions bypass preview composition");
+      auto blank=temp.path/(style==2 ? "empty-bar.png" : "empty-overlay.png");
+      auto result=convert(rgba_src,blank,bar);
+      require(result.verification.width==32 && result.verification.height==24 &&
+              decode_preview(blank,32).rgba_fp16[(12*32+16)*4+3]==0,"empty frame preserves source alpha");
+      bar.frame_camera=true;
+      require(frame::visible(bar,false,false),"custom camera restores frame preview");
+      bar.frame_camera=false;
+    }
     require(center_r_half > 0x2000u,
             "transparent photo-frame interior must show blurred background rather than black");
   }

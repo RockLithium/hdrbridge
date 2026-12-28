@@ -1,4 +1,5 @@
 #pragma once
+#include "frame_presets.h"
 #include "infrastructure/pixel_workers.h"
 #include <algorithm>
 #include <atomic>
@@ -61,7 +62,7 @@ inline void box_axis(std::vector<Pixel>& p, int w, int h, int radius, bool verti
 }
 // Adaptive long-edge <= 1024 background blur (no upscaling for smaller images).
 template <class Read>
-inline auto background(const Read& source,int w,int h,int outw,int outh,std::atomic_bool* cancel = nullptr) {
+inline auto background(const Read& source,int w,int h,int outw,int outh,std::atomic_bool* cancel = nullptr,int bg=0,bool bar=false) {
   const int max_src = std::max(w, h);
   int bw = w, bh = h;
   if (max_src > 1024) {
@@ -71,7 +72,7 @@ inline auto background(const Read& source,int w,int h,int outw,int outh,std::ato
   }
   const int r = std::max(1, int(std::lround(std::max(bw, bh) * (68.0f / 1024.0f))));
   std::vector<Pixel> p;
-  if (bw == w && bh == h) {
+  if (bg==1 || bg==2) { bw=bh=1; p.resize(1); } else if (bw == w && bh == h) {
     p.resize(size_t(w)*h);
     for (size_t i = 0; i < p.size(); ++i) p[i] = source(i);
   } else {
@@ -81,21 +82,21 @@ inline auto background(const Read& source,int w,int h,int outw,int outh,std::ato
     box_axis(p, bw, bh, r, false, cancel);
     box_axis(p, bw, bh, r, true, cancel);
   }
-  return [p = std::move(p), bw, bh, outw, outh](int x, int y) {
+  return [p = std::move(p), bw, bh, outw, outh, bg, bar, h](int x, int y) {
     const auto q = sample([&](size_t i) { return p[i]; }, bw, bh,
-                          (x+.5f)*bw/outw-.5f, (y+.5f)*bh/outh-.5f);
-    return Pixel{q.r*.8f, q.g*.8f, q.b*.8f};
+                          (x+.5f)*bw/outw-.5f, (y+.5f-(bar && y>=h ? outh-h : 0))*bh/(bar ? h : outh)-.5f);
+    return Pixel{surface(q.r,bg),surface(q.g,bg),surface(q.b,bg)};
   };
 }
 inline float coverage(float px,float py,float x,float y,float w,float h) {
-  const float r=.013f*h;
+  const float r=radius*h;
   const float dx=std::min(px-x,x+w-px);
   const float dy=std::min(py-y,y+h-py);
   // Keep half-pixel distances exact on straight edges, independent of the corner radius.
   const float inset=dx>=r || dy>=r ? std::min(dx,dy) : r-std::hypot(r-dx,r-dy);
   return std::clamp(.5f+inset,0.f,1.f);
 }
-inline std::vector<float> shadow(std::vector<float> mask,int w,int h,float sigma,std::atomic_bool* cancel = nullptr) {
+inline std::vector<float> shadow(std::vector<float> mask,int w,int h,float sigma,std::atomic_bool* cancel = nullptr,float strength=frame::strength) {
   if (w<=0||h<=0||mask.size()!=size_t(w)*h||sigma<=0) throw std::runtime_error("invalid frame shadow");
   int radius=int(std::ceil(3*sigma)); std::vector<double> cdf(size_t(radius)*2+1);
   double sum=0; for(int i=-radius;i<=radius;++i) {double v=std::exp(-double(i)*i/(2*double(sigma)*sigma));cdf[size_t(i+radius)]=v;sum+=v;}
@@ -124,7 +125,7 @@ inline std::vector<float> shadow(std::vector<float> mask,int w,int h,float sigma
   axis(false);
   axis(true);
   detail::parallel_pixel_blocks(mask.size(), [&](size_t begin, size_t end) {
-    for(size_t i=begin;i<end;++i) mask[i]*=.4f;
+    for(size_t i=begin;i<end;++i) mask[i]=1-std::pow(std::clamp(1-strength*mask[i],0.f,1.f),gamma);
   });
   return mask;
 }

@@ -20,6 +20,7 @@ def releasePin = rootProject.file('signing/release-cert-sha256.txt').text.trim()
 if (!(releasePin ==~ /[0-9a-fA-F]{64}/))
     throw new GradleException('Invalid Android release certificate pin')
 android {
+    sourceSets.main.assets.srcDir('../../assets/frame-preview')
     namespace 'org.hdrbridge'
     compileSdk 36
     buildToolsVersion '35.0.0'
@@ -93,3 +94,30 @@ android {
     packaging { jniLibs { useLegacyPackaging false } }
     lint { abortOnError true }
 }
+
+def catalogs = ['shared', 'android'].collect { file("../../localization/${it}.json") }
+def translationDir = layout.buildDirectory.dir('generated/sources/translations')
+def generateTranslations = tasks.register('generateTranslations') {
+    inputs.files(catalogs)
+    outputs.dir(translationDir)
+    doLast {
+        def rows = catalogs.collectMany { new groovy.json.JsonSlurper().parse(it, 'UTF-8') }
+        def keys = new HashSet()
+        def literals = rows.collect { row ->
+            if (row.size() != 6 || !keys.add(row[0]))
+                throw new GradleException("Invalid or duplicate translation: ${row[0]}")
+            '    {' + row.collect { groovy.json.JsonOutput.toJson(it) }.join(', ') + '}'
+        }
+        def target = translationDir.get().file('org/hdrbridge/Translations.java').asFile
+        target.parentFile.mkdirs()
+        target.setText("""package org.hdrbridge;
+final class Translations {
+  static final String[][] ROWS = {
+${literals.join(',\n')}
+  };
+}
+""", 'UTF-8')
+    }
+}
+android.sourceSets.main.java.srcDir(translationDir)
+tasks.named('preBuild').configure { dependsOn(generateTranslations) }

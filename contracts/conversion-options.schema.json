@@ -49,11 +49,20 @@
     "if": { "required": ["photoFrame"], "properties": { "photoFrame": { "const": true } } },
     "then": {
       "properties": {
+        "frameStyle": { "enum": ["outer", "inset", "bar", "overlay"], "default": "outer" },
+        "frameBackground": { "enum": ["blur", "white", "charcoal", "light", "dark"] },
+        "frameCamera": { "type": "boolean", "default": true },
+        "frameParameters": { "type": "boolean", "default": true },
         "frameFontPath": { "type": "string" },
         "frameLogoPath": { "type": "string" },
         "frameCaption1": { "type": "string" },
         "frameCaption2": { "type": "string" }
-      }
+      },
+      "oneOf": [
+        { "properties": { "frameStyle": { "enum": ["outer", "inset"] }, "frameBackground": { "enum": ["blur", "white", "charcoal"] } } },
+        { "required": ["frameStyle"], "properties": { "frameStyle": { "const": "bar" }, "frameBackground": { "enum": ["white", "charcoal", "light", "dark"] } } },
+        { "required": ["frameStyle"], "properties": { "frameStyle": { "const": "overlay" }, "frameBackground": false } }
+      ]
     },
     "$ref": "#/$defs/brightness",
     "oneOf": [

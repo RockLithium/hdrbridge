@@ -1,6 +1,7 @@
 package org.hdrbridge;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
@@ -10,10 +11,13 @@ import android.graphics.RectF;
 import android.view.View;
 
 final class HistogramOverlayView extends View {
-  private static final int BINS = 256;
-  private int[] liveBins = new int[3 * BINS];
-  private boolean hasLive = false;
-  private boolean showCurve = false;
+  private static final int BINS = 256, SIDE = 1024;
+  enum Mode { HISTOGRAM, WAVEFORM, CURVE }
+  private volatile Mode mode = Mode.HISTOGRAM;
+  private final int[] liveBins = new int[3 * BINS];
+  private boolean hasHistogram;
+  private Bitmap waveform;
+  private final Paint wavePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   private double refPeakNits = 203.0;
   private double targetNits = 203.0;
   private double bias = 0.50;
@@ -29,7 +33,7 @@ final class HistogramOverlayView extends View {
   private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Path path = new Path();
 
-  HistogramOverlayView(Context context) {
+  HistogramOverlayView(Context context, Runnable requestRender) {
     super(context);
     bgPaint.setColor(Color.argb(215, 18, 20, 24));
     hdrPaint.setColor(Color.argb(110, 56, 62, 74));
@@ -47,22 +51,44 @@ final class HistogramOverlayView extends View {
     textPaint.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
     dotPaint.setColor(Color.rgb(255, 200, 175));
     setOnClickListener(v -> {
-      showCurve = !showCurve;
+      mode = mode == Mode.HISTOGRAM ? Mode.WAVEFORM : mode == Mode.WAVEFORM ? Mode.CURVE : Mode.HISTOGRAM;
+      if (mode != Mode.CURVE) requestRender.run();
       invalidate();
     });
   }
 
   private float dp(float v) { return v * getResources().getDisplayMetrics().density; }
 
-  void setLiveHistogram(int[] bins) {
-    if (bins != null && bins.length >= 3 * BINS) {
-      System.arraycopy(bins, 0, liveBins, 0, 3 * BINS);
-      hasLive = true;
-    }
+  Mode mode() { return mode; }
+
+  private final int[] histogramOutput = new int[3 * BINS];
+  private int[] waveOutput;
+
+  int[] output(Mode requested) {
+    if (requested == Mode.HISTOGRAM) return histogramOutput;
+    if (waveOutput == null) waveOutput = new int[SIDE * SIDE];
+    return waveOutput;
+  }
+
+  void clearScope() {
+    waveform = null;
+    hasHistogram = false;
     invalidate();
   }
 
-  void setSourceHistogram(int[] bins) { invalidate(); }
+  void setScope(Mode requested, int[] data) {
+    if (requested == Mode.HISTOGRAM) {
+      System.arraycopy(data, 0, liveBins, 0, liveBins.length);
+      hasHistogram = true;
+    } else {
+      if (waveform == null) {
+        waveform = Bitmap.createBitmap(SIDE, SIDE, Bitmap.Config.ARGB_8888);
+        waveform.setHasMipMap(true);
+      }
+      waveform.setPixels(data, 0, SIDE, 0, 0, SIDE, SIDE);
+    }
+    if (mode == requested) invalidate();
+  }
 
   void setParams(double refPeak, double target, double bias, boolean bypass) {
     this.refPeakNits = refPeak;
@@ -106,9 +132,20 @@ final class HistogramOverlayView extends View {
 
     double P = nitsToPq(refPeakNits);
     double T = nitsToPq(targetNits);
-    if (!showCurve) { P = Math.min(P, 1); T = Math.min(T, 1); }
+    if (mode == Mode.HISTOGRAM) { P = Math.min(P, 1); T = Math.min(T, 1); }
 
-    if (showCurve) {
+    if (mode == Mode.WAVEFORM) {
+      float left = dp(26f), top = dp(8f), bottom = h - top;
+      if (waveform != null) canvas.drawBitmap(waveform, null, new RectF(left, top, w - dp(3f), bottom), wavePaint);
+      dashPaint.setColor(Color.argb(105, 190, 200, 218));
+      textPaint.setTextAlign(Paint.Align.RIGHT);
+      textPaint.setTextSize(dp(10f));
+      for (int n : new int[]{0, 10, 203, 1000, 10000}) {
+        float y = bottom - (bottom - top) * (float)nitsToPq(n);
+        canvas.drawLine(left, y, w - dp(3f), y, dashPaint);
+        canvas.drawText(n >= 1000 ? (n / 1000) + "k" : Integer.toString(n), left - dp(3f), y + dp(3.5f), textPaint);
+      }
+    } else if (mode == Mode.CURVE) {
       float padL = dp(28f), padR = dp(10f), padT = dp(10f), padB = dp(18f);
       float gx = padL, gy = padT;
       float gw = Math.max(dp(10f), w - padL - padR);
@@ -168,7 +205,7 @@ final class HistogramOverlayView extends View {
         canvas.drawLine(tx, dp(2f), tx, gh, dashPaint);
       }
 
-      if (hasLive) {
+      if (hasHistogram) {
         double[][] sm = new double[3][BINS];
         double maxV = 1.0;
         for (int c = 0; c < 3; c++) {

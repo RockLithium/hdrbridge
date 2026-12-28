@@ -4,10 +4,12 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" HDRBRIDGE_VERSION LIMIT_COUNT 1)
 project(hdrbridge VERSION ${HDRBRIDGE_VERSION} LANGUAGES CXX)
 include(CTest)
+include(cmake/ui_translations.cmake)
 
 configure_file(cmake/hdrbridge_version.h.in generated/hdrbridge_version.h @ONLY)
-function(hdrbridge_version_resource name description)
-  configure_file(desktop/version.rc.in "generated/${name}_version.rc" @ONLY)
+function(hdrbridge_version_resource target description)
+  set(name hdrbridge)
+  configure_file(desktop/version.rc.in "generated/${target}_version.rc" @ONLY)
 endfunction()
 hdrbridge_version_resource(hdrbridge "HDR Bridge")
 hdrbridge_version_resource(hdrbridge-cli "HDR Bridge CLI")
@@ -79,14 +81,20 @@ target_link_libraries(hdrbridge_core PUBLIC
 )
 
 option(HDRBRIDGE_CLI_DIAGNOSTICS "Enable internal CLI benchmarks and diagnostic encodings" OFF)
-add_executable(hdrbridge-cli core/src/cli.cpp
+add_library(hdrbridge-console SHARED core/src/cli.cpp)
+add_executable(hdrbridge-cli core/src/cli_entry.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/generated/hdrbridge-cli_version.rc")
+set_target_properties(hdrbridge-cli PROPERTIES OUTPUT_NAME hdrbridge
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/bin"
+  MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_dependencies(hdrbridge-cli hdrbridge-console)
 if(HDRBRIDGE_CLI_DIAGNOSTICS)
-  target_compile_definitions(hdrbridge-cli PRIVATE HDRBRIDGE_CLI_DIAGNOSTICS)
+  target_compile_definitions(hdrbridge-console PRIVATE HDRBRIDGE_CLI_DIAGNOSTICS)
 endif()
 target_compile_options(hdrbridge-cli PRIVATE /W4 /permissive- /utf-8)
-target_compile_definitions(hdrbridge-cli PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN HDRBRIDGE_VERSION="${HDRBRIDGE_VERSION}")
-target_link_libraries(hdrbridge-cli PRIVATE hdrbridge_core)
+target_compile_options(hdrbridge-console PRIVATE /W4 /permissive- /utf-8)
+target_compile_definitions(hdrbridge-console PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN HDRBRIDGE_VERSION="${HDRBRIDGE_VERSION}")
+target_link_libraries(hdrbridge-console PRIVATE hdrbridge_core)
 
 add_executable(hdrbridge WIN32
   desktop/src/main.cpp
@@ -98,16 +106,17 @@ target_include_directories(hdrbridge PRIVATE core/src "${CMAKE_CURRENT_BINARY_DI
 target_compile_definitions(hdrbridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_compile_options(hdrbridge PRIVATE /W4 /permissive- /utf-8)
 target_link_options(hdrbridge PRIVATE /MANIFEST:NO)
-target_link_libraries(hdrbridge PRIVATE hdrbridge_core comctl32 comdlg32 shell32 dwmapi uxtheme d3d11 dxgi d3dcompiler winhttp bcrypt oleaut32)
+target_link_libraries(hdrbridge PRIVATE hdrbridge_core Rstrtmgr comctl32 comdlg32 shell32 dwmapi uxtheme d3d11 dxgi d3dcompiler winhttp bcrypt oleaut32)
 add_custom_target(hdrbridge-frame-assets
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" "$<TARGET_FILE_DIR:hdrbridge-cli>/assets/fonts"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" "$<TARGET_FILE_DIR:hdrbridge-console>/assets/fonts"
   COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/frame-logos" "$<TARGET_FILE_DIR:hdrbridge-cli>/assets/frame-logos")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/frame-logos" "$<TARGET_FILE_DIR:hdrbridge-console>/assets/frame-logos")
 
 add_dependencies(hdrbridge hdrbridge-frame-assets)
 add_dependencies(hdrbridge-cli hdrbridge-frame-assets)
-install(TARGETS hdrbridge hdrbridge-cli RUNTIME DESTINATION .)
+install(TARGETS hdrbridge hdrbridge-console RUNTIME DESTINATION . LIBRARY DESTINATION .)
+install(TARGETS hdrbridge-cli RUNTIME DESTINATION bin)
 install(FILES docs/CLI.md DESTINATION .)
 install(DIRECTORY assets/fonts assets/frame-logos DESTINATION assets)
 
@@ -152,7 +161,7 @@ if(BUILD_TESTING)
   target_compile_definitions(hdrbridge-pixel-list-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 
   hdrbridge_test(value-edit preview-value-edit)
-  target_include_directories(hdrbridge-value-edit-tests PRIVATE desktop/src)
+  target_include_directories(hdrbridge-value-edit-tests PRIVATE desktop/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
   target_compile_definitions(hdrbridge-value-edit-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
   target_link_libraries(hdrbridge-value-edit-tests PRIVATE hdrbridge_core comctl32 uxtheme d3d11 dxgi d3dcompiler)
 

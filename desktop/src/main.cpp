@@ -11,6 +11,8 @@
 
 #include <Windows.h>
 #include <windowsx.h>
+#include <aclapi.h>
+#include <restartmanager.h>
 #include <commctrl.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -68,10 +70,12 @@ constexpr UINT WM_APP_TASK_REORDER = WM_APP + 20;
 constexpr UINT WM_APP_PREVIEW_READY = WM_APP + 21;
 constexpr UINT WM_APP_PREVIEW_ERROR = WM_APP + 22;
 constexpr UINT WM_APP_CENTER_COMBO = WM_APP + 24;
+constexpr UINT WM_APP_UPDATE_PEER = WM_APP + 25;
 constexpr UINT WM_APP_QUEUE_SELECT_ALL = WM_APP + 23;
 constexpr UINT_PTR kProgressResetTimer = 1;
 constexpr UINT_PTR kUpdateCheckTimer = 2;
 constexpr UINT_PTR kActivityTimer = 3;
+constexpr UINT_PTR kSetupTimer = 4;
 constexpr wchar_t kLayoutRegistryPath[] = L"Software\\HDR Bridge\\Desktop";
 constexpr UINT ID_CONTEXT_OPEN = 4001;
 constexpr UINT ID_CONTEXT_FOLDER = 4002;
@@ -406,7 +410,64 @@ void select_format(HWND combo, int id) {
   SendMessageW(combo, CB_SETCURSEL, row == std::end(kFormatOrder) ? 0 : row - kFormatOrder, 0);
 }
 
+struct FramePreferences {
+  struct Layout { const wchar_t* name; int first, count; };
+  static constexpr Layout layouts[]={{L"Outer",0,3},{L"Inset",0,3},{L"Bar",1,4},{L"Overlay",0,0}};
+  static constexpr int count=int(std::size(layouts));
+  int style=0, bg[count]={}, hidden[count]={};
+  FramePreferences() { for(int i=0;i<count;++i) bg[i]=layouts[i].first; }
+  int card(int i) const {
+    if(i<0) return 0;
+    int start=1, stride=1;
+    for(int n=0;n<count;++n) {
+      int length=std::max(1,layouts[n].count);
+      if(n<i) start+=length;
+      stride+=length;
+    }
+    return start+bg[i]-layouts[i].first+stride*hidden[i];
+  }
+  bool operator==(const FramePreferences&) const = default;
+  void apply(hdrbridge::ConversionOptions& o) const {
+    o.frame_style=style;
+    o.frame_background=bg[style];
+    o.frame_camera=!(hidden[style]&1);
+    o.frame_parameters=!(hidden[style]&2);
+  }
+  void load_task(const hdrbridge::ConversionOptions& o) {
+    style=o.frame_style;
+    bg[style]=o.frame_background;
+    hidden[style]=(!o.frame_camera)+2*(!o.frame_parameters);
+  }
+  void save() const {
+    RegSetKeyValueW(HKEY_CURRENT_USER,kLayoutRegistryPath,L"FramePresets",REG_BINARY,this,sizeof(*this));
+  }
+  void read() {
+    int stored[1+2*count]{};
+    DWORD size=sizeof(stored);
+    FramePreferences v;
+    if(RegGetValueW(HKEY_CURRENT_USER,kLayoutRegistryPath,L"FramePresets",RRF_RT_REG_BINARY,nullptr,stored,&size)!=ERROR_SUCCESS ||
+       size<3*sizeof(int) || (size-sizeof(int))%(2*sizeof(int))!=0) return;
+    const int n=(int(size/sizeof(int))-1)/2;
+    v.style=stored[0];
+    if(v.style<0 || v.style>=n) return;
+    for(int i=0;i<n;++i) {
+      v.bg[i]=stored[1+i];
+      v.hidden[i]=stored[1+n+i];
+      if(v.hidden[i]<0 || v.hidden[i]>3 || v.bg[i]<layouts[i].first ||
+         v.bg[i]>=layouts[i].first+std::max(1,layouts[i].count)) return;
+    }
+    *this=v;
+  }
+};
+struct FrameText {
+  SourceStamp stamp{};
+  std::string camera, parameters;
+};
 struct AppState {
+  FramePreferences frame_defaults,task_frame;
+  FrameText task_text;
+  std::map<std::filesystem::path,FrameText> captions;
+  HWND frame_popup=nullptr;
   SourceColors colors;
   std::atomic<hdrbridge::WorkingFormat> task_format{hdrbridge::WorkingFormat::pq16};
   PixelList files_view, tasks_view;
@@ -453,6 +514,10 @@ struct AppState {
   int activity_angle = 90;
   HWND title = nullptr;
   HWND version = nullptr;
+  const std::filesystem::path install_dir = hdrbridge::app_update::installation_directory();
+  using Handle = std::unique_ptr<void, decltype(&CloseHandle)>;
+  Handle setup_process{nullptr, CloseHandle};
+  Handle setup_ready{nullptr, CloseHandle};
   bool update_busy = false;
   bool update_manual_requested = false;
   bool update_prompt_open = false;
@@ -522,6 +587,7 @@ struct AppState {
   HWND update_owner() const { return settings_window ? settings_window : window; }
   HWND working_format_control = nullptr;
   DWORD appearance = 0;
+  DWORD scope_resolution = 0;
   bool dark = false;
   int right_panel_width = 620;
   int tri_left_width = 500;
@@ -610,9 +676,15 @@ const wchar_t* ui_english_font_family() {
 }
 
 const wchar_t* ui_cjk_font_family() {
+  static const wchar_t* japanese = []() -> const wchar_t* {
+    for (const auto* face : {L"Yu Gothic UI", L"Meiryo UI", L"Yu Gothic", L"MS UI Gothic", L"MS Gothic"})
+      if (font_available(face)) return face;
+    return nullptr;
+  }();
+  if (ui::current_language().script == ui::LabelScript::japanese && japanese) return japanese;
   static const wchar_t* family = font_available(L"Microsoft YaHei UI")
       ? L"Microsoft YaHei UI"
-      : (font_available(L"Microsoft YaHei") ? L"Microsoft YaHei" : L"Segoe UI");
+      : (font_available(L"Microsoft YaHei") ? L"Microsoft YaHei" : (japanese ? japanese : L"Segoe UI"));
   return family;
 }
 
@@ -1117,7 +1189,7 @@ void apply_fonts(AppState* state) {
   state->small_cjk_font = next_small_cjk;
   state->title_font = next_title;
   state->version_font = next_version;
-  if (state->edit_workbench) state->edit_workbench->set_fonts(next, next_cjk);
+  if (state->edit_workbench) state->edit_workbench->set_fonts(next, next_cjk, next_small);
   refresh_rich_mixed_style(state->inspector, state->font, state->surface_color, state->text_color);
   refresh_rich_mixed_style(state->log, state->font, state->surface_color, state->text_color);
   refresh_rich_mixed_style(state->base_name, state->font, state->surface_color, state->text_color);
@@ -1395,6 +1467,8 @@ void load_conversion_settings(AppState* state) {
     state->format_options[static_cast<size_t>(i)] = default_format_options(i);
   }
   state->active_format = 0;
+  state->photo_frame_enabled=false;
+  state->edit_workbench->set_frame_preview(false);
   state->use_suffix_enabled = true;
 
   auto json_int = [](const nlohmann::json& obj, const char* key, int fallback) {
@@ -1533,6 +1607,8 @@ void reset_conversion_settings(AppState* state) {
     state->format_options[static_cast<size_t>(i)] = default_format_options(i);
   }
   state->active_format = 0;
+  state->photo_frame_enabled=false;
+  state->edit_workbench->set_frame_preview(false);
   state->use_suffix_enabled = true;
   state->last_encoding_format = -1;
   select_format(state->format, 0);
@@ -1791,6 +1867,12 @@ int rich_frame_radius(HWND control) {
   return (GetWindowLongPtrW(control, GWL_STYLE) & ES_MULTILINE) ? 6 : 5;
 }
 
+// Keep vertical padding outside the RichEdit client so scrolling cannot copy text into it.
+int rich_vertical_inset(HWND control) {
+  return (GetWindowLongPtrW(control, GWL_STYLE) & ES_MULTILINE)
+      ? 1 + MulDiv(6, GetDpiForWindow(control), 96) : 1;
+}
+
 LRESULT CALLBACK panel_frame(HWND control, UINT message, WPARAM wparam,
                              LPARAM lparam, UINT_PTR, DWORD_PTR data) {
   const auto* s = reinterpret_cast<const AppState*>(data);
@@ -1807,7 +1889,8 @@ LRESULT CALLBACK panel_frame(HWND control, UINT message, WPARAM wparam,
     if (dc) {
       const int radius = rich_frame_radius(control);
       // Leave the client and native scrollbar untouched during frame painting.
-      ExcludeClipRect(dc, radius, 1, bounds.right - radius, bounds.bottom - 1);
+      const int inset = rich_vertical_inset(control);
+      ExcludeClipRect(dc, radius, inset, bounds.right - radius, bounds.bottom - inset);
       FillRect(dc, &bounds, s->background_brush);
       rounded_box(dc, bounds, s->surface_color, outline(s->dark, GetFocus() == control), radius);
       ReleaseDC(control, dc);
@@ -2003,7 +2086,7 @@ void update_rich_insets(HWND control) {
   if ((style & ES_MULTILINE) != 0) {
     RECT rc{};
     GetClientRect(control, &rc);
-    InflateRect(&rc, rich_frame_radius(control) - 1 - MulDiv(8, dpi, 96), -MulDiv(6, dpi, 96));
+    InflateRect(&rc, rich_frame_radius(control) - 1 - MulDiv(8, dpi, 96), 0);
     SendMessageW(control, EM_SETRECT, 0, reinterpret_cast<LPARAM>(&rc));
   } else {
     SendMessageW(control, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
@@ -2019,7 +2102,7 @@ LRESULT CALLBACK rich_edit_subclass(HWND control, UINT message, WPARAM wparam,
     if (lparam) {
       RECT* client = wparam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0]
                             : reinterpret_cast<RECT*>(lparam);
-      InflateRect(client, -rich_frame_radius(control), -1);
+      InflateRect(client, -rich_frame_radius(control), -rich_vertical_inset(control));
     }
     return res;
   }
@@ -2412,7 +2495,10 @@ void clear_preview(AppState* state) {
   cancel_preview(state);
   ++state->preview_generation;
   state->preview_source.clear();
-  if (state->edit_workbench) state->edit_workbench->clear_image();
+  if (state->edit_workbench) {
+    if (state->inputs.empty()) state->edit_workbench->release_scope();
+    state->edit_workbench->clear_image();
+  }
 }
 
 std::wstring cached_gainmap_export_extension(const AppState* state,
@@ -2487,6 +2573,23 @@ void update_luma_summary(AppState* state) {
   ui::set_text(state->luma_summary, text.c_str());
 }
 
+void frame_config(AppState* s,const std::filesystem::path& path,hdrbridge::ConversionOptions& o) {
+  const bool editing=s->editing_task>=0;
+  (editing?s->task_frame:s->frame_defaults).apply(o);
+  o.frame_caption1.clear(); o.frame_caption2.clear();
+  if(editing) {
+    o.frame_caption1=s->task_text.camera; o.frame_caption2=s->task_text.parameters;
+  } else if(auto it=s->captions.find(path);it!=s->captions.end()) {
+    if(it->second.stamp!=source_stamp(path)) { s->captions.erase(it); return; }
+    o.frame_caption1=it->second.camera; o.frame_caption2=it->second.parameters;
+  }
+}
+void sync_frame(AppState* s) {
+  hdrbridge::ConversionOptions o;
+  frame_config(s,s->input,o);
+  s->edit_workbench->frame_options(o);
+}
+
 TaskOptions capture_task_options(AppState* state) {
   TaskOptions captured;
   const int index = std::clamp(
@@ -2495,6 +2598,7 @@ TaskOptions capture_task_options(AppState* state) {
   captured.mode = mode_for_index(index);
   auto& options = captured.conversion;
   options.mode = narrow(captured.mode);
+  frame_config(state,state->input,options);
   options.photo_frame = (index != 6) && state->photo_frame_enabled;
   options.luma_mode = index == 6 ? "identity" : state->luma_mode;
   options.luma_target_nits = state->luma_target_nits;
@@ -2623,6 +2727,7 @@ void restore_queue_add_ui(AppState* state) {
   }
   const auto& selected_source = state->inputs[selected_source_index(state)];
   state->input = selected_source;
+  sync_frame(state);
   const std::wstring source_text = selected_source.wstring();
   ui::send(state->source_path, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(source_text.c_str()));
   set_rich_editable_text(state, state->base_name,
@@ -2652,6 +2757,7 @@ void restore_main_options_after_edit(AppState* state) {
   state->luma_midtone_follow = state->backup_luma_midtone_follow;
   state->luma_color_boost = state->backup_luma_color_boost;
   state->photo_frame_enabled = state->backup_photo_frame_enabled;
+  sync_frame(state);
   state->has_main_backup = false;
   state->last_encoding_format = -1;
   if (state->edit_workbench) {
@@ -2719,6 +2825,7 @@ void add_or_update_task(AppState* state) {
         ConversionTask task;
         task.source = state->inputs[static_cast<size_t>(source_index)];
         task.options = options;
+        frame_config(state,task.source,task.options.conversion);
         if (selected.size() > 1u || state->inputs.size() > 1u) task.options.base_name.clear();
         try {
           task.output = task_output_path(task.source, task.options,
@@ -2909,9 +3016,12 @@ void toggle_preview_fullscreen(AppState* s) {
 }
 
 constexpr int min_export_width = 380;
+constexpr int queue_button_width = 92;
+constexpr int queue_button_gap = 6;
+constexpr int queue_actions_width = 3 * queue_button_width + 2 * queue_button_gap;
 
 int min_files_width(UINT dpi) {
-  return 274 + std::max(54, MulDiv(48, dpi, 96));
+  return queue_actions_width + 12 + std::max(54, MulDiv(48, dpi, 96));
 }
 
 int min_preview_width(UINT dpi) {
@@ -3095,15 +3205,11 @@ void layout(AppState* s, int width, int height) {
     if (ctl) ShowWindow(ctl, left_vis);
   }
   if (show_left) {
-    constexpr int add_width = 86;
-    constexpr int queue_button_width = 82;
-    constexpr int queue_button_gap = 6;
-    constexpr int queue_actions_width = add_width + 2 * (queue_button_width + queue_button_gap);
     const int queue_actions_x = margin + left_width - queue_actions_width;
-    const int remove_x = queue_actions_x + add_width + queue_button_gap;
+    const int remove_x = queue_actions_x + queue_button_width + queue_button_gap;
     defer_move(s->queue_label, margin, content_top + 3,
                std::clamp(left_width - queue_actions_width - 12, 40, 120), section_height);
-    defer_move(s->open, queue_actions_x, content_top, add_width, 30);
+    defer_move(s->open, queue_actions_x, content_top, queue_button_width, 30);
     defer_move(s->remove, remove_x, content_top, queue_button_width, 30);
     defer_move(s->clear, remove_x + queue_button_width + queue_button_gap,
                content_top, queue_button_width, 30);
@@ -3512,6 +3618,7 @@ void remove_selected_source(AppState* state) {
       cancel_preview(state);
     }
     hdrbridge::discard_cached_input(removed);
+    state->captions.erase(removed);
     state->inputs.erase(state->inputs.begin() + index);
     if (static_cast<size_t>(index) < state->input_infos.size()) {
       state->input_infos.erase(state->input_infos.begin() + index);
@@ -3549,6 +3656,7 @@ void remove_selected_source(AppState* state) {
 void clear_sources(AppState* state) {
   if (state->running) return;
   state->editing_task = -1;
+  state->captions.clear();
   state->inputs.clear();
   state->input_infos.clear();
   state->input_statuses.clear();
@@ -3750,6 +3858,108 @@ void set_update_available_indicator(AppState* state, bool available) {
   layout(state, client.right, client.bottom);
 }
 
+// Setup may run under a different administrator account after the UAC prompt.
+bool allow_setup_access(HANDLE object, DWORD permissions) {
+  alignas(DWORD) BYTE admins[SECURITY_MAX_SID_SIZE];
+  DWORD size = sizeof(admins);
+  if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size)) return false;
+
+  PACL existing = nullptr;
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (GetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                      &existing, nullptr, &descriptor) != ERROR_SUCCESS) return false;
+  std::unique_ptr<void, decltype(&LocalFree)> free_descriptor(descriptor, LocalFree);
+  if (!existing) return true;  // A null DACL already allows access.
+
+  EXPLICIT_ACCESSW entry{};
+  entry.grfAccessPermissions = permissions;
+  entry.grfAccessMode = GRANT_ACCESS;
+  BuildTrusteeWithSidW(&entry.Trustee, admins);
+  PACL updated = nullptr;
+  if (SetEntriesInAclW(1, &entry, existing, &updated) != ERROR_SUCCESS) return false;
+  std::unique_ptr<void, decltype(&LocalFree)> free_acl(updated, LocalFree);
+  return SetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+                         nullptr, nullptr, updated, nullptr) == ERROR_SUCCESS;
+}
+
+// Restart Manager identifies blockers even when their window is on another desktop.
+// Only cooperate with our own executable. Never terminate an arbitrary file owner.
+bool close_update_peers(const std::filesystem::path& directory) {
+  const auto exe = directory / L"hdrbridge.exe";
+  const auto cli = directory / L"bin" / L"hdrbridge.exe";
+  DWORD session = 0;
+  WCHAR key[CCH_RM_SESSION_KEY + 1]{};
+  if (RmStartSession(&session, 0, key) != ERROR_SUCCESS) return false;
+  struct SessionGuard {
+    DWORD session;
+    ~SessionGuard() { RmEndSession(session); }
+  } guard{session};
+  const WCHAR* files[] = {exe.c_str(), cli.c_str()};
+  if (RmRegisterResources(session, 2, files, 0, nullptr, 0, nullptr) != ERROR_SUCCESS) return false;
+
+  struct Peer { AppState::Handle process; HWND window; DWORD pid; };
+  std::vector<Peer> peers;
+  std::vector<RM_PROCESS_INFO> owners(8);
+  const auto deadline = GetTickCount64() + 15000;
+  auto request = [&](const Peer& peer, bool close) {
+    if (WaitForSingleObject(peer.process.get(), 0) == WAIT_OBJECT_0) return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(peer.window, &pid);
+    DWORD_PTR answer = 0;
+    return pid == peer.pid && GetTickCount64() < deadline &&
+        SendMessageTimeoutW(peer.window, WM_APP_UPDATE_PEER, close, pid,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &answer) && answer == 1;
+  };
+  for (;;) {
+    UINT needed = 0, count = static_cast<UINT>(owners.size());
+    DWORD reason = 0;
+    const DWORD result = RmGetList(session, &needed, &count, owners.data(), &reason);
+    if (result == ERROR_MORE_DATA && needed > owners.size()) {
+      owners.resize(needed);
+      continue;
+    }
+    if (result != ERROR_SUCCESS || GetTickCount64() >= deadline) return false;
+    for (UINT i = 0; i < count; ++i) {
+      const auto& owner = owners[i].Process;
+      const DWORD pid = owner.dwProcessId;
+      if (pid == GetCurrentProcessId()) continue;
+      AppState::Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid), CloseHandle);
+      // Restart Manager can still list an exited peer on the second pass.
+      if (!process && GetLastError() == ERROR_INVALID_PARAMETER) continue;
+      if (!process) return false;
+      if (WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0) continue;
+      FILETIME created{}, exit{}, kernel{}, user{};
+      if (!GetProcessTimes(process.get(), &created, &exit, &kernel, &user) ||
+          CompareFileTime(&created, &owner.ProcessStartTime) != 0) return false;
+      std::wstring path(32768, L'\0');
+      DWORD len = static_cast<DWORD>(path.size());
+      if (!QueryFullProcessImageNameW(process.get(), 0, path.data(), &len) ||
+          _wcsicmp(path.c_str(), exe.c_str()) != 0) return false;
+      HWND window = nullptr;
+      DWORD window_pid = 0;
+      while ((window = FindWindowExW(nullptr, window, kWindowClass, nullptr))) {
+        GetWindowThreadProcessId(window, &window_pid);
+        if (window_pid == pid) break;
+      }
+      if (!window) return false;
+      peers.push_back({std::move(process), window, pid});
+    }
+    if (peers.empty()) return true;
+    for (const auto& peer : peers) if (!request(peer, false)) return false;
+    for (const auto& peer : peers) if (!request(peer, true)) return false;
+    for (const auto& peer : peers) {
+      const auto now = GetTickCount64();
+      if (now >= deadline || WaitForSingleObject(peer.process.get(), static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0)
+        return false;
+    }
+    peers.clear();
+  }
+}
+
+void log_update_ready(AppState* state) {
+  append_log(state, HB_UI("Update ready. Click the version when idle to install."));
+}
+
 void launch_ready_update(AppState* state) {
   if (!state->ready_installer || state->running) return;
   if (state->settings_window) {
@@ -3757,15 +3967,51 @@ void launch_ready_update(AppState* state) {
     SendMessageW(state->settings_window, WM_CLOSE, 0, 0);
     return;
   }
+  if (state->install_dir.empty() || state->setup_process) return;
+  const auto& installer = *state->ready_installer;
   std::string error;
-  if (!hdrbridge::app_update::launch_installer(*state->ready_installer, &error)) {
+  if (!hdrbridge::app_update::verify_installer(installer.path, installer.sha256, installer.size, &error)) {
     state->ready_installer.reset();
     ui::message_box(state->window, widen(error).c_str(), HB_UI("Update failed"), MB_OK | MB_ICONERROR);
-  } else PostMessageW(state->window, WM_CLOSE, 0, 0);
+    return;
+  }
+
+  // Setup signals only after elevation and target validation. Cancelling UAC keeps this session.
+  const auto pid = std::to_wstring(GetCurrentProcessId());
+  const auto event_name = L"Local\\HDRBridgeUpdate-" + pid;
+  const auto ready = CreateEventW(nullptr, TRUE, FALSE, event_name.c_str());
+  const bool duplicate = GetLastError() == ERROR_ALREADY_EXISTS;
+  state->setup_ready.reset(ready);
+  const auto marker = state->install_dir / L"installed.dat";
+  const bool current_user = GetPrivateProfileIntW(L"Install", L"CurrentUser", 0, marker.c_str()) != 0;
+  const auto args = L"/SP- /SILENT /NORESTART /NOCLOSEAPPLICATIONS /UPDATEPID=" + pid +
+                    L" /UPDATEPATH=\"" + state->install_dir.wstring() + L"\"" + (current_user ? L" /CURRENTUSER" : L"");
+  SHELLEXECUTEINFOW info{sizeof(info)};
+  info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+  info.hwnd = state->window;
+  info.lpVerb = L"open";
+  info.lpFile = installer.path.c_str();
+  info.lpParameters = args.c_str();
+  info.nShow = SW_SHOWNORMAL;
+  const bool prepared = ready && !duplicate &&
+      (current_user || (allow_setup_access(ready, EVENT_MODIFY_STATE | SYNCHRONIZE) &&
+                        allow_setup_access(GetCurrentProcess(), SYNCHRONIZE))) &&
+      SetTimer(state->window, kSetupTimer, 150, nullptr);
+  const bool launched = prepared && ShellExecuteExW(&info);
+  if (!launched || !info.hProcess) {
+    const bool cancelled = prepared && !launched && GetLastError() == ERROR_CANCELLED;
+    KillTimer(state->window, kSetupTimer);
+    state->setup_ready.reset();
+    if (cancelled) log_update_ready(state);
+    else ui::message_box(state->window, HB_UI("Could not launch the installer."), HB_UI("Update failed"), MB_OK | MB_ICONERROR);
+    return;
+  }
+  state->setup_process.reset(info.hProcess);
+  EnableWindow(state->window, FALSE);
 }
 
 void start_update_check(AppState* state, bool manual) {
-  if (state->update_busy || state->update_prompt_open) {
+  if (state->setup_process || state->update_busy || state->update_prompt_open) {
     if (manual) {
       state->update_manual_requested = true;
       append_log(state, HB_UI("An update check or download is already in progress."));
@@ -3787,7 +4033,7 @@ void start_update_check(AppState* state, bool manual) {
       } else {
         state->update_prompt_open = true;
         const int choice = ui::message_box(
-            state->update_owner(), HB_UI("The installer was verified. Launch it now?"),
+            state->update_owner(), HB_UI("Install the update and restart HDR Bridge?"),
             HB_UI("Update ready"), MB_YESNO | MB_ICONQUESTION);
         state->update_prompt_open = false;
         if (choice == IDYES) launch_ready_update(state);
@@ -3830,10 +4076,10 @@ void start_update_check(AppState* state, bool manual) {
   }).detach();
 }
 
-void change_language(AppState* state, bool chinese) {
+void change_language(AppState* state, ui::Language language) {
   HWND window = state->window;
-  if (chinese == ui::chinese) return;
-  ui::chinese = chinese;
+  if (language == ui::language) return;
+  ui::language = language;
   ui::apply_dialog_language();
   ui::refresh();
   apply_fonts(state);
@@ -3849,6 +4095,7 @@ void change_language(AppState* state, bool chinese) {
 }
 
 }  // namespace
+#include "frame_picker.h"
 #include "input_dialog.h"
 namespace {
 
@@ -3881,7 +4128,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->reset_layout = add_control(window, L"BUTTON", HB_UI("Reset layout"), BS_PUSHBUTTON, IDC_RESET_LAYOUT);
     owned->reset_settings = add_control(window, L"BUTTON", HB_UI("Reset settings"), BS_PUSHBUTTON, IDC_RESET_SETTINGS);
     owned->edit_workbench = std::make_unique<hdrbridge::desktop::EditWorkbench>();
+    owned->frame_defaults.read();
     owned->edit_workbench->create(window);
+    owned->edit_workbench->on_frame_menu=[raw=owned.get()](HWND anchor){ open_frame_popup(raw,anchor); };
+    owned->scope_resolution = std::min<DWORD>(3, read_layout_value(L"ScopeResolution").value_or(0));
+    owned->edit_workbench->set_scope_resolution(owned->scope_resolution);
     {
       wchar_t exe[MAX_PATH]{};
       GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -4140,6 +4391,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
   }
   if (!state) return DefWindowProcW(window, message, wparam, lparam);
   switch (message) {
+    case WM_APP_UPDATE_PEER:
+      if (static_cast<DWORD>(lparam) != GetCurrentProcessId() || state->running ||
+          state->setup_process || state->update_busy || state->update_prompt_open ||
+          state->settings_window || !IsWindowEnabled(window)) return 0;
+      if (wparam) {
+        ReplyMessage(1);
+        SendMessageW(window, WM_CLOSE, 0, 0);
+      }
+      return 1;
     case WM_SETCURSOR:
       if (reinterpret_cast<HWND>(wparam) == state->version || reinterpret_cast<HWND>(wparam) == state->title) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -4252,6 +4512,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       }
       set_update_available_indicator(state, true);
       schedule_update_check_timer(state);
+      if (state->install_dir.empty()) {
+        state->offered_update_version = result->release->version;
+        if (!result->manual || state->update_prompt_open) return 0;
+        const auto prompt = HB_UI("Version ") + widen(result->release->version) +
+            HB_UI(" is available. Open GitHub Releases to download the portable ZIP?");
+        state->update_prompt_open = true;
+        const int choice = ui::message_box(state->update_owner(), prompt.c_str(), HB_UI("Update available"), MB_YESNO | MB_ICONQUESTION);
+        state->update_prompt_open = false;
+        if (choice == IDYES) {
+          const auto url = widen(result->release->html_url);
+          if (reinterpret_cast<INT_PTR>(ShellExecuteW(window, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            ui::message_box(state->update_owner(), url.c_str(), HB_UI("Update available"), MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+      }
       if (!result->manual) {
         if (state->settings_window) return 0;
         if (state->offered_update_version == result->release->version) return 0;
@@ -4264,7 +4539,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         state->offered_update_version = result->release->version;
       }
       if (state->update_prompt_open) return 0;
-      const auto prompt = HB_UI("Version ") + widen(result->release->version) + HB_UI(" is available. Download the installer?");
+      const auto prompt = HB_UI("Version ") + widen(result->release->version) + HB_UI(" is available. Download and install it? All HDR Bridge windows will close.");
       state->update_prompt_open = true;
       const int download_choice = ui::message_box(state->update_owner(), prompt.c_str(), HB_UI("Update available"), MB_YESNO | MB_ICONQUESTION);
       state->update_prompt_open = false;
@@ -4293,14 +4568,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       schedule_update_check_timer(state);
       const auto installer = *result->path;
       state->ready_installer = installer;
-      if (state->running) {
-        append_log(state, HB_UI("Update installer ready. Click the version after conversion to install."));
+      if (state->running || !IsWindowEnabled(state->update_owner())) {
+        log_update_ready(state);
         return 0;
       }
-      state->update_prompt_open = true;
-      const int launch_choice = ui::message_box(state->update_owner(), HB_UI("The installer was verified. Launch it now?"), HB_UI("Update ready"), MB_YESNO | MB_ICONQUESTION);
-      state->update_prompt_open = false;
-      if (launch_choice == IDYES) launch_ready_update(state);
+      launch_ready_update(state);
       return 0;
     }
     case WM_APP_TASK_REORDER: {
@@ -4734,7 +5006,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             refresh_current_source(state, true);
           } else {
             cancel_preview(state);
-            if (state->edit_workbench) state->edit_workbench->show(false);
+            if (state->edit_workbench) {
+              state->edit_workbench->show(false);
+              state->edit_workbench->release_scope();
+            }
           }
           ui::set_text(state->preview_toggle,
                          state->preview_enabled ? HB_UI("Hide") : HB_UI("Preview"));
@@ -4805,8 +5080,12 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
               state->has_main_backup = true;
             }
             const auto& task = state->conversion_tasks[static_cast<size_t>(selected)];
+            state->task_frame=state->frame_defaults;
+            state->task_frame.load_task(task.options.conversion);
+            state->task_text={{},task.options.conversion.frame_caption1,task.options.conversion.frame_caption2};
             state->editing_task = selected;
             state->input = task.source;
+            sync_frame(state);
             state->luma_mode = task.options.conversion.luma_mode;
             state->luma_target_nits = task.options.conversion.luma_target_nits;
             state->luma_multiplier = task.options.conversion.luma_multiplier;
@@ -5055,6 +5334,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           reinterpret_cast<PreviewPayload*>(lparam));
       if (payload->generation == state->preview_generation && state->preview_enabled) {
         if (state->edit_workbench) {
+          sync_frame(state);
           state->edit_workbench->set_image(payload->image, std::move(payload->mip_levels));
         }
       }
@@ -5232,6 +5512,24 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       return 0;
     }
     case WM_TIMER:
+      if (wparam == kSetupTimer && state->setup_process) {
+        if (WaitForSingleObject(state->setup_process.get(), 0) != WAIT_TIMEOUT) {
+          KillTimer(window, kSetupTimer);
+          state->setup_process.reset();
+          state->setup_ready.reset();
+          log_update_ready(state);
+          EnableWindow(window, TRUE);
+          SetForegroundWindow(window);
+        } else if (!state->running && WaitForSingleObject(state->setup_ready.get(), 0) == WAIT_OBJECT_0) {
+          if (!close_update_peers(state->install_dir)) {
+            ResetEvent(state->setup_ready.get());
+            return 0;
+          }
+          KillTimer(window, kSetupTimer);
+          SendMessageW(window, WM_CLOSE, 0, 0);
+        }
+        return 0;
+      }
       if (wparam == kActivityTimer) {
         const int target = state->activity_collapsed ? 0 : 90;
         state->activity_angle += std::clamp(target - state->activity_angle, -12, 12);
@@ -5468,15 +5766,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int show)
       if (main_state && main_state->edit_workbench)
         main_state->edit_workbench->commit_value_if_outside(message.hwnd);
     }
-    if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE) {
+    if (message.message == WM_KEYDOWN && message.wParam == VK_F11 &&
+        GetAncestor(message.hwnd, GA_ROOT) == window &&
+        !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_SHIFT) & 0x8000)) {
+      auto* main_state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+      if (main_state && main_state->preview_enabled) {
+        if (!(message.lParam & (1L << 30))) toggle_preview_fullscreen(main_state);
+        continue;
+      }
+    }
+    if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
+        GetAncestor(message.hwnd, GA_ROOT) == window && !(message.lParam & (1L << 30))) {
       auto* main_state = reinterpret_cast<AppState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
       wchar_t focus_class[64]{};
-      const bool in_edit = GetClassNameW(message.hwnd, focus_class, 64) > 0 &&
-                           _wcsicmp(focus_class, L"Edit") == 0;
-      if (main_state && main_state->preview_fullscreen && !in_edit) {
+      GetClassNameW(message.hwnd, focus_class, 64);
+      const bool local_escape = _wcsicmp(focus_class, L"Edit") == 0 ||
+          (_wcsicmp(focus_class, WC_COMBOBOXW) == 0 && SendMessageW(message.hwnd, CB_GETDROPPEDSTATE, 0, 0));
+      if (main_state && main_state->preview_fullscreen && !local_escape) {
         toggle_preview_fullscreen(main_state);
         continue;
       }
+      if (main_state && !local_escape && main_state->edit_workbench &&
+          main_state->edit_workbench->unpin_probe()) continue;
+    }
+    if(message.message==WM_KEYDOWN && message.wParam==VK_ESCAPE) {
+      auto root=GetAncestor(message.hwnd,GA_ROOT);
+      if(GetPropW(root,L"FramePopup")) { DestroyWindow(root); continue; }
     }
     TranslateMessage(&message);
     DispatchMessageW(&message);

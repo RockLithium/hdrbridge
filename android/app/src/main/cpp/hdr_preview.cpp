@@ -1,3 +1,4 @@
+#include "frame_presets.h"
 #include "finite_float.h"
 #include "hdr_preview.h"
 #include "hdrbridge_core.h"
@@ -5,7 +6,7 @@
 #include <android/native_window.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
@@ -134,6 +135,7 @@ struct FrameOverlayMeta {
   float h_norm = 0.0f;
   float radius_norm = 0.0f;
   float shadow_sigma_norm = 0.0f;
+  float captionScale=1.f;
 };
 }
 struct Renderer::Impl {
@@ -156,7 +158,7 @@ struct Renderer::Impl {
   struct Uniforms {
     GLint image0 = -1, image1 = -1, bgTex = -1, overlayTex = -1;
     GLint lodBlend = -1, mode = -1, flip = -1, headroom = -1, peak = -1;
-    GLint map0 = -1, fbox = -1, fprm = -1;
+    GLint lens = -1, map0 = -1, fbox = -1, fprm = -1;
     GLint linearWorking = -1, lumaBypass = -1, frameEnabled = -1, framePass = -1, imgAspect = -1;
     GLint fullUvRect = -1, bounds = -1, sampleRect0 = -1, sampleRect1 = -1;
   } uniforms;
@@ -173,12 +175,17 @@ struct Renderer::Impl {
   float lumaColorBoost = 0.0f;
   bool fp32 = false;
   bool lumaBypass = false;
+  ConversionOptions frameOptions;
   bool frameEnabled = false;
   uint64_t bgDirtyGen = 1;
   uint64_t bgUploadedGen = 0;  // GL thread only
-  std::array<int, 768> histBins{};
+  preview::RgbScope scope;
+  GLuint scopePrograms[2]{}, scopeBuffers[2]{}, clearProgram = 0;
+  std::array<float, 4> renderedMap{};
+  float photoX = 0, photoY = 0, photoScale = 0, cornerRadius = 0;
+  std::array<double,4> pixel(unsigned x, unsigned y) const;
+  bool computeScope(const preview::ScopeGrid& grid, int resolution, bool wave);
   std::shared_ptr<const SampleList> bgSrc20;
-  std::shared_ptr<const SampleList> histSample20;
   int bgW = 0, bgH = 0;
   GLuint bgTex = 0;  // GL thread only
   GLuint frameOverlayTex = 0;  // GL thread only
@@ -371,7 +378,7 @@ bool Renderer::decode(const std::string& path, uint32_t limit, std::string& erro
       auto bgSrc = std::make_shared<SampleList>(static_cast<size_t>(bgW) * static_cast<size_t>(bgH));
       {
         // Sample from the coarsest box-filtered mip level whose long edge is still >= 144 px
-        // to avoid nearest-neighbor aliasing in both the blurred background and histograms.
+        // to avoid nearest-neighbor aliasing in the blurred background.
         preview::MipLevel* chosenMip = nullptr;
         for (auto& mip : mipLevels) {
           if (std::max(mip.width, mip.height) >= 144u) chosenMip = &mip;
@@ -424,20 +431,6 @@ bool Renderer::decode(const std::string& path, uint32_t limit, std::string& erro
           }
         }
       }
-      auto histSample = std::make_shared<SampleList>();
-      const size_t histStep = std::max<size_t>(1, bgSrc->size() / 16384u);
-      histSample->reserve((bgSrc->size() + histStep - 1u) / histStep);
-      for (size_t i = 0; i < bgSrc->size(); i += histStep) histSample->push_back((*bgSrc)[i]);
-      // Compute initial histogram using the exact same Rec.2020 + alpha-weighted sample set
-      // and PQ encoding as computeLiveHistogram() so identity/bypass histograms match 1:1.
-      std::array<int, 768> bins{};
-      for (const auto& c : *histSample) {
-        for (int ch = 0; ch < 3; ++ch) {
-          const double pq = nitsToPq(c[ch] * c[3]);
-          const int bin = std::clamp(static_cast<int>(pq * 255.0), 0, 255);
-          ++bins[ch * 256 + bin];
-        }
-      }
       preview::premultiply_for_upload(pixels);
       for (auto& mip : mipLevels) preview::premultiply_for_upload(mip.pixels<T>());
       const float reference = hdrbridge::finite_float(image.reference_nits);
@@ -451,14 +444,13 @@ bool Renderer::decode(const std::string& path, uint32_t limit, std::string& erro
         impl_->caption1 = cap1;
         impl_->caption2 = cap2;
         impl_->bgSrc20 = std::move(bgSrc);
-        impl_->histSample20 = std::move(histSample);
         impl_->bgW = bgW;
         impl_->bgH = bgH;
         ++impl_->bgDirtyGen;
         ++impl_->frameAssetsGen;
         impl_->frameOvBuiltGen = 0;
         impl_->frameOvMeta = {};
-        impl_->histBins = bins;
+        impl_->scope.invalidate();
         impl_->fp32 = image.linear_fp32;
         impl_->image = std::move(image);
         impl_->mipLevels = std::move(mipLevels);
@@ -477,49 +469,123 @@ float Renderer::referenceNits() const { return impl_->referenceNits; }
 bool Renderer::isSdr() const { return impl_->isSdr; }
 const std::string& Renderer::frameCaption1() const { return impl_->caption1; }
 const std::string& Renderer::frameCaption2() const { return impl_->caption2; }
-const int* Renderer::histogramBins() const { return impl_->histBins.data(); }
-void Renderer::computeLiveHistogram(int out768[768], bool bypass) const {
-  if (!out768) return;
-  std::fill(out768, out768 + 768, 0);
-  std::shared_ptr<const SampleList> sample;
-  int lumaMode = 0;
-  float lumaTargetNits = 1000.0f, lumaMult = 1.0f, lumaBias = 0.50f, lumaColorBoost = 0.0f;
-  float referenceNits = 203.0f;
-  bool stateBypass = false;
-  std::array<int, 768> baseHist{};
-  {
-    std::lock_guard<std::mutex> lock(impl_->stateMu);
-    sample = impl_->histSample20;
-    lumaMode = impl_->lumaMode;
-    lumaTargetNits = impl_->lumaTargetNits;
-    lumaMult = impl_->lumaMult;
-    lumaBias = impl_->lumaBias;
-    lumaColorBoost = impl_->lumaColorBoost;
-    stateBypass = impl_->lumaBypass;
-    referenceNits = impl_->referenceNits;
-    baseHist = impl_->histBins;
-  }
-  if (!sample || sample->empty()) return;
-  const bool bp = bypass || stateBypass || lumaMode == 0;
-  const double ref = referenceNits;
-  const double tgt = lumaMode == 1 ? std::clamp<double>(lumaTargetNits, 0.0, 10000.0)
-                   : lumaMode == 2 ? (impl_->fp32 ? std::min(ref * lumaMult, double(std::numeric_limits<float>::max())) : std::clamp<double>(ref * lumaMult, 0.0, 10000.0))
-                   : ref;
-  // Early-exit: identity/bypass matches the exact precomputed Rec.2020 source histogram.
-  if (bp || !std::isfinite(tgt) || ref <= 0.0 || tgt == ref) {
-    std::copy(baseHist.begin(), baseHist.end(), out768);
-    return;
-  }
-  const double bias = std::isfinite(lumaBias) ? std::clamp<double>(lumaBias, 0.005, 0.995) : 0.50;
-  const double boost = std::isfinite(lumaColorBoost) ? std::clamp<double>(lumaColorBoost, 0.0, 1.0) : 0.0;
-  for (const auto& c : *sample) {
-    const auto m = map_preview_rgb({c[0], c[1], c[2]}, ref, tgt, bias, boost, impl_->fp32);
-    for (int ch = 0; ch < 3; ++ch) {
-      const double pq = nitsToPq(m[ch] * c[3]);
-      const int bin = std::clamp(static_cast<int>(pq * 255.0), 0, 255);
-      ++out768[ch * 256 + bin];
+bool Renderer::Impl::computeScope(const preview::ScopeGrid& grid, int resolution, bool wave) {
+  using Scope = preview::RgbScope;
+  const GLuint scopeProgram = scopePrograms[wave];
+  if (!scopeProgram || !clearProgram || levels.empty()) return false;
+  while (glGetError() != GL_NO_ERROR) {}
+  const auto bytes = Scope::bytes(wave);
+  auto& buffer = scopeBuffers[wave];
+  if (!buffer) {
+    glGenBuffers(1, &buffer);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, bytes, nullptr, GL_DYNAMIC_READ);
+    if (glGetError() != GL_NO_ERROR) {
+      glDeleteBuffers(1, &buffer);
+      buffer = 0;
+      return false;
     }
   }
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+  glUseProgram(clearProgram);
+  glDispatchCompute(bytes / (128 * sizeof(uint32_t)), 1, 1);
+  glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+  glUseProgram(scopeProgram);
+  glUniform4fv(glGetUniformLocation(scopeProgram, "map0"), 1, renderedMap.data());
+  glUniform1i(glGetUniformLocation(scopeProgram, "linearWorking"), fp32);
+  glActiveTexture(GL_TEXTURE0);
+  const GLint extent = glGetUniformLocation(scopeProgram, "extent");
+  const GLint tile = glGetUniformLocation(scopeProgram, "tile");
+  glUniform4ui(glGetUniformLocation(scopeProgram, "lattice"), grid.x.length, grid.y.length, grid.x.size, grid.y.size);
+  for (const auto& tex : levels.front().textures) {
+    const auto& [x, y] = tex.tile;
+    glBindTexture(GL_TEXTURE_2D, tex.name);
+    const unsigned sx = grid.x.first(x.offset), sy = grid.y.first(y.offset);
+    const unsigned nx = grid.x.end(x.offset + x.length) - sx, ny = grid.y.end(y.offset + y.length) - sy;
+    if (!nx || !ny) continue;
+    glUniform4ui(extent, nx, ny, sx, sy);
+    glUniform2ui(tile, x.sample_offset, y.sample_offset);
+    glUniform4ui(glGetUniformLocation(scopeProgram, "bounds"), x.offset, y.offset, x.offset + x.length, y.offset + y.length);
+    const unsigned groupWidth = wave ? 16 : 128;
+    glDispatchCompute((nx + groupWidth - 1) / groupWidth, (ny + 7) / 8, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+  }
+  glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+  glUseProgram(program);
+  if (glGetError() != GL_NO_ERROR) return false;
+  if (wave) scope.waveform.reserve(Scope::plane);
+  auto* counts = static_cast<const uint32_t*>(glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, bytes, GL_MAP_READ_BIT));
+  if (!counts) return false;
+  scope.update(counts, grid.x.size * grid.y.size, renderedMap, resolution, wave);
+  return glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE;
+}
+
+std::array<double,4> Renderer::Impl::pixel(unsigned x, unsigned y) const {
+  const auto& lut = preview::detail::half_to_float_lut();
+  const auto& [ref, target, bias, boost] = renderedMap;
+  const size_t i = (size_t(y) * image.width + x) * 4;
+  const auto read = [&](int c) -> double {
+    return fp32 ? image.rgba_fp32[i+c] : lut[image.rgba_fp16[i+c]];
+  };
+  const double a = std::clamp(read(3), 0., 1.);
+  const double scale = a > 0 ? (fp32 ? 128. : 80.) / a : 0.;
+  const double r = read(0)*scale, g = read(1)*scale, b = read(2)*scale;
+  const auto mapped = map_preview_rgb(fp32 ? std::array<double,3>{r,g,b} :
+      std::array<double,3>{std::max(0., .627404*r+.329283*g+.043313*b),
+                           std::max(0., .069097*r+.919541*g+.011362*b),
+                           std::max(0., .016391*r+.088013*g+.895595*b)}, ref,target,bias,boost,fp32);
+  return {mapped[0], mapped[1], mapped[2], a};
+}
+
+std::array<float, 7> Renderer::probe(int x, int y) const {
+  const auto& p = *impl_;
+  std::array<float, 7> out{0,0,0,1,p.photoX,p.photoY,p.photoScale};
+  const int w = int(p.image.width), h = int(p.image.height);
+  if (x < 0 || y < 0 || x >= w || y >= h) return out;
+  if (p.cornerRadius > 0) {
+    const float dx = std::max(0.f, p.cornerRadius - (std::min(x,w-1-x)+.5f));
+    const float dy = std::max(0.f, p.cornerRadius - (std::min(y,h-1-y)+.5f));
+    if (dx*dx+dy*dy > p.cornerRadius*p.cornerRadius) return out;
+  }
+  const auto rgba = p.pixel(x, y);
+  for (int c = 0; c < 4; ++c) out[c] = finite_float(rgba[c]);
+  return out;
+}
+
+const preview::RgbScope* Renderer::updateScope(int resolution, bool wave) {
+  auto& p = *impl_;
+  if (p.scope.matches(p.renderedMap, resolution, wave)) return nullptr;
+  const auto grid = preview::ScopeGrid::make(p.image.width, p.image.height, resolution);
+  if (p.computeScope(grid, resolution, wave)) return &p.scope;
+  std::vector<uint32_t> counts(wave ? preview::RgbScope::count : preview::RgbScope::bins);
+  for (unsigned row = 0; row < grid.y.size; ++row) {
+    for (unsigned col = 0; col < grid.x.size; ++col) {
+      const auto [x, y] = grid.pixel(col, row);
+      const auto mapped = p.pixel(x, y);
+      for (unsigned c = 0; c < 3; ++c) {
+        unsigned code = unsigned(nitsToPq(mapped[c] * mapped[3]) * 1020);
+        if (code >= 1020) code = 1023;
+        ++counts[wave ? (c * 1024 + code) * 1024 + x * 1024 / p.image.width : c * 256 + code / 4];
+      }
+    }
+  }
+  p.scope.update(counts.data(), grid.x.size * grid.y.size, p.renderedMap, resolution, wave);
+  return &p.scope;
+}
+
+float Renderer::setFrameOptions(const ConversionOptions& options) {
+  std::lock_guard<std::mutex> lock(impl_->stateMu);
+  if(impl_->frameOptions.frame_background!=options.frame_background) ++impl_->bgDirtyGen;
+  impl_->frameOptions=options;
+  ++impl_->frameAssetsGen;
+  const float w=float(impl_->image.width), h=float(impl_->image.height);
+  if(w<=0 || h<=0) return 1.f;
+  if(options.frame_style==1)
+    return (1+2*frame::pad)/(1+2*frame::pad*h/w);
+  if(options.frame_style==2 &&
+      frame::has_caption(options,impl_->image.frame_has_logo || !impl_->caption1.empty(),!impl_->caption2.empty()))
+    return 1+frame::bar_height*std::min(w,h)/h;
+  return 1.f;
 }
 void Renderer::setFrameEnabled(bool enabled) {
   std::lock_guard<std::mutex> lock(impl_->stateMu);
@@ -582,19 +648,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
         fuv=vec2(right?fullUvRect.z:fullUvRect.x,sampleTop?fullUvRect.y:fullUvRect.w);
         gl_Position=vec4(right?bounds.z:bounds.x,top?bounds.w:bounds.y,0,1);
       })";
-    const char* fs=R"(#version 300 es
-      precision highp float;
-      uniform highp sampler2D image0; uniform highp sampler2D image1; uniform sampler2D bgTex; uniform sampler2D overlayTex;
-      uniform float lodBlend; uniform int mode; uniform float headroom; uniform float peak;
-      uniform vec4 map0; // x=ref_peak_nits, y=target_nits, z=bias, w=color_boost
-      uniform vec4 fbox; // ox_norm, oy_norm, w_norm, h_norm
-      uniform vec4 fprm; // radius_norm, shadow_sigma_norm, has_overlay, frame_aspect
-      uniform int linearWorking;
-      uniform int lumaBypass;
-      uniform int frameEnabled;
-      uniform int framePass;  // 0=normal, 1=bg+shadow+overlay, 2=rounded fg photo
-      uniform float imgAspect;
-      in vec2 uv0; in vec2 uv1; in vec2 fuv; out vec4 color;
+    static const char* colorMath = R"(
       float nits_to_pq(float nits) {
         float y = linearWorking != 0 ? max(nits / 10000.0, 0.0) : clamp(nits / 10000.0, 0.0, 1.0);
         if (y <= 0.0) return 0.0;
@@ -692,6 +746,23 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
         }
         return linearWorking != 0 ? original + (mapped - bounded) : mapped;
       }
+    )";
+    static const std::string fs=std::string(R"(#version 300 es
+      precision highp float;
+      uniform highp sampler2D image0; uniform highp sampler2D image1; uniform sampler2D bgTex; uniform sampler2D overlayTex;
+      uniform float lodBlend; uniform int mode; uniform float headroom; uniform float peak;
+      uniform vec4 map0; // x=ref_peak_nits, y=target_nits, z=bias, w=color_boost
+      uniform vec4 fbox; // ox_norm, oy_norm, w_norm, h_norm
+      uniform vec4 fprm; // radius_norm, shadow_sigma_norm, has_overlay, frame_aspect
+      uniform int linearWorking;
+      uniform int lumaBypass;
+      uniform int frameEnabled;
+      uniform int framePass;  // 0=photo, 1=frame, 2=inset photo, 3=loupe base, 4=loupe continuation, 5=probe marker
+      uniform vec4 lens; // radius in source pixels, center x/y, corner radius
+      uniform vec3 frameInk;
+      uniform float imgAspect;
+      in vec2 uv0; in vec2 uv1; in vec2 fuv; out vec4 color;
+    )") + colorMath + R"(
       vec3 frame_background(vec2 frameUV) {
           vec2 bmin = fbox.xy;
           vec2 bmax = fbox.xy + fbox.zw;
@@ -702,15 +773,19 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           float sig = max(fprm.y, 0.002);
           vec2 q = abs((frameUV - (bmin + bmax) * 0.5) * metric) - (hsz - rad);
           float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
-          vec3 bgSdr = max(texture(bgTex, clamp(frameUV, 0.0, 1.0)).rgb, 0.0) * 203.0;
+          vec3 bgSdr = max(texture(bgTex, clamp(vec2(frameUV.x,fprm.x==0.0 ? (frameUV.y-(frameUV.y>=fbox.w ? 1.0-fbox.w : 0.0))/fbox.w : frameUV.y), 0.0, 1.0)).rgb, 0.0) * 203.0;
           float md = max(d, 0.0);
-          float sh = 0.40 * exp(-(md * md) / (2.0 * sig * sig));
-          vec3 c20_nits = bgSdr * (1.0 - sh);
-          if (fprm.z > 0.5) {
-            float ovA = texture(overlayTex, clamp(frameUV, 0.0, 1.0)).r;
-            c20_nits = mix(c20_nits, vec3(203.0), ovA);
-          }
-          return c20_nits;
+          float dist=md/sig;
+          return fprm.y==0.0 ? bgSdr : bgSdr*pow(clamp(1.0-0.5*frameInk.y*exp(-dist*(0.8+0.35*dist)),0.0,1.0),2.4);
+      }
+      vec3 caption(vec2 coord,vec3 base) {
+          if(fprm.z<0.5) return base;
+          coord.y=1.0-(1.0-coord.y)*frameInk.z;
+          // Compute derivatives on both sides of the strip boundary.
+          vec2 dx=dFdx(coord), dy=dFdy(coord);
+          if(coord.y<0.0) return base;
+          vec2 t=textureGrad(overlayTex,coord,dx,dy).rg;
+          return mix(base*(1.0-t.y),vec3(frameInk.x),t.x);
       }
       // A half-footprint spans at most one texel. Encode its overlap
       // across the nearest texel boundary in a single bilinear tap.
@@ -741,9 +816,34 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
                      + filtered(image0, vec2(hi.x, lo.y)));
       }
       void main(){
-        vec4 s=areaSample(uv0);
-        if(lodBlend>0.) {
-          s=mix(s,filtered(image1, uv1),lodBlend);
+        if (framePass == 5) {
+          // fuv is measured in dp from the center of the selected source pixel.
+          vec2 a = abs(fuv);
+          float arm = max(a.x,a.y);
+          float dist = abs(length(a)-10.);
+          if (arm >= 4. && arm <= 14.) dist = min(dist,min(a.x,a.y));
+          float aa = .5 / lens.x;
+          float coverage = 1.-smoothstep(1.5-aa,1.5+aa,dist);
+          float line = 1.-smoothstep(.5-aa,.5+aa,dist);
+          float white = mode == 2 ? nits_to_pq(203.) :
+              mode == 1 ? 1.055*pow(1./headroom,1./2.4)-.055 : 1.;
+          color = vec4(vec3(white*line),coverage*(.8+.2*line)*lens.y);
+          return;
+        }
+        vec4 s;
+        if (framePass >= 3) {
+          if (dot(fuv,fuv) > 1.0) discard;
+          vec2 offset = floor(fuv*lens.x + 0.5);
+          vec2 local = floor(uv0 + 0.5) + offset;
+          vec2 pos = lens.yz + offset + 0.5;
+          vec2 corner = max(vec2(0.), lens.w - min(pos, uv1-pos));
+          bool inside = all(greaterThanEqual(local,vec2(0.))) &&
+              all(lessThan(local,vec2(textureSize(image0,0)))) && dot(corner,corner) <= lens.w*lens.w;
+          if (!inside && framePass == 4) discard;
+          s = inside ? texelFetch(image0, ivec2(local), 0) : vec4(0.);
+        } else {
+          s=areaSample(uv0);
+          if(lodBlend>0.) s=mix(s,filtered(image1, uv1),lodBlend);
         }
         float alpha=clamp(s.a, 0.0, 1.0);
         vec3 c=alpha > 0.0 ? s.rgb / alpha : vec3(0.0);
@@ -752,7 +852,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
         vec3 inputNits = linearWorking != 0 ? clamp(c * 128.0, -3.4028234e38, 3.4028234e38) : m * c * 80.0;
         vec3 c20_nits;
         if (framePass == 1) {
-          c20_nits = frame_background(fuv);
+          c20_nits = caption(fuv,frame_background(fuv));
         } else if (framePass == 2) {
           float ia = max(imgAspect, 0.1);
           vec2 metric = vec2(ia, 1.0);
@@ -760,7 +860,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           float radP = max(fprm.x / max(fbox.w, 0.01), 0.001);
           vec2 q = abs((fuv - vec2(0.5)) * metric) - (hsz - radP);
           float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radP;
-          float mask = 1.0 - smoothstep(-0.0018, 0.0018, d);
+          float mask = fprm.x==0.0 ? 1.0 : 1.0 - smoothstep(-0.0018, 0.0018, d);
           if (mask <= 0.0) discard;
           // Composite in linear light before PQ/sRGB encoding. Pass 2's
           // coordinates are relative to the inset, not the full frame.
@@ -768,9 +868,17 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           float coverage = mask * alpha;
           c20_nits = coverage >= 1.0 ? foreground :
               mix(frame_background(fbox.xy + fuv * fbox.zw), foreground, coverage);
+          c20_nits=caption(fbox.xy+fuv*fbox.zw,c20_nits);
         } else {
           // Lift straight RGB FIRST, then composite over black background using alpha.
           c20_nits = apply_luma(inputNits) * alpha;
+        }
+        if (framePass >= 3) {
+          vec2 a = abs(fuv);
+          float arm = max(a.x,a.y);
+          float line = 1.0-length(fuv);
+          if (arm > .065 && arm < .28) line = min(line, min(a.x,a.y));
+          if (line < .036) c20_nits = vec3(line < .013 ? 203.0 : 0.0);
         }
         if(mode==1) {
           vec3 r = c20_nits / 203.0;
@@ -800,9 +908,114 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
         }
         color=vec4(c, 1.0);
       })";
-    GLuint v=shader(GL_VERTEX_SHADER,vs), f=shader(GL_FRAGMENT_SHADER,fs);
+    GLuint v=shader(GL_VERTEX_SHADER,vs), f=shader(GL_FRAGMENT_SHADER,fs.c_str());
     if(!v || !f) { if(v) glDeleteShader(v); if(f) glDeleteShader(f); return false; }
     p.program=glCreateProgram(); glAttachShader(p.program,v); glAttachShader(p.program,f); glLinkProgram(p.program); glDeleteShader(v); glDeleteShader(f); GLint ok=0; glGetProgramiv(p.program,GL_LINK_STATUS,&ok); if(!ok) return false;
+    GLint minor = 0;
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    if (minor >= 1) {
+      static const std::string cs = std::string(R"(#version 310 es
+        precision highp float;
+        precision highp int;
+        layout(local_size_x=16, local_size_y=8) in;
+        layout(std430, binding=0) buffer Counters { uint bins[]; };
+        uniform highp sampler2D image0;
+        uniform uvec4 extent;
+        uniform uvec2 tile;
+        uniform uvec4 bounds;
+        uniform uvec4 lattice;
+        uniform vec4 map0;
+        uniform int linearWorking;
+        const int lumaBypass = 0;
+      )") + colorMath + R"(
+        uint scopeMix(uint col, uint row) {
+          uint h = col * 0x9E3779B9u + row * 0x85EBCA6Bu;
+          h ^= h >> 16;
+          h *= 0x7FEB352Du;
+          h ^= h >> 15;
+          h *= 0x846CA68Bu;
+          return h ^ (h >> 16);
+        }
+        // Keep in sync with ScopeAxis::pixel.
+        uint scopePixel(uint i, uint n, uint m, uint fraction, uint seed) {
+          uint stride = n / m, rem = n % m;
+          if (rem == 0u) return i * stride + ((fraction * stride) >> 16);
+          uint span = n - m;
+          uint drop = (seed >> 16) % (min(span, 0xffffffffu / m) + 1u);
+          uint limit = min(drop, span - drop);
+          uint f = seed & 65535u;
+          uint phase = f * (n >> 16) + ((f * (n & 65535u)) >> 16);
+          uint offset = (phase + n - i * drop % n + ((fraction * (limit + 1u)) >> 16)) % n;
+          return i * stride + (i * rem + offset) / m;
+        }
+        #ifdef HISTOGRAM
+        shared uint localBins[768];
+        #endif
+        void accumulatePixel(uvec2 id) {
+          if (any(greaterThanEqual(id, extent.xy))) return;
+          uvec2 sampleId = id + extent.zw;
+          uvec2 sourceSize = lattice.xy, sampleSize = lattice.zw;
+          uvec2 pos = sampleId;
+          if (any(notEqual(sourceSize, sampleSize))) {
+            uint h = scopeMix(sampleId.x, sampleId.y);
+            pos.x = scopePixel(sampleId.x, sourceSize.x, sampleSize.x, h & 65535u, scopeMix(sampleId.y, 726u));
+            pos.y = scopePixel(sampleId.y, sourceSize.y, sampleSize.y, h >> 16, scopeMix(pos.x, 1726u));
+          }
+          if (any(lessThan(pos, bounds.xy)) || any(greaterThanEqual(pos, bounds.zw))) return;
+          vec4 s = texelFetch(image0, ivec2(pos - tile.xy), 0);
+          float a = clamp(s.a, 0., 1.);
+          vec3 c = a > 0. ? s.rgb / a : vec3(0.);
+          const mat3 m=mat3(0.627404,0.069097,0.016391, 0.329283,0.919541,0.088013, 0.043313,0.011362,0.895595);
+          vec3 nits = linearWorking != 0 ? clamp(c * 128., -3.4028234e38, 3.4028234e38) : m * c * 80.;
+          vec3 rgb = apply_luma(nits) * a;
+          uint col = pos.x * 1024u / sourceSize.x;
+          for (uint ch = 0u; ch < 3u; ++ch) {
+            uint code = uint(clamp(nits_to_pq(rgb[ch]), 0., 1.) * 1020.);
+            if (code == 1020u) code = 1023u;
+            #ifdef HISTOGRAM
+            atomicAdd(localBins[ch * 256u + code / 4u], 1u);
+            #else
+            atomicAdd(bins[(ch * 1024u + code) * 1024u + col], 1u);
+            #endif
+          }
+        }
+        void main() {
+          uvec2 id = gl_GlobalInvocationID.xy;
+          #ifdef HISTOGRAM
+          uint lane = gl_LocalInvocationIndex;
+          for (uint i = lane; i < 768u; i += 128u) localBins[i] = 0u;
+          barrier();
+          id.x += gl_WorkGroupID.x * 112u;
+          for (uint i = 0u; i < 8u; ++i) accumulatePixel(id + uvec2(i * 16u, 0u));
+          barrier();
+          for (uint i = lane; i < 768u; i += 128u)
+            if (localBins[i] != 0u) atomicAdd(bins[i], localBins[i]);
+          #else
+          accumulatePixel(id);
+          #endif
+        })";
+      auto computeProgram = [](const char* source) -> GLuint {
+        GLuint stage = shader(GL_COMPUTE_SHADER, source);
+        if (!stage) return 0;
+        GLuint program = glCreateProgram();
+        glAttachShader(program, stage);
+        glLinkProgram(program);
+        glDeleteShader(stage);
+        GLint linked = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (linked) return program;
+        glDeleteProgram(program);
+        return 0;
+      };
+      p.clearProgram = computeProgram(R"(#version 310 es
+        layout(local_size_x=128) in;
+        layout(std430, binding=0) buffer Counters { highp uint bins[]; };
+        void main() { bins[gl_GlobalInvocationID.x] = 0u; })");
+      std::string histogram = cs;
+      histogram.insert(histogram.find('\n') + 1, "#define HISTOGRAM\n");
+      p.scopePrograms[0] = computeProgram(histogram.c_str());
+      p.scopePrograms[1] = computeProgram(cs.c_str());
+    }
     p.uniforms.image0 = glGetUniformLocation(p.program, "image0");
     p.uniforms.image1 = glGetUniformLocation(p.program, "image1");
     p.uniforms.bgTex = glGetUniformLocation(p.program, "bgTex");
@@ -818,6 +1031,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
     p.uniforms.linearWorking = glGetUniformLocation(p.program, "linearWorking");
     p.uniforms.lumaBypass = glGetUniformLocation(p.program, "lumaBypass");
     p.uniforms.frameEnabled = glGetUniformLocation(p.program, "frameEnabled");
+    p.uniforms.lens = glGetUniformLocation(p.program, "lens");
     p.uniforms.framePass = glGetUniformLocation(p.program, "framePass");
     p.uniforms.imgAspect = glGetUniformLocation(p.program, "imgAspect");
     p.uniforms.fullUvRect = glGetUniformLocation(p.program, "fullUvRect");
@@ -831,7 +1045,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
   for(int mode: {1,2,3}) { if(tryMode(mode)) { error.clear(); return mode; } detach(); }
   error="No supported HDR SurfaceControl, PQ, or linear floating-point window configuration"; return 0;
 }
-FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displayHeadroom) {
+FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displayHeadroom,Loupe loupe) {
   auto& p=*impl_; if(p.surface==EGL_NO_SURFACE || !p.image.width || w<=0 || h<=0 || !std::isfinite(scale) || scale<=0 || !std::isfinite(x) || !std::isfinite(y)) return FrameResult::Busy;
   if(!eglMakeCurrent(p.display,p.surface,p.surface,p.context)) return FrameResult::Busy;
   int index=-1; auto& api=surfaceApi();
@@ -859,6 +1073,7 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
   // Snapshot all UI-shared state under stateMu so the render thread never races or reads freed buffers.
   int snapLumaMode = 0;
   float snapLumaTargetNits = 1000.0f, snapLumaMult = 1.0f, snapLumaBias = 0.50f, snapLumaColorBoost = 0.0f;
+  ConversionOptions frameOptions;
   bool snapLumaBypass = false, snapFrameEnabled = false;
   float snapReferenceNits = 203.0f, snapPeak = 1.0f;
   uint64_t snapBgGen = 0, snapAssetsGen = 0, snapOvBuiltGen = 0;
@@ -877,7 +1092,9 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
     snapLumaBias = p.lumaBias;
     snapLumaColorBoost = p.lumaColorBoost;
     snapLumaBypass = p.lumaBypass;
-    snapFrameEnabled = p.frameEnabled;
+    snapFrameEnabled = p.frameEnabled && frame::visible(p.frameOptions,
+        p.image.frame_has_logo || !p.caption1.empty(), !p.caption2.empty());
+    if(snapFrameEnabled) frameOptions=p.frameOptions;
     snapReferenceNits = p.referenceNits;
     snapPeak = p.peak;
     snapBgGen = p.bgDirtyGen;
@@ -909,7 +1126,8 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
                          : snapLumaMode == 2 ? (p.fp32 ? hdrbridge::finite_float(double(refNits) * snapLumaMult) : std::clamp(refNits * snapLumaMult, 0.0f, 10000.0f))
                          : refNits;
   const float tgtNits = bp ? refNits : rawTgtNits;
-  glUniform4f(u.map0, refNits, tgtNits, snapLumaBias, snapLumaColorBoost);
+  p.renderedMap = {refNits, tgtNits, snapLumaBias, snapLumaColorBoost};
+  glUniform4fv(u.map0, 1, p.renderedMap.data());
   glUniform1i(u.linearWorking, p.fp32 ? 1 : 0);
   glUniform1i(u.lumaBypass, bp ? 1 : 0);
   glUniform1i(u.frameEnabled, snapFrameEnabled ? 1 : 0);
@@ -918,53 +1136,57 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
   glUniform1f(u.imgAspect, imgAsp);
   if (snapFrameEnabled && snapBgSrc && !snapBgSrc->empty() && snapBgW > 0 && snapBgH > 0 &&
       (p.bgUploadedGen != snapBgGen || !p.bgTex)) {
-    const int bw = snapBgW, bh = snapBgH;
+    const bool solid=frame::solid(frameOptions.frame_background);
+    const int bw = solid ? 1 : snapBgW, bh = solid ? 1 : snapBgH;
     const size_t n = static_cast<size_t>(bw) * static_cast<size_t>(bh);
     p.bgBuf.resize(n * 3u);
     p.bgTmp.resize(n * 3u);
-    constexpr float kInvHrSq = (203.0f / 10000.0f) * (203.0f / 10000.0f);
-    for (size_t i = 0; i < n; ++i) {
-      const auto& c = (*snapBgSrc)[i];
-      const auto mapped = map_preview_rgb({c[0], c[1], c[2]}, refNits, tgtNits,
-                                          snapLumaBias, snapLumaColorBoost, p.fp32);
-      const float r = float(mapped[0] / 203.0), g = float(mapped[1] / 203.0), bl = float(mapped[2] / 203.0);
-      const float mh = std::max({r, g, bl});
-      const float ms = mh > 1e19f
-          ? mh * ((1.0f + mh * kInvHrSq) / (1.0f + mh))
-          : mh * (1.0f + mh * kInvHrSq) / (1.0f + mh);
-      const float s = mh > 0.0f ? (ms / mh) * 0.8f * c[3] : 0.0f;
-      p.bgBuf[i * 3u] = r * s;
-      p.bgBuf[i * 3u + 1u] = g * s;
-      p.bgBuf[i * 3u + 2u] = bl * s;
-    }
-    const int rad = std::max(1, static_cast<int>(std::lround(std::max(bw, bh) * (68.0f / 1024.0f))));
-    auto blurAxis = [&](bool vert) {
-      const int lines = vert ? bw : bh, len = vert ? bh : bw;
-      const float inv = 1.0f / (2 * rad + 1);
-      auto idx = [&](int l, int pos) -> size_t {
-        return (vert ? size_t(pos) * bw + l : size_t(l) * bw + pos) * 3u;
-      };
-      for (int l = 0; l < lines; ++l) {
-        double sr = 0, sg = 0, sb = 0;
-        for (int i = -rad; i <= rad; ++i) {
-          const size_t kk = idx(l, std::clamp(i, 0, len - 1));
-          sr += p.bgBuf[kk]; sg += p.bgBuf[kk + 1]; sb += p.bgBuf[kk + 2];
-        }
-        for (int px = 0; px < len; ++px) {
-          const size_t o = idx(l, px);
-          p.bgTmp[o] = float(sr * inv);
-          p.bgTmp[o + 1] = float(sg * inv);
-          p.bgTmp[o + 2] = float(sb * inv);
-          const size_t k1 = idx(l, std::clamp(px - rad, 0, len - 1));
-          const size_t k2 = idx(l, std::clamp(px + rad + 1, 0, len - 1));
-          sr += p.bgBuf[k2] - p.bgBuf[k1];
-          sg += p.bgBuf[k2 + 1] - p.bgBuf[k1 + 1];
-          sb += p.bgBuf[k2 + 2] - p.bgBuf[k1 + 2];
-        }
+    if (!solid) {
+      constexpr float kInvHrSq = (203.0f / 10000.0f) * (203.0f / 10000.0f);
+      for (size_t i = 0; i < n; ++i) {
+        const auto& c = (*snapBgSrc)[i];
+        const auto mapped = map_preview_rgb({c[0], c[1], c[2]}, refNits, tgtNits,
+                                            snapLumaBias, snapLumaColorBoost, p.fp32);
+        const float r = float(mapped[0] / 203.0), g = float(mapped[1] / 203.0), bl = float(mapped[2] / 203.0);
+        const float mh = std::max({r, g, bl});
+        const float ms = mh > 1e19f
+            ? mh * ((1.0f + mh * kInvHrSq) / (1.0f + mh))
+            : mh * (1.0f + mh * kInvHrSq) / (1.0f + mh);
+        const float s = mh > 0.0f ? (ms / mh) * c[3] : 0.0f;
+        p.bgBuf[i * 3u] = r * s;
+        p.bgBuf[i * 3u + 1u] = g * s;
+        p.bgBuf[i * 3u + 2u] = bl * s;
       }
-      p.bgBuf.swap(p.bgTmp);
-    };
-    for (int pass = 0; pass < 2; ++pass) { blurAxis(false); blurAxis(true); }
+      const int rad = std::max(1, static_cast<int>(std::lround(std::max(bw, bh) * (68.0f / 1024.0f))));
+      auto blurAxis = [&](bool vert) {
+        const int lines = vert ? bw : bh, len = vert ? bh : bw;
+        const float inv = 1.0f / (2 * rad + 1);
+        auto idx = [&](int l, int pos) -> size_t {
+          return (vert ? size_t(pos) * bw + l : size_t(l) * bw + pos) * 3u;
+        };
+        for (int l = 0; l < lines; ++l) {
+          double sr = 0, sg = 0, sb = 0;
+          for (int i = -rad; i <= rad; ++i) {
+            const size_t kk = idx(l, std::clamp(i, 0, len - 1));
+            sr += p.bgBuf[kk]; sg += p.bgBuf[kk + 1]; sb += p.bgBuf[kk + 2];
+          }
+          for (int px = 0; px < len; ++px) {
+            const size_t o = idx(l, px);
+            p.bgTmp[o] = float(sr * inv);
+            p.bgTmp[o + 1] = float(sg * inv);
+            p.bgTmp[o + 2] = float(sb * inv);
+            const size_t k1 = idx(l, std::clamp(px - rad, 0, len - 1));
+            const size_t k2 = idx(l, std::clamp(px + rad + 1, 0, len - 1));
+            sr += p.bgBuf[k2] - p.bgBuf[k1];
+            sg += p.bgBuf[k2 + 1] - p.bgBuf[k1 + 1];
+            sb += p.bgBuf[k2 + 2] - p.bgBuf[k1 + 2];
+          }
+        }
+        p.bgBuf.swap(p.bgTmp);
+      };
+      for (int pass = 0; pass < 2; ++pass) { blurAxis(false); blurAxis(true); }
+    }
+    for(auto& v:p.bgBuf) v=frame::surface(v,frameOptions.frame_background);
     p.bgOut.resize(n * 4u);
     for (size_t i = 0; i < n; ++i) {
       const float r = std::isfinite(p.bgBuf[i * 3u + 0]) ? std::max(p.bgBuf[i * 3u + 0], 0.0f) : 0.0f;
@@ -1007,13 +1229,14 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
     const uint32_t safeMaxSrc = static_cast<uint32_t>(std::max(512, std::min(2048, static_cast<int>(maxTex * 0.78))));
     const uint32_t targetEdge = std::min<uint32_t>(std::max(srcW, srcH), safeMaxSrc);
     PreviewFrameOverlay ov = render_preview_frame_overlay(
-        srcW, srcH, snapExif, snapXmp, snapFontPath, snapLogoDir, targetEdge);
+        srcW, srcH, snapExif, snapXmp, snapFontPath, snapLogoDir, targetEdge, frameOptions);
     if (ov.width > static_cast<uint32_t>(maxTex) || ov.height > static_cast<uint32_t>(maxTex))
       ov = {};
     FrameOverlayMeta builtMeta{};
     if (ov.width > 0 && ov.height > 0 && !ov.text_alpha.empty()) {
       builtMeta = {ov.width, ov.height, ov.ox_norm, ov.oy_norm,
-                   ov.w_norm, ov.h_norm, ov.radius_norm, ov.shadow_sigma_norm};
+                   ov.w_norm, ov.h_norm, ov.radius_norm, ov.shadow_sigma_norm,
+                   float(ov.height)/float(ov.text_alpha.size()/(2*ov.width))};
     }
     bool accepted = false;
     {
@@ -1036,8 +1259,8 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, ov.width, ov.height,
-                     0, GL_RED, GL_UNSIGNED_BYTE, ov.text_alpha.data());
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, ov.width, GLsizei(ov.text_alpha.size()/(2*ov.width)),
+                     0, GL_RG, GL_UNSIGNED_BYTE, ov.text_alpha.data());
         glGenerateMipmap(GL_TEXTURE_2D);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
       } else if (p.frameOverlayTex) {
@@ -1066,6 +1289,8 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
                          ? static_cast<float>(ovMeta.width) / static_cast<float>(ovMeta.height)
                          : imgAsp;
   glUniform4f(u.fbox, oxN, oyN, wN, hN);
+  glUniform3f(glGetUniformLocation(p.program,"frameInk"),frameOptions.frame_style==1 ?
+      std::clamp(tgtNits,203.f,frame::max_white) : 203.f*frame::ink(frameOptions.frame_style,frameOptions.frame_background),frame::strength,ovMeta.captionScale);
   glUniform4f(u.fprm, radN, sigN, hasOv ? 1.0f : 0.0f, fAsp);
   if (p.bgTex) {
     glActiveTexture(GL_TEXTURE2);
@@ -1084,10 +1309,14 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
   glUniform1i(framePassUniform, 0);
   float drawScale = scale, drawX = x, drawY = y;
   if (snapFrameEnabled) {
-    float fLeft = 2.0f * x / w - 1.0f;
-    float fRight = 2.0f * (x + p.image.width * scale) / w - 1.0f;
-    float fTop = 1.0f - 2.0f * y / h;
-    float fBottom = 1.0f - 2.0f * (y + p.image.height * scale) / h;
+    const float ratio=wN/hN;
+
+    const float fw=p.image.width*drawScale, fh=p.image.height*drawScale*ratio;
+    const float left=x, top=y;
+    float fLeft = 2.0f * left / w - 1.0f;
+    float fRight = 2.0f * (left + fw) / w - 1.0f;
+    float fTop = 1.0f - 2.0f * top / h;
+    float fBottom = 1.0f - 2.0f * (top + fh) / h;
     glUniform1i(framePassUniform, 1);
     glUniform4f(boundsUniform, fLeft, p.mode == 1 ? -fTop : fBottom, fRight, p.mode == 1 ? -fBottom : fTop);
     glUniform4f(fullUvRectUniform, 0.0f, 0.0f, 1.0f, 1.0f);
@@ -1097,12 +1326,17 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     // Inset photo rect matching photo_frame.cpp exactly
-    drawScale = scale * hN;
-    drawX = x + (p.image.width * scale) * oxN;
-    drawY = y + (p.image.height * scale) * oyN;
+    drawScale *= wN;
+    drawX = left + fw * oxN;
+    drawY = top + fh * oyN;
     glUniform1i(framePassUniform, 2);
     glDisable(GL_BLEND);
   }
+  p.photoX = drawX;
+  p.photoY = drawY;
+  p.photoScale = drawScale;
+  p.cornerRadius = snapFrameEnabled ? p.image.height * (radN / std::max(hN, .01f)) : 0;
+
   const auto selection = preview::select_trilinear_levels(
       p.image.width, p.image.height, drawScale, p.levelExtents);
   const auto& level0 = p.levels[selection.level0];
@@ -1154,6 +1388,52 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
     }
   }
   glActiveTexture(GL_TEXTURE0);
+  // Composite before presentation so the photo and its marker share one transform and fence.
+  if (loupe.opacity > 0 && loupe.right > 0 && loupe.bottom > loupe.top) {
+    const float cx = 2*(drawX + (loupe.pixelX+.5f)*drawScale)/w - 1;
+    const float cy = (1 - 2*(drawY + (loupe.pixelY+.5f)*drawScale)/h) * (p.mode == 1 ? -1 : 1);
+    const float dx = 32*loupe.density/w, dy = 32*loupe.density/h;
+    glUniform1i(framePassUniform, 5);
+    glUniform4f(boundsUniform, cx-dx, cy-dy, cx+dx, cy+dy);
+    glUniform4f(fullUvRectUniform, -16,-16,16,16);
+    glUniform4f(u.lens, loupe.density, loupe.opacity, 0, 0);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, p.mode == 1 ? loupe.top : h-loupe.bottom, loupe.right, loupe.bottom-loupe.top);
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+  }
+  if (loupe.radius > 0) {
+    const float radius = loupe.radius;
+    const float span = radius / std::max(4.f, 4.f * scale);
+    const float cx = 2*loupe.x/w - 1, cy = 1 - 2*loupe.y/h;
+    const float dx = 2*radius/w, dy = 2*radius/h;
+    glUniform4f(boundsUniform, cx-dx, (p.mode == 1 ? -cy : cy)-dy, cx+dx, (p.mode == 1 ? -cy : cy)+dy);
+    glUniform4f(fullUvRectUniform, -1,-1,1,1);
+    glUniform4f(sampleRect1Uniform, p.image.width, p.image.height, p.image.width, p.image.height);
+    glUniform4f(u.lens, span, loupe.pixelX, loupe.pixelY, p.cornerRadius);
+    // The first tile fills out-of-image areas black. Subsequent tiles only add their own pixels.
+    glUniform1i(framePassUniform, 3);
+    bool drawn = false;
+    for (const auto& texture : p.levels.front().textures) {
+      const auto& [tx,ty] = texture.tile;
+      const float x0 = float(loupe.pixelX) - tx.sample_offset;
+      const float y0 = float(loupe.pixelY) - ty.sample_offset;
+      if (x0+span < -.5f || y0+span < -.5f || x0-span >= tx.sample_length-.5f || y0-span >= ty.sample_length-.5f)
+        continue;
+      glBindTexture(GL_TEXTURE_2D, texture.name);
+      glUniform4f(sampleRect0Uniform, x0,y0,x0,y0);
+      glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+      if (!drawn) glUniform1i(framePassUniform, 4);
+      drawn = true;
+    }
+    if (!drawn) {
+      glUniform4f(sampleRect0Uniform, -span-1,-span-1,-span-1,-span-1);
+      glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    }
+  }
   if(p.mode!=1) return eglSwapBuffers(p.display,p.surface) ? FrameResult::Drawn : FrameResult::Busy;
   glBindFramebuffer(GL_FRAMEBUFFER,0);
   ASurfaceTransaction* tx=api.transaction(); if(!tx) { glFinish(); return FrameResult::Busy; }
@@ -1183,6 +1463,9 @@ void Renderer::detach() {
     if (current) {
       if (p.bgTex) { glDeleteTextures(1, &p.bgTex); p.bgTex = 0; }
       if (p.frameOverlayTex) { glDeleteTextures(1, &p.frameOverlayTex); p.frameOverlayTex = 0; }
+      glDeleteBuffers(2, p.scopeBuffers);
+      for (auto program : p.scopePrograms) if (program) glDeleteProgram(program);
+      if (p.clearProgram) glDeleteProgram(p.clearProgram);
       if (p.program) glDeleteProgram(p.program);
       if (p.vao) glDeleteVertexArrays(1, &p.vao);
     }
@@ -1190,6 +1473,9 @@ void Renderer::detach() {
     if (p.surface != EGL_NO_SURFACE) eglDestroySurface(p.display, p.surface);
     if (p.context != EGL_NO_CONTEXT) eglDestroyContext(p.display, p.context);
   }
+  p.scopeBuffers[0] = p.scopeBuffers[1] = 0;
+  p.scopePrograms[0] = p.scopePrograms[1] = p.clearProgram = 0;
+  p.scope.invalidate();
   p.bgTex = 0;
   p.frameOverlayTex = 0;
   p.bgUploadedGen = 0;

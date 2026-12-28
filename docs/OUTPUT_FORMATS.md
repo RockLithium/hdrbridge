@@ -36,11 +36,13 @@ Exports the embedded gain-map image without reconstructing the HDR master. Origi
 
 ## Frame (Photo Frame)
 
-Available as a Frame toggle on all standard image outputs (disabled for Gain Map extraction) on Windows and Android. For gain-map outputs (Ultra HDR JPEG, gain-map AVIF/JXL), the unframed SDR/HDR pair is framed with shared geometry and the gain map is recomputed from the framed pair.
+Available on all standard image outputs (disabled for Gain Map extraction) on Windows and Android. For gain-map outputs (Ultra HDR JPEG, gain-map AVIF/JXL), the unframed SDR/HDR pair is framed with shared geometry and the gain map is recomputed from the framed pair.
 
-The caption reads camera fields from EXIF and fills gaps from XMP when available. Gain-map JPEG inputs omit the original XMP packet, so fields present only in that packet may be absent from the caption. Matching logos replace the manufacturer name and repeated brand prefixes are stripped. Missing fields and units are omitted.
+Four layouts are available: **Outer** (default, captions below the photo) and **Inset** (captions inside the photo), both with a blurred (default), white or charcoal background; **Bar** (a single bottom strip with a white (default), charcoal, light blur or dark blur background); and **Overlay** (captions over the bottom of the photo without expanding the canvas). Each style remembers its background (where applicable) and whether to show the camera and shooting parameters. Default Frame preferences are shared between **Settings** and the preview without affecting queued tasks or custom captions.
 
-Enabling Frame clears and disables both source metadata checkboxes. Turning Frame off restores each checkbox to its previous state. This applies to the Windows task dialogs and the Android task and preview export settings.
+Automatic captions read camera fields from EXIF and fill gaps from ordinary XMP when available (skipping gain-map XMP packets); matching logos replace the manufacturer name, repeated brand prefixes are stripped, and missing fields and units are omitted. A custom camera caption replaces the logo and model. Captions use Roboto Bold with system font fallback for missing characters, so fallback appearance can vary by device.
+
+Enabling Frame clears and disables both source metadata checkboxes, and turning it off restores their previous selections. With no visible caption content, Outer and Inset keep the border, while Bar and Overlay leave the image undecorated and still omit source EXIF and XMP.
 
 ## Luminance adjustment
 

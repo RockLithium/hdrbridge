@@ -232,6 +232,11 @@ public class OptionsTest {
     assertEquals("acescg", saved.json().getString("output_gamut"));
     assertTrue(saved.json().getBoolean("exr_float"));
     assertFalse(saved.json().getBoolean("exr_compressed"));
+    JSONObject settings = saved.save();
+    assertFalse(settings.has("tiff_compressed"));
+    assertFalse(Options.from(settings.put("tiff_compressed", true)).compressed);
+    settings.remove("exr_compressed");
+    assertFalse(Options.from(settings.put("tiff_compressed", false)).compressed);
     assertEquals("test_linear.exr", saved.filename("test.png"));
   }
 

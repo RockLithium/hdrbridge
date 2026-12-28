@@ -17,13 +17,36 @@ final class SettingsPage extends Dialog {
   private final MainActivity host;
   private LinearLayout panel;
   private final boolean landscape;
+  final FramePrefs frame = new FramePrefs();
   private final Spinner language;
   final Spinner appearance;
   private final android.content.SharedPreferences prefs;
   private final String originalLanguage;
   final Spinner format;
-  private final TextView hint;
+  final Spinner resolution;
   private final Button apply;
+  private final TextView[] tabs=new TextView[4];
+  private final ScrollView[] pages=new ScrollView[4];
+  private final FramePicker picker;
+  int page;
+  void selectPage(int index) {
+    page=index;
+    for(int i=0;i<tabs.length;i++) {
+      boolean active=i==index;
+      pages[i].setVisibility(active?View.VISIBLE:View.GONE);
+      tabs[i].setSelected(active);
+      tabs[i].setTextColor(host.getColor(active?R.color.on_primary_container:R.color.button_text));
+      tabs[i].setBackground(active?UiStyle.shape(tabs[i],host.getColor(R.color.primary_container),12):null);
+      if(active) tabs[i].post(()->tabs[index].requestRectangleOnScreen(
+          new android.graphics.Rect(0,0,tabs[index].getWidth(),tabs[index].getHeight())));
+    }
+  }
+  void restore(android.os.Bundle state) {
+    frame.unpack(state.getLong("settingsFrame",frame.pack()));
+    picker.build();
+    selectPage(state.getInt("settingsPage",0));
+    refresh();
+  }
 
   SettingsPage(MainActivity activity, boolean fp32, boolean animate) {
     super(activity, R.style.AppTheme);
@@ -40,34 +63,60 @@ final class SettingsPage extends Dialog {
     TextView title = label("Settings");
     title.setTextSize(landscape ? 18 : 20);
     title.setPadding(dp(20), dp(16), dp(20), dp(6));
-    LinearLayout columns = new LinearLayout(host);
-    root.addView(columns, new LinearLayout.LayoutParams(-1, 0, 1));
-    panel = column(columns, false);
-    language = choice("Language", new String[]{"English", "简体中文"}, UiStrings.chinese(host) ? 1 : 0);
+    LinearLayout body=new LinearLayout(host);
+    body.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+    root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
+    LinearLayout nav=new LinearLayout(host);
+    nav.setOrientation(landscape?LinearLayout.VERTICAL:LinearLayout.HORIZONTAL);
+    nav.setPadding(dp(10),dp(4),dp(10),dp(4));
+    if(landscape) {
+      ScrollView rail=new ScrollView(host);
+      rail.addView(nav);
+      body.addView(rail,dp(164),-1);
+    } else {
+      HorizontalScrollView strip=new HorizontalScrollView(host);
+      strip.setHorizontalScrollBarEnabled(false);
+      strip.addView(nav);
+      body.addView(strip,-1,-2);
+    }
+    FrameLayout deck=new FrameLayout(host);
+    body.addView(deck,new LinearLayout.LayoutParams(landscape?0:-1,landscape?-1:0,1));
+    String[] sections={"General","Processing","Photo Frame","About"};
+    for(int i=0;i<sections.length;i++) {
+      final int index=i;
+      TextView tab=tabs[i]=new TextView(host);
+      host.text(tab,sections[i]);
+      tab.setGravity(Gravity.CENTER_VERTICAL|(landscape?Gravity.START:Gravity.CENTER_HORIZONTAL));
+      tab.setPadding(dp(12),0,dp(12),0);
+      tab.setTextSize(14);
+      tab.setSingleLine();
+      tab.setOnClickListener(v->selectPage(index));
+      nav.addView(tab,landscape?-1:-2,dp(42));
+      pages[i]=new ScrollView(host);
+      deck.addView(pages[i],-1,-1);
+    }
+    selectPage(0);
+    panel=column(0);
+    language = choice("Language", UiStrings.LANGUAGE_NAMES, UiStrings.indexOf(UiStrings.language(host)));
     language.setTag("settings_language");
     appearance = choice("Appearance", new String[]{"System", "Light", "Dark"},
         host.appearance);
+    panel=column(1);
     format = choice("Working format", new String[]{"Rec.2020 PQ16", "Rec.2020 Linear FP32"}, fp32 ? 1 : 0);
-    hint = label("");
-    hint.setTextSize(14);
-    hint.setTextColor(host.getColor(R.color.muted_text));
-    LinearLayout content = panel;
+    resolution = choice("Scope resolution", new String[]{"Auto", "Low", "Medium", "High"},
+        prefs.getInt("scope_resolution", 0));
+    panel=column(2);
+    frame.load(prefs);
+    picker=new FramePicker(host,frame,true,null,this::refresh);
+    panel.addView(picker,-1,-2);
     panel = new LinearLayout(host);
-    content.addView(panel, -1, -2);
+    panel.setPadding(dp(20),0,dp(20),dp(12));
+    root.addView(panel,-1,-2);
     action("Cancel", () -> finish(false, null));
     apply = action("Save", () -> finish(true, null));
     apply.setTag("settings_save");
     UiStyle.button(apply, R.color.primary_container, R.color.on_primary_container);
-    panel = content;
-    if (landscape) panel = column(columns, true);
-    else {
-      View divider = new View(host);
-      divider.setBackgroundColor(host.getColor(R.color.muted_text));
-      divider.setAlpha(.25f);
-      LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(1));
-      params.topMargin = dp(16);
-      panel.addView(divider, params);
-    }
+    panel=column(3);
     label("HDR Bridge  " + host.fullVersion);
     action("Check for updates", host::openUpdates);
     action("GitHub", () -> {
@@ -81,7 +130,9 @@ final class SettingsPage extends Dialog {
       public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
         if (!isShowing()) return;
         if (parent == language) {
-          host.setLanguage(position == 1 ? "zh-CN" : "en");
+          host.setLanguage(UiStrings.tagAt(position));
+          picker.build();
+          ((ArrayAdapter<?>) resolution.getAdapter()).notifyDataSetChanged();
           ((ArrayAdapter<?>) appearance.getAdapter()).notifyDataSetChanged();
         } else if (parent == appearance) {
           host.previewAppearance(position);
@@ -92,16 +143,15 @@ final class SettingsPage extends Dialog {
     language.setOnItemSelectedListener(listener);
     appearance.setOnItemSelectedListener(listener);
     format.setOnItemSelectedListener(listener);
+    resolution.setOnItemSelectedListener(listener);
     refresh();
   }
 
-  private LinearLayout column(LinearLayout columns, boolean right) {
-    ScrollView scroll = new ScrollView(host);
-    columns.addView(scroll, new LinearLayout.LayoutParams(0, -1, 1));
+  private LinearLayout column(int index) {
     LinearLayout content = new LinearLayout(host);
     content.setOrientation(LinearLayout.VERTICAL);
-    content.setPadding(dp(right ? 8 : 20), 0, dp(landscape && !right ? 8 : 20), dp(16));
-    scroll.addView(content);
+    content.setPadding(dp(20),dp(8),dp(20),dp(16));
+    pages[index].addView(content);
     return content;
   }
 
@@ -151,12 +201,11 @@ final class SettingsPage extends Dialog {
     format.setEnabled(!host.model.running);
     format.setAlpha(host.model.running ? .5f : 1f);
     apply.setEnabled(dirty() && (!host.model.running || fp == host.model.fp32));
-    host.text(hint, fp ? "Retains negative and extended RGB values. Working pixels use twice the memory."
-                       : "16-bit PQ pixels use less memory.");
   }
 
   boolean dirty() {
-    return !originalLanguage.equals(language.getSelectedItemPosition() == 1 ? "zh-CN" : "en")
+    return frame.changed(prefs) || !originalLanguage.equals(UiStrings.tagAt(language.getSelectedItemPosition()))
+        || resolution.getSelectedItemPosition() != prefs.getInt("scope_resolution", 0)
         || appearance.getSelectedItemPosition() != prefs.getInt("appearance", 0)
         || (format.getSelectedItemPosition() == 1) != host.model.fp32;
   }
@@ -182,9 +231,11 @@ final class SettingsPage extends Dialog {
         if (changed && host.model.running) return;
         host.model.fp32 = fp;
       }
-      String lang = language.getSelectedItemPosition() == 1 ? "zh-CN" : "en";
+      frame.store(prefs);
+      String lang = UiStrings.tagAt(language.getSelectedItemPosition());
       host.setLanguage(lang);
       prefs.edit().putString(UiStrings.LANGUAGE, lang)
+          .putInt("scope_resolution", resolution.getSelectedItemPosition())
           .putInt("appearance", appearance.getSelectedItemPosition())
           .putBoolean("linear_fp32", fp).apply();
       ConversionService.refreshNotification(host);

@@ -1,3 +1,4 @@
+#include "hdr_rgb_scope.h"
 #include "hdr_preview_tiles.h"
 
 #include <cmath>
@@ -46,6 +47,30 @@ void preview_tile_boundaries() {
 int main() {
   try {
     using namespace hdrbridge::preview;
+    // A 3:2 scale must not favor any of the three stripe phases.
+    const auto grid = ScopeGrid::make(6144, 96, 0);
+    unsigned stripes[3]{};
+    for (unsigned row = 0; row < grid.y.size; ++row)
+      for (unsigned col = 0; col < grid.x.size; ++col)
+        ++stripes[grid.pixel(col, row)[0] % 3];
+    for (unsigned hits : stripes)
+      require(std::abs(3.0 * hits / (grid.x.size * grid.y.size) - 1) < .02,
+              "Auto scope sampling biased toward a stripe phase");
+
+    for (int mode : {0, 1, 2, 3}) {
+      const auto g = ScopeGrid::make(4097, 129, mode);
+      std::vector<bool> seen(g.x.length * g.y.length);
+      for (unsigned row = 0; row < g.y.size; ++row) {
+        for (unsigned col = 0; col < g.x.size; ++col) {
+          const auto [x, y] = g.pixel(col, row);
+          require(x < g.x.length && y < g.y.length, "scope sample outside image");
+          const unsigned index = y * g.x.length + x;
+          require(!seen[index], "duplicate scope sample");
+          seen[index] = true;
+        }
+      }
+    }
+
     preview_tile_boundaries();
 
     {

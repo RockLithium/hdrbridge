@@ -18,7 +18,8 @@ if (Test-Path -LiteralPath $Destination) {
 [System.IO.Directory]::CreateDirectory((Join-Path $Destination "licenses")) | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $BuildDirectory "hdrbridge.exe") -Destination $Destination
-Copy-Item -LiteralPath (Join-Path $BuildDirectory "hdrbridge-cli.exe") -Destination $Destination
+New-Item -ItemType Directory -Path (Join-Path $Destination "bin") | Out-Null
+Copy-Item -LiteralPath (Join-Path $BuildDirectory "bin\hdrbridge.exe") -Destination (Join-Path $Destination "bin")
 Copy-Item -LiteralPath (Join-Path $repo "docs/CLI.md") -Destination $Destination
 Get-ChildItem -LiteralPath $BuildDirectory -Filter "*.dll" | Copy-Item -Destination $Destination
 New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'assets') | Out-Null
@@ -76,8 +77,8 @@ base name, suffix, auto-numbering and explicit overwrite are available.
 
 The Source Inspector reports encoded source, metadata and gain-map details.
 Preview uses an embedded Windows FP16 scRGB HDR swap-chain canvas with live
-luminance, histogram, tone-curve and Frame preview. It is off by default and
-performs no preview decode until opened.
+luminance, scopes, tone-curve, color sampler and Frame preview. It is off by
+default and performs no preview decode until opened.
 
 Primary outputs:
 - Ultra HDR JPEG
@@ -91,11 +92,10 @@ Primary outputs:
 - FP16 or FP32 linear OpenEXR
 - Embedded Gain Map extraction (original, PNG, TIFF or JPEG)
 
-Optional Frame overlay (blurred border, camera logo and caption) and luminance
-adjustment (target peak/multiplier, midtone follow, color boost) apply to
-standard outputs.
+Optional Photo Frame (Outer, Inset, Bar or Overlay) and luminance adjustment
+(target peak/multiplier, midtone follow, color boost) apply to standard outputs.
 
-For command-line inspection, conversion and verification, run hdrbridge-cli.exe --help.
+For command-line inspection, conversion and verification, run .\bin\hdrbridge.exe --help.
 See CLI.md for usage and examples.
 
 The application is unsigned. Windows may show a SmartScreen or unknown-

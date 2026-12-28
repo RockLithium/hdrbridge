@@ -75,6 +75,8 @@ PreviewImage decode_preview(const std::filesystem::path& input,
   try {
     const auto fields = frame_exif::caption_fields(decoded->exif, decoded->xmp);
     const auto caps = frame_exif::captions(fields);
+    result.frame_has_logo = !frame_exif::camera_logo_key(fields.value("Make",std::string{}),
+                                                         fields.value("Model",std::string{})).empty();
     result.frame_caption1 = caps.first;
     result.frame_caption2 = caps.second;
   } catch (...) {}

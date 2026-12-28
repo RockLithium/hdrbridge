@@ -70,6 +70,8 @@ tests/private/
 *.hdp
 
 # Public branding assets
+!assets/frame-preview/cards.jpg
+!assets/frame-preview/blur.png
 !assets/branding/*.png
 !web/public/*.png
 !web/public/assets/*.png

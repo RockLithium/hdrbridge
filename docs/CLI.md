@@ -1,17 +1,21 @@
 # HDR Bridge CLI
 
-Run `hdrbridge-cli.exe` from the Windows installation or extracted portable folder. Keep it beside the DLLs and the `assets` directory. The CLI runs with the caller's permissions and processes one file per invocation. It uses its own defaults, independent of saved desktop settings.
+Run `.\bin\hdrbridge.exe` from the Windows installation or extracted portable folder. The executable at the root opens the desktop app. Keep the folder structure intact so the CLI can load the shared DLLs and Frame assets. The CLI runs with the caller's permissions and processes one file per invocation. It uses its own defaults, independent of saved desktop settings.
 
 ## Quick start
 
-These PowerShell examples assume the current directory contains the executable.
+Select **Add HDR Bridge CLI to PATH** during installation (off by default) to use `hdrbridge` in a new terminal. The installer adds `bin` to the system PATH for all-user installations or the user PATH for current-user installations. Rerun the installer to change this choice or move the installation. The installer updates or removes only the PATH entry it added.
+
+In Command Prompt, use `.\bin\hdrbridge.exe` inside the installation folder because the desktop executable in the current directory takes precedence over PATH.
+
+These PowerShell examples run from the installation or portable folder.
 
 ```powershell
-.\hdrbridge-cli.exe --version
-.\hdrbridge-cli.exe --help
-.\hdrbridge-cli.exe inspect "IMG 001.HIF"
-.\hdrbridge-cli.exe convert "IMG 001.HIF" output.png
-.\hdrbridge-cli.exe verify output.png png --icc
+.\bin\hdrbridge.exe --version
+.\bin\hdrbridge.exe --help
+.\bin\hdrbridge.exe inspect "IMG 001.HIF"
+.\bin\hdrbridge.exe convert "IMG 001.HIF" output.png
+.\bin\hdrbridge.exe verify output.png png --icc
 ```
 
 `convert` creates missing output directories and refuses to replace an existing file unless you pass `--overwrite`. The input and output must be distinct. Use a separate destination folder for batches.
@@ -41,9 +45,9 @@ Existing scripts can keep using `--mode=<legacy mode>`. The JSON result retains 
 - OpenEXR accepts `--gamut=rec2020|aces|acescg|p3|prophoto|srgb`, `--exr-precision=fp16|fp32` and either `--exr-compression=1..9` or `--exr-uncompressed`. Defaults are linear Rec.2020, FP16 and ZIP level 4.
 
 ```powershell
-.\hdrbridge-cli.exe convert screenshot.jxr hdr.avif --representation=gainmap --gainmap-scale=2
-.\hdrbridge-cli.exe verify hdr.avif avif --representation=gainmap --gainmap-scale=2
-.\hdrbridge-cli.exe convert hdr.avif map.png --format=gainmap-extract --gainmap-format=png
+.\bin\hdrbridge.exe convert screenshot.jxr hdr.avif --representation=gainmap --gainmap-scale=2
+.\bin\hdrbridge.exe verify hdr.avif avif --representation=gainmap --gainmap-scale=2
+.\bin\hdrbridge.exe convert hdr.avif map.png --format=gainmap-extract --gainmap-format=png
 ```
 
 Extraction requires `--format=gainmap-extract`. Choose `--gainmap-format=original|png|tiff|jpeg`. The default `original` copies an available encoded map and requires its matching extension. For a decoded map use `.png` or `.tif`. Check `gainMapDefaultExportExtension` with `inspect`. Extraction accepts only the format selector, `--gainmap-format` and `--overwrite`. When re-encoding the map with `--gainmap-format=jpeg`, you can also specify either `--quality` or `--base-quality`.
@@ -55,22 +59,24 @@ Extraction requires `--format=gainmap-extract`. Choose `--gainmap-format=origina
 Use `--input-space=<preset>` to override both primaries and transfer, or `--input-gamut` and `--input-transfer` to set them separately. Run `--help` for exact names. Values are case-sensitive and applied in argument order. Both default to Auto. Overrides apply after range and YCbCr decoding. Gain-map and CMYK sources do not support manual interpretation. Some ICC profiles require a full override.
 
 ```powershell
-.\hdrbridge-cli.exe inspect sample.png "--input-space=Rec.2020 HLG"
-.\hdrbridge-cli.exe convert sample.png hdr.jxl --working=fp32 --input-gamut=p3-d65 --input-transfer=linear203
-.\hdrbridge-cli.exe convert log.exr linear.exr --input-space=ACEScct --working=fp32 --gamut=acescg --exr-precision=fp32
-.\hdrbridge-cli.exe convert photo.HIF bright.jpg --luma-mult=2 --luma-color-boost=0.5
+.\bin\hdrbridge.exe inspect sample.png "--input-space=Rec.2020 HLG"
+.\bin\hdrbridge.exe convert sample.png hdr.jxl --working=fp32 --input-gamut=p3-d65 --input-transfer=linear203
+.\bin\hdrbridge.exe convert log.exr linear.exr --input-space=ACEScct --working=fp32 --gamut=acescg --exr-precision=fp32
+.\bin\hdrbridge.exe convert photo.HIF bright.jpg --luma-mult=2 --luma-color-boost=0.5
 ```
 
 Brightness defaults to identity. Specify `--luma-nits=0..10000` or `--luma-mult=0..50` to select the corresponding mode automatically. If both targets are supplied, use `--luma-mode=nits` or `--luma-mode=mult` to select one, or `--luma-mode=identity` to bypass both. An explicit mode must match a single supplied target. The target applies to the reference luminance. Brighter highlights may survive a zero target. `--luma-midtone=0.05..0.95` defaults to 0.5. `--luma-color-boost=0..1` defaults to zero and only applies when brightening.
 
 ## Metadata and frames
 
-Use `--no-exif` and `--no-xmp` independently to disable copying source metadata where supported. Encoders may still generate required output metadata.
+Use `--no-exif` and `--no-xmp` independently to disable copying source metadata where supported. Ultra HDR JPEG copies ordinary single-segment XMP and skips Extended XMP or source gain-map packets. Encoders may still generate required output metadata.
 
-`--photo-frame` uses the bundled font and camera logos. Override the font with `--frame-font=<path>` or select a logo directory with `--frame-logos=<directory>` using the bundled naming convention, such as `canon-w.svg`. A custom font defaults to logo discovery near that font. The frame can use source metadata for its captions even though framed exports omit source EXIF and XMP. Setting the first caption replaces the automatic logo line.
+`--photo-frame` uses the bundled font and camera logos, with Windows font fallback for missing characters. Override the font with `--frame-font=<path>` or select a logo directory with `--frame-logos=<directory>` using the bundled naming convention, such as `canon-w.svg` (a custom font defaults to logo discovery near that font). With `--photo-frame`, choose a layout with `--frame-style=outer|inset|bar|overlay`: `outer` (default) and `inset` accept `--frame-background=blur|white|charcoal`, `bar` accepts `white` (default), `charcoal`, `light` or `dark`, and `overlay` takes no background.
+
+`--frame-caption1` replaces the automatic camera name and logo, and `--frame-caption2` replaces the shooting parameters; empty or omitted captions read source EXIF with ordinary XMP fallback when available. Use `--no-frame-camera` or `--no-frame-parameters` to hide the corresponding caption, including custom text. Enabling `--photo-frame` omits source EXIF and XMP even when `bar` or `overlay` skips decoration because both captions are missing.
 
 ```powershell
-.\hdrbridge-cli.exe convert photo.HIF framed.png --photo-frame "--frame-caption1=My camera" "--frame-caption2=50 mm"
+.\bin\hdrbridge.exe convert photo.HIF framed.png --photo-frame "--frame-caption1=My camera" "--frame-caption2=50 mm"
 ```
 
 ## Verification and scripting
@@ -80,7 +86,7 @@ Use `--no-exif` and `--no-xmp` independently to disable copying source metadata 
 Commands write one UTF-8 JSON document to stdout. Progress and error messages go to stderr. Help and version output are plain text. Exit code 0 indicates success, 1 an operation or verification failure, and 2 an invalid argument or unsupported combination of options. Repeating an option is an error even if the values match. Check the exit code before using results. Exceptions return `success: false`, an `error` message and a `category` of `usage` or `operation`. A completed verification reports `passed`.
 
 ```powershell
-$cli = (Resolve-Path .\hdrbridge-cli.exe).Path
+$cli = (Resolve-Path .\bin\hdrbridge.exe).Path
 Get-ChildItem .\input -File -Filter *.HIF | ForEach-Object {
     $out = Join-Path .\output ($_.BaseName + '.png')
     $json = & $cli convert $_.FullName $out

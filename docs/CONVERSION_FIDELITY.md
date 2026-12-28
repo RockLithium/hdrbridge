@@ -44,7 +44,7 @@ Subsampled RY/BY channels use OpenEXR’s chroma reconstruction filter in floati
 | FP16 scRGB JPEG XR          | High-fidelity linear representation of the working image within FP16 range                                | Lossless mode is exact for the target FP16 representation                                                                                                           |
 | Linear OpenEXR | Linear values in the selected gamut; FP16 clamps to ±65504 while FP32 retains finite floats | ZIP and uncompressed modes are exact for the target FP16/FP32 buffer; alpha is clamped to 0–1 and quantized to 16 bits in the working image |
 | Gain-map extraction         | Exposes the encoded map rather than reconstructing an HDR image                                                | Original JXL is byte-exact; original JPEG and OPPO `jxrs` HEIC preserve embedded JPEG scan data; PNG/TIFF preserve decoded samples; JPEG re-encode is lossy |
-| Frame overlay (standard outputs) | Direct outputs preserve opaque interior samples before encoding; gain-map JPEG/AVIF/JXL preserve both unframed SDR/HDR interiors and recompute the gain map | Same codec scope as the underlying output format |
+| Photo Frame (standard outputs) | Direct outputs preserve opaque photo interiors outside rounded corners, captions, shadows and gradients before encoding; gain-map JPEG/AVIF/JXL preserve the same regions in both SDR and HDR and recompute the gain map | Same codec scope as the underlying output format |
 
 Gain maps cannot recover colors clipped during conversion to the selected output gamut.
 

@@ -93,6 +93,8 @@ try {
     $expectedAssets = @{}
     $expectedAssets['assets/fonts/Roboto-Bold.ttf'] = Join-Path $repo 'assets/fonts/Roboto-Bold.ttf'
     $expectedAssets['assets/fonts/Roboto-LICENSE.txt'] = Join-Path $repo 'assets/fonts/Roboto-LICENSE.txt'
+    $expectedAssets['assets/blur.png'] = Join-Path $repo 'assets/frame-preview/blur.png'
+    $expectedAssets['assets/cards.jpg'] = Join-Path $repo 'assets/frame-preview/cards.jpg'
     foreach ($logo in Get-ChildItem -LiteralPath (Join-Path $repo 'assets/frame-logos') -File) {
       $expectedAssets["assets/frame-logos/$($logo.Name)"] = $logo.FullName
     }
@@ -106,7 +108,7 @@ try {
     })
     if ($unexpected.Count) { throw "Unexpected APK payload: $($unexpected.FullName -join ', ')" }
     $assetEntries = @($archive.Entries | Where-Object { $expectedAssets.ContainsKey($_.FullName) })
-    if ($assetEntries.Count -ne $expectedAssets.Count) { throw 'APK is missing an explicitly allowed font or frame logo asset.' }
+    if ($assetEntries.Count -ne $expectedAssets.Count) { throw 'APK is missing an expected asset.' }
     foreach ($entry in $assetEntries) {
       $stream = $entry.Open()
       $sha = [Security.Cryptography.SHA256]::Create()

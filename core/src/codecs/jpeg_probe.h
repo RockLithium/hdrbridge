@@ -21,6 +21,8 @@ struct Probe {
   std::vector<uint8_t> icc;
 };
 
-Probe inspect(const void* data, size_t size);
+bool ordinary_xmp(const std::vector<uint8_t>& packet);
+using XmpFilter = bool (*)(const std::vector<uint8_t>&);
+Probe inspect(const void* data, size_t size, XmpFilter accept_xmp = nullptr);
 
 }  // namespace hdrbridge::jpeg

@@ -512,6 +512,11 @@ class GainMapXmpReader {
   }
 };
 
+bool descriptive_xmp(const std::vector<uint8_t>& packet) {
+  return jpeg::ordinary_xmp(packet) &&
+         !GainMapXmpReader{}.parse(packet.data(), packet.size(), true).any();
+}
+
 bool has_apple_gainmap_xmp(const std::vector<uint8_t>& xmp) {
   return GainMapXmpReader{}.parse(xmp.data(), xmp.size(), /*stop_on_any=*/false).is_apple;
 }
@@ -929,7 +934,8 @@ void populate_jpeg_gainmap_source_info(
     bool is_apple,
     bool source_has_iso_app2 = true,
     bool adapted_xmp_via_iso = false,
-    std::vector<uint8_t>* out_exif = nullptr) {
+    std::vector<uint8_t>* out_exif = nullptr,
+    std::vector<uint8_t>* out_xmp = nullptr) {
   info.path = path;
   info.format = is_apple ? "Apple HDR JPEG" : "Ultra HDR JPEG";
   info.container_brand = "JPEG/MPF";
@@ -945,7 +951,8 @@ void populate_jpeg_gainmap_source_info(
   info.height = static_cast<uint32_t>(uhdr_dec_get_image_height(decoder));
   info.gain_map_width = static_cast<uint32_t>(uhdr_dec_get_gainmap_width(decoder));
   info.gain_map_height = static_cast<uint32_t>(uhdr_dec_get_gainmap_height(decoder));
-  const auto outer_probe = jpeg::inspect(outer_bytes.data(), outer_bytes.size());
+  // The primary JPEG may carry descriptive XMP after a gain-map relationship packet.
+  auto outer_probe = jpeg::inspect(outer_bytes.data(), outer_bytes.size(), descriptive_xmp);
   const auto base_probe = (base && base->data && base->data_sz)
       ? jpeg::inspect(base->data, base->data_sz)
       : jpeg::Probe{};
@@ -964,6 +971,7 @@ void populate_jpeg_gainmap_source_info(
   if (info.gain_map_height) {
     info.gain_map_scale_y = info.base_height / static_cast<double>(info.gain_map_height);
   }
+  if (out_xmp) *out_xmp = std::move(outer_probe.xmp);
   info.exif_present = outer_probe.exif_present || base_probe.exif_present;
   info.xmp_present = outer_probe.xmp_present || base_probe.xmp_present;
   info.icc_present = outer_probe.icc_present || base_probe.icc_present;
@@ -1173,7 +1181,7 @@ SourceInfo inspect_plain_jpeg_bytes(const std::filesystem::path& path,
                                     const std::vector<uint8_t>& bytes,
                                     jpeg::Probe* out_probe = nullptr,
                                     hdrbridge::detail::SdrColorEncoding* out_sdr_color = nullptr) {
-  auto probe = jpeg::inspect(bytes.data(), bytes.size());
+  auto probe = jpeg::inspect(bytes.data(), bytes.size(), descriptive_xmp);
   if (probe.width == 0 || probe.height == 0 || probe.bit_depth == 0 || probe.channels == 0) {
     throw std::runtime_error("JPEG input decode failed");
   }
@@ -1466,13 +1474,11 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
   }
   hdrbridge::detail::DecodedImage decoded;
   auto& info = decoded.info;
-  // ISO/Apple Gain-Map XMP describes the source gain-map relationship and must
-  // not be copied as ordinary descriptive XMP onto a new direct-HDR output.
   populate_jpeg_gainmap_source_info(
       info, path, bytes, session->decoder.get(),
       session->base, session->gain, session->metadata, session->is_apple,
       session->source_has_iso_app2, session->adapted_xmp_via_iso,
-      &decoded.exif);
+      &decoded.exif, &decoded.xmp);
 
   double reference_white_nits = 203.0;
   // Only Apple Adaptive HDR JPEGs carry custom HAGC reference white; keep
@@ -1565,6 +1571,7 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
     info.range_known = true;
   }
   orientation::set_exif_orientation_to_one(decoded.exif);
+  orientation::set_xmp_orientation_to_one(decoded.xmp);
   decoded.timings.orientation_ms = elapsed_ms(orientation_start);
   return decoded;
 }

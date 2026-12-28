@@ -7,7 +7,9 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -62,6 +64,8 @@ public final class HdrPreviewActivity extends Activity {
   private SurfaceView view;
   private long nativeSession;
   private int imageWidth, imageHeight, width, height;
+  private float frameRatio=1f, canvasRatio=1f;
+  private float canvasHeight() { return imageHeight*canvasRatio; }
   private float fitScale = 1, scale = 1, x, y, basePeak = 1, peak = 1, displayHeadroom;
   private int attachMode = 0;
   private float lastAppliedHeadroom = -1f;
@@ -83,8 +87,8 @@ public final class HdrPreviewActivity extends Activity {
   private static final int PICK_OUTPUT = 53;
   private String sourceName = "";
 
-  private boolean chromeVisible = false;
-  private boolean showHistogram = false;
+  private volatile boolean chromeVisible = false;
+  private volatile boolean showHistogram = false;
   private boolean comparingOriginal = false;
   private int activeTool = 0; // 0=Brightness, 1=Midtone Follow, 2=Color Boost
   private boolean sliderIsMult = true;
@@ -95,6 +99,9 @@ public final class HdrPreviewActivity extends Activity {
   private View rightDivider, rightSpacer;
   private FrameLayout canvasHost, exportOverlay;
   private HistogramOverlayView histogramView;
+  private ProbeOverlay probe;
+  private volatile boolean showProbe;
+  private static final int PROBE_HEIGHT = 24;
   private RulerSliderView ruler;
   private TextView valueReadout, titleView;
   private ValueDialog valueDialog;
@@ -158,8 +165,11 @@ public final class HdrPreviewActivity extends Activity {
     UiStyle.applyAppearance(this, base);
   }
 
+  private int scopeResolution;
+
   @Override public void onCreate(Bundle saved) {
     super.onCreate(saved);
+    scopeResolution = getSharedPreferences(UiStrings.PREFERENCES, 0).getInt("scope_resolution", 0);
     setTitle(UiStrings.get(this, "HDR preview"));
     if (Build.VERSION.SDK_INT < 34 || getDisplay() == null || !getDisplay().isHdr()) {
       unavailable("Native HDR preview requires Android 14 or later and an HDR display.");
@@ -186,6 +196,7 @@ public final class HdrPreviewActivity extends Activity {
       lumaBias = intent.getDoubleExtra("luma_bias", exportDraft.lumaMidtoneFollow);
       lumaColorBoost = intent.getDoubleExtra("luma_color_boost", exportDraft.lumaColorBoost);
       editingTaskIndex = intent.getIntExtra("editing_task_index", -1);
+      if(editingTaskIndex<0) exportDraft.frame.load(getSharedPreferences(UiStrings.PREFERENCES,0));
       photoFrame = intent.getBooleanExtra("photo_frame", exportDraft.photoFrame);
       exportDraft.photoFrame = photoFrame;
       chromeVisible = intent.getBooleanExtra("start_chrome_visible", false);
@@ -224,15 +235,18 @@ public final class HdrPreviewActivity extends Activity {
     view.setZOrderMediaOverlay(false);
     canvasHost.addView(view, new FrameLayout.LayoutParams(-1, -1));
 
+    probe = new ProbeOverlay();
+    probe.setVisibility(View.GONE);
+    canvasHost.addView(probe, new FrameLayout.LayoutParams(-1, -1));
     windowRoot.addView(canvasHost, new FrameLayout.LayoutParams(-1, -1));
 
     topBar = buildTopBar();
     topBar.setElevation(dp(8));
 
-    histogramView = new HistogramOverlayView(this);
+    histogramView = new HistogramOverlayView(this, this::requestRender);
     histogramView.setElevation(dp(9));
     histogramView.setVisibility(View.GONE);
-    windowRoot.addView(histogramView, new FrameLayout.LayoutParams(dp(176), dp(96), Gravity.TOP | Gravity.END));
+    windowRoot.addView(histogramView, new FrameLayout.LayoutParams(dp(176), dp(104), Gravity.TOP | Gravity.END));
 
     bottomPanel = buildBottomPanel();
     bottomPanel.setElevation(dp(8));
@@ -270,7 +284,7 @@ public final class HdrPreviewActivity extends Activity {
     applyChromeVisibilityImmediate();
     hideSystemBars();
 
-    worker = new HandlerThread("hdr-preview-gl");
+    worker = new HandlerThread("hdr-preview-gl", android.os.Process.THREAD_PRIORITY_DISPLAY);
     worker.start();
     handler = new Handler(worker.getLooper());
     setupGestures();
@@ -300,7 +314,7 @@ public final class HdrPreviewActivity extends Activity {
           if (imageWidth <= 0 || imageHeight <= 0 || fitScale <= 0f || isFit) {
             fitLocked();
           } else {
-            fitScale = Math.min((float) w / imageWidth, (float) h / imageHeight);
+            fitScale = Math.min((float) w / imageWidth, (float) h / canvasHeight());
             float minZoom = fitScale * 0.25f;
             float maxZoom = Math.max(fitScale * 32f, 4f);
             scale = Math.max(minZoom, Math.min(maxZoom, scale));
@@ -493,8 +507,10 @@ public final class HdrPreviewActivity extends Activity {
 
   private void updateHistogramPlacement() {
     if (histogramView == null) return;
-    int w = dp(176), h = dp(96);
-    int topMargin = landscapeUi ? dp(12) : dp(88);
+    if (showProbe) probe.updateClip();
+    int w = dp(176), h = dp(104);
+    int topMargin = showProbe ? (int)activeRectFor(width, height, true)[1] + dp(12)
+                              : landscapeUi ? dp(12) : dp(88);
     int endMargin = (landscapeUi && chromeVisible) ? rightPanelWidth() + dp(10) : dp(12);
     android.view.ViewGroup.LayoutParams cur = histogramView.getLayoutParams();
     if (cur instanceof FrameLayout.LayoutParams) {
@@ -550,7 +566,51 @@ public final class HdrPreviewActivity extends Activity {
       pushLuma();
     });
 
-    histToggleBtn = circleBtn("ılı", v -> {
+    frameTopBtn.setOnLongClickListener(v->{showFrameMenu();return true;});
+    histToggleBtn = new Button(this) {
+      private final Paint icon = new Paint(Paint.ANTI_ALIAS_FLAG);
+      @Override protected void onDraw(Canvas c) {
+        super.onDraw(c);
+        c.save();
+        c.translate(getWidth()*.5f, getHeight()*.5f);
+        float factor = getResources().getDisplayMetrics().density;
+        c.scale(factor, factor);
+        icon.setColor(getCurrentTextColor());
+        icon.setStrokeCap(Paint.Cap.ROUND);
+        icon.setStrokeWidth(2.2f);
+        c.drawLine(-9, 6, -9, 0, icon);
+        c.drawLine(-4, 6, -4, -9, icon);
+        c.drawLine(1, 1, 1, -4, icon);
+        c.translate(6, 3);
+        c.rotate(45);
+        c.drawRoundRect(-2.5f,-10,2.5f,-3,2.5f,2.5f,icon);
+        icon.setStrokeWidth(1.6f);
+        c.drawLine(-3.5f,-4,3.5f,-4,icon);
+        c.drawLine(-1.6f,-4,-1.6f,5,icon);
+        c.drawLine(1.6f,-4,1.6f,5,icon);
+        c.drawLine(-1.6f,5,0,8,icon);
+        c.drawLine(1.6f,5,0,8,icon);
+        c.restore();
+      }
+    };
+    histToggleBtn.setContentDescription(UiStrings.get(this, "Histogram / Color sampler"));
+    histToggleBtn.setOnLongClickListener(v -> {
+      snapInterruptedFitToTarget();
+      synchronized (lock) {
+        showProbe = !showProbe;
+        if (isFit) fitLocked();
+        else {
+          y += dp(PROBE_HEIGHT) * (showProbe ? .5f : -.5f);
+          clampLocked();
+        }
+      }
+      probe.reset();
+      probe.syncVisibility();
+      updateHistogramPlacement();
+      requestRender();
+      return true;
+    });
+    histToggleBtn.setOnClickListener(v -> {
       showHistogram = !showHistogram;
       histogramView.animate().setListener(null).cancel();
       if (showHistogram) {
@@ -776,11 +836,12 @@ public final class HdrPreviewActivity extends Activity {
 
   private float[] activeRectFor(int vw, int vh, boolean withChrome) {
     if (!withChrome) return new float[]{0f, 0f, vw, vh};
+    float inset = showProbe ? dp(PROBE_HEIGHT) : 0;
     if (landscapeUi) {
       float rightInset = rightPanelWidth();
-      return new float[]{0f, 0f, Math.max(1f, vw - rightInset), vh};
+      return new float[]{0f, inset, Math.max(1f, vw - rightInset), vh};
     }
-    float topInset = measureBarHeight(topBar, 76);
+    float topInset = measureBarHeight(topBar, 76) + inset;
     float botInset = measureBarHeight(bottomPanel, 180);
     return new float[]{0f, topInset, vw, Math.max(topInset + 1f, vh - botInset)};
   }
@@ -792,9 +853,9 @@ public final class HdrPreviewActivity extends Activity {
     float[] r = activeRectFor(width, height, withChrome);
     float availW = Math.max(1f, r[2] - r[0]);
     float availH = Math.max(1f, r[3] - r[1]);
-    float s = Math.min(availW / imageWidth, availH / imageHeight);
+    float s = Math.min(availW / imageWidth, availH / canvasHeight());
     float tx = r[0] + (availW - imageWidth * s) * 0.5f;
-    float ty = r[1] + (availH - imageHeight * s) * 0.5f;
+    float ty = r[1] + (availH - canvasHeight() * s) * 0.5f;
     return new float[]{s, tx, ty};
   }
 
@@ -825,6 +886,7 @@ public final class HdrPreviewActivity extends Activity {
       bottomPanel.setAlpha(chromeVisible ? 1f : 0f);
       bottomPanel.setTranslationY(0f);
     }
+    probe.syncVisibility();
     histogramView.setVisibility(chromeVisible && showHistogram ? View.VISIBLE : View.GONE);
     histogramView.setAlpha(chromeVisible && showHistogram ? 1f : 0f);
     synchronized (lock) {
@@ -856,6 +918,7 @@ public final class HdrPreviewActivity extends Activity {
       bottomPanel.setTranslationY(0f);
     }
     updateHistogramPlacement();
+    probe.syncVisibility();
     histogramView.setVisibility(chromeVisible && showHistogram ? View.VISIBLE : View.GONE);
     histogramView.setAlpha(chromeVisible && showHistogram ? 1f : 0f);
 
@@ -876,11 +939,20 @@ public final class HdrPreviewActivity extends Activity {
 
   private int measureBarHeight(View v, int fallbackDp) {
     if (v == null) return dp(fallbackDp);
-    if (v.getHeight() > 0) return v.getHeight();
-    int wSpec = View.MeasureSpec.makeMeasureSpec(Math.max(width, getResources().getDisplayMetrics().widthPixels), View.MeasureSpec.EXACTLY);
+    int barWidth = lastConfigWidthPx > 0 ? lastConfigWidthPx : getResources().getDisplayMetrics().widthPixels;
+    if (!v.isLayoutRequested() && v.getWidth() == barWidth && v.getHeight() > 0) return v.getHeight();
+    int wSpec = View.MeasureSpec.makeMeasureSpec(barWidth, View.MeasureSpec.EXACTLY);
     int hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
     v.measure(wSpec, hSpec);
     return v.getMeasuredHeight() > 0 ? v.getMeasuredHeight() : dp(fallbackDp);
+  }
+
+  private void setChromeMotionRate(boolean moving) {
+    if (Build.VERSION.SDK_INT < 35) return;
+    float rate = moving ? View.REQUESTED_FRAME_RATE_CATEGORY_HIGH : View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT;
+    topBar.setRequestedFrameRate(rate);
+    bottomPanel.setRequestedFrameRate(rate);
+    rightPanel.setRequestedFrameRate(rate);
   }
 
   private void applyChromeVisibility() {
@@ -895,6 +967,8 @@ public final class HdrPreviewActivity extends Activity {
     cancelImageAnimations();
 
     final boolean showing = chromeVisible;
+    float probeStart = probe.getVisibility() == View.VISIBLE ? probe.getAlpha() : 0f;
+    if (showing && showProbe) probe.setVisibility(View.VISIBLE);
     final float topStartY = showing ? (topBar.getVisibility() == View.VISIBLE ? topBar.getTranslationY() : -topH) : topBar.getTranslationY();
     final float topEndY = showing ? 0f : -topH;
     final float botStartY = showing ? (bottomPanel.getVisibility() == View.VISIBLE ? bottomPanel.getTranslationY() : botH) : bottomPanel.getTranslationY();
@@ -946,7 +1020,7 @@ public final class HdrPreviewActivity extends Activity {
       s0 = scale; x0 = x; y0 = y;
       s1 = s0; x1 = x0; y1 = y0;
       if (hasImg) {
-        float drawW = imageWidth * s0, drawH = imageHeight * s0;
+        float drawW = imageWidth * s0, drawH = canvasHeight() * s0;
         if (isFit) {
           float[] t = computeFitTarget(showing);
           s1 = t[0]; x1 = t[1]; y1 = t[2];
@@ -991,6 +1065,7 @@ public final class HdrPreviewActivity extends Activity {
         bottomPanel.setTranslationY(botStartY + (botEndY - botStartY) * f);
         bottomPanel.setAlpha(barStartA + (barEndA - barStartA) * f);
       }
+      if (showProbe) probe.fade(probeStart + ((showing ? 1f : 0f) - probeStart)*f);
       if (histActive || histogramView.getVisibility() == View.VISIBLE) {
         histogramView.setAlpha(histStartA + (histEndA - histStartA) * f);
       }
@@ -1000,8 +1075,8 @@ public final class HdrPreviewActivity extends Activity {
           x = x0 + (fx1 - x0) * f;
           y = y0 + (fy1 - y0) * f;
         }
-        requestRender();
       }
+      if (doMoveImg || showProbe) requestRender();
     });
     fitAnim.addListener(new android.animation.AnimatorListenerAdapter() {
       private boolean cancelled = false;
@@ -1009,7 +1084,10 @@ public final class HdrPreviewActivity extends Activity {
         cancelled = true;
       }
       @Override public void onAnimationEnd(android.animation.Animator animation) {
-        if (fitAnim == animation) fitAnim = null;
+        if (fitAnim == animation) {
+          fitAnim = null;
+          setChromeMotionRate(false);
+        }
         if (cancelled) return;
         if (land) {
           rightPanel.setTranslationX(showing ? 0f : rightW);
@@ -1025,6 +1103,7 @@ public final class HdrPreviewActivity extends Activity {
           bottomPanel.setAlpha(showing ? 1f : 0f);
           bottomPanel.setVisibility(showing ? View.VISIBLE : View.GONE);
         }
+        probe.syncVisibility();
         if (!showing && !chromeVisible) {
           histogramView.setVisibility(View.GONE);
         } else if (showing && chromeVisible && !showHistogram) {
@@ -1035,13 +1114,9 @@ public final class HdrPreviewActivity extends Activity {
         }
       }
     });
+    setChromeMotionRate(true);
     fitAnim.start();
-
-    styleToggle(histToggleBtn, showHistogram);
-    if (showing && showHistogram) {
-      histogramView.bringToFront();
-      pushLuma();
-    }
+    if (showing && histActive && !doMoveImg && !showProbe) requestRender();
   }
 
   private double refPeakNits() { return isSdr ? 203.0 : referenceNits; }
@@ -1328,12 +1403,25 @@ public final class HdrPreviewActivity extends Activity {
       if (photoFrame) {
         ensureFrameAssetsExtracted();
         NativeBridge.previewSetFrameAssets(session, frameFontPath, frameLogoDir);
+        String json=exportDraft.frame.json();
+        if(frameSession!=session || !frameJson.equals(json)){
+          frameRatio=NativeBridge.previewFrameOptions(session,json);
+          frameSession=session;
+          frameJson=json;
+        }
       }
       NativeBridge.previewSetLuma(session, mode, tgt, (float) lumaMult,
           (float) lumaBias, (float) lumaColorBoost, comparingOriginal ? 1 : 0);
-      NativeBridge.previewSetFrame(session, editable && photoFrame && !comparingOriginal ? 1 : 0);
-      int[] live = NativeBridge.previewHistogramLive(session, comparingOriginal ? 1 : 0);
-      if (live != null) histogramView.setLiveHistogram(live);
+      boolean framed=editable && photoFrame && !comparingOriginal;
+      NativeBridge.previewSetFrame(session, framed ? 1 : 0);
+      synchronized(lock) {
+        float next=framed?frameRatio:1f;
+        if(canvasRatio!=next) {
+          y+=imageHeight*scale*(canvasRatio-next)*.5f;
+          canvasRatio=next;
+          if(isFit) fitLocked();
+        }
+      }
       float effectiveTargetRatio = comparingOriginal || mode == 0 ? 1f : tgt / 203f;
       peak = Math.max(1f, Math.min(16f, Math.max(basePeak, effectiveTargetRatio)));
       int curMode;
@@ -1570,6 +1658,7 @@ public final class HdrPreviewActivity extends Activity {
           exportDraft = exportDrafts.get(pos);
           if (exportDraft == null)
             exportDraft = Options.load(getSharedPreferences(Options.PREFERENCES, 0), pos);
+          exportDraft.frame=previous.frame;
           exportDraft.useSuffix = previous.useSuffix;
           exportDraft.carryCustomSuffixFrom(previous);
           if (pos == 6) photoFrame = false;
@@ -1820,6 +1909,7 @@ public final class HdrPreviewActivity extends Activity {
 
   @Override public void onConfigurationChanged(Configuration newConfig) {
     super.onConfigurationChanged(newConfig);
+    if (frameMenu!=null) frameMenu.dismiss();
     if (colorMenu != null) colorMenu.dismiss();
     if (closing) return;
     lastConfigWidthPx = newConfig.screenWidthDp > 0 ? dp(newConfig.screenWidthDp) : 0;
@@ -1861,6 +1951,182 @@ public final class HdrPreviewActivity extends Activity {
     if (controller == null) return;
     controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
     controller.hide(WindowInsets.Type.systemBars());
+  }
+
+  private final class ProbeOverlay extends View {
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final int[] colors = {0xffff8585, 0xff80e5a2, 0xff82baff, 0xffedf2fa, 0xffc4ccd8};
+    private final String[] fields = new String[5];
+    private float[] lastReading;
+    private int count;
+    private int px, py;
+    private float lensX, lensY, lensRadius;
+    private float markerOpacity;
+    private int clipTop, clipRight, clipBottom;
+
+    void updateClip() {
+      float[] rect = activeRectFor(width, height, true);
+      synchronized (lock) {
+        clipTop = Math.round(rect[1]);
+        clipRight = Math.round(rect[2]);
+        clipBottom = Math.round(rect[3]);
+      }
+    }
+
+    void fade(float opacity) {
+      setAlpha(opacity);
+      synchronized (lock) { markerOpacity = opacity; }
+    }
+    private boolean centered, dragging, recalling, moved, pinching;
+    private float left, top, step, downX, downY;
+
+    ProbeOverlay() { super(HdrPreviewActivity.this); }
+
+    void syncVisibility() {
+      setVisibility(showProbe && chromeVisible ? VISIBLE : GONE);
+      fade(showProbe && chromeVisible ? 1f : 0f);
+      invalidate();
+    }
+
+    void reset() {
+      synchronized (lock) { lensRadius = 0; centered = false; }
+      dragging = recalling = moved = false;
+      step = 0;
+      count = 0;
+      invalidate();
+    }
+
+    // The renderer returns RGBA and the exact on-screen photo origin and pixel step.
+    void sample(long session, int sx, int sy) {
+      float[] result = new float[7];
+      NativeBridge.previewProbe(session, sx, sy, result);
+      post(() -> {
+        synchronized (lock) { if (closing || nativeSession != session || !showProbe) return; }
+        left = result[4]; top = result[5]; step = result[6];
+        if (!(step > 0)) return;
+        if (!centered) { recall(); return; }
+        if (sx != px || sy != py) return;
+        if (count != 0 && result[0] == lastReading[0] && result[1] == lastReading[1]
+            && result[2] == lastReading[2] && result[3] == lastReading[3]) return;
+        lastReading = result;
+        count = result[3] < 1 ? 5 : 4;
+        double luma = .2627*result[0] + .6780*result[1] + .0593*result[2];
+        for (int i = 0; i < count; ++i) {
+          double v = i == 3 ? luma : result[i == 4 ? 3 : i];
+          double m = Math.abs(v);
+          String fmt = m >= 1e6 || (m > 0 && m < .001) ? "%.2e" :
+              m < 1 ? "%.3f" : m < 100 ? "%.2f" : m < 10000 ? "%.1f" : "%.0f";
+          fields[i] = "RGBYA".charAt(i) + " " + String.format(Locale.ROOT, fmt, v) + (i == 3 ? " nit" : "");
+        }
+        invalidate();
+      });
+    }
+
+    private void recall() {
+      float[] r = activeRectFor(width, height, true);
+      move((r[0]+r[2])*.5f, (r[1]+r[3])*.5f);
+    }
+
+    private void move(float sx, float sy) {
+      if (!(step > 0)) return;
+      synchronized (lock) {
+        px = (int)Math.floor((sx-left)/step);
+        py = (int)Math.floor((sy-top)/step);
+        centered = true;
+      }
+      invalidate();
+      requestRender();
+    }
+
+    private float markerX() { return left + (px+.5f)*step; }
+    private float markerY() { return top + (py+.5f)*step; }
+
+    private void placeLens(float sx, float sy, float[] r) {
+      float radius = Math.min(dp(48), Math.min(r[2], r[3]-r[1])*.5f);
+      float cx = Math.max(radius, Math.min(r[2]-radius, sx));
+      float above = sy-dp(80), below = sy+dp(80);
+      float cy = above-radius >= r[1] ? above : below;
+      if (showHistogram && cx+radius > histogramView.getLeft() && cy-radius < histogramView.getBottom()) {
+        if (below+radius <= r[3] && below-radius >= histogramView.getBottom()) cy = below;
+        else cx = Math.max(radius, histogramView.getLeft()-radius-dp(4));
+      }
+      cy = Math.max(r[1]+radius, Math.min(r[3]-radius, cy));
+      if (Math.hypot(cx-sx,cy-sy) < radius+dp(16)) {
+        cx = sx < r[2]*.5f ? r[2]-radius : radius;
+      }
+      synchronized (lock) {
+        lensX = cx; lensY = cy; lensRadius = radius;
+      }
+    }
+
+    private void finishDrag() {
+      dragging = recalling = false;
+      synchronized (lock) { lensRadius = 0; }
+      requestRender();
+    }
+
+    boolean handleTouch(MotionEvent e) {
+      float sx = e.getX(), sy = e.getY();
+      int action = e.getActionMasked();
+      if (action == MotionEvent.ACTION_DOWN) {
+        float[] r = activeRectFor(width, height, true);
+        pinching = false;
+        downX = sx; downY = sy;
+        moved = false;
+        recalling = sy >= r[1]-dp(PROBE_HEIGHT) && sy < r[1] && sx < r[2];
+        dragging = !recalling && centered && markerX() >= 0 && markerX() < r[2]
+            && markerY() >= r[1] && markerY() < r[3]
+            && Math.hypot(sx-markerX(),sy-markerY()) <= dp(24);
+        if (dragging || recalling) snapInterruptedFitToTarget();
+        if (dragging) {
+          placeLens(sx, sy, r);
+          requestRender();
+        }
+      }
+      // The scale detector sees the entire stream. Keep an unmatched UP away from
+      // the single-touch detector when a second finger takes over a probe drag.
+      if (pinching) return true;
+      if (!dragging && !recalling) return false;
+      if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
+        pinching = action == MotionEvent.ACTION_POINTER_DOWN;
+        finishDrag();
+        return true;
+      }
+      if (Math.hypot(sx-downX,sy-downY) > dp(4)) moved = true;
+      if ((action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) && dragging && moved) {
+        float[] r = activeRectFor(width, height, true);
+        placeLens(sx, sy, r);
+        move(Math.max(0, Math.min(r[2]-1,sx)), Math.max(r[1], Math.min(r[3]-1,sy)));
+      }
+      if (action == MotionEvent.ACTION_UP) {
+        if (recalling && !moved) recall();
+        finishDrag();
+      }
+      return true;
+    }
+
+    @Override protected void onDraw(Canvas c) {
+      float[] r = activeRectFor(width, height, true);
+      float w = r[2], bar = dp(PROBE_HEIGHT);
+      paint.setStyle(Paint.Style.FILL);
+      paint.setColor(0xff141414);
+      c.drawRect(0,r[1]-bar,w,r[1],paint);
+      if (count != 0) {
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setTextSize(dp(12));
+        float cell = dp(72);
+        for (int i = 0; i < count; i++) cell = Math.max(cell, paint.measureText(fields[i])+dp(5));
+        if (cell*count > w) {
+          paint.setTextSize(paint.getTextSize()*w/(cell*count));
+          cell = w/count;
+        }
+        float baseline = r[1] - (bar + paint.ascent() + paint.descent())*.5f;
+        for (int i = 0; i < count; ++i) {
+          paint.setColor(colors[i]);
+          c.drawText(fields[i], w*.5f + (i-(count-1)*.5f)*cell, baseline, paint);
+        }
+      }
+    }
   }
 
   private void setupGestures() {
@@ -1916,6 +2182,10 @@ public final class HdrPreviewActivity extends Activity {
         });
     view.setOnTouchListener((v, event) -> {
       pinch.onTouchEvent(event);
+      if (showProbe && chromeVisible && probe.handleTouch(event)) {
+        if (event.getActionMasked() == MotionEvent.ACTION_UP) springBackIfOverscrolled();
+        return true;
+      }
       if (!pinch.isInProgress()) gestures.onTouchEvent(event);
       int action = event.getActionMasked();
       if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -1943,7 +2213,7 @@ public final class HdrPreviewActivity extends Activity {
     float[] r = activeRectFor(width, height, withChrome);
     float availW = Math.max(1f, r[2] - r[0]);
     float availH = Math.max(1f, r[3] - r[1]);
-    float drawW = imageWidth * targetScale, drawH = imageHeight * targetScale;
+    float drawW = imageWidth * targetScale, drawH = canvasHeight() * targetScale;
     float tx = drawW <= availW ? r[0] + (availW - drawW) * 0.5f
                                : Math.max(r[2] - drawW, Math.min(r[0], cx));
     float ty = drawH <= availH ? r[1] + (availH - drawH) * 0.5f
@@ -1999,7 +2269,7 @@ public final class HdrPreviewActivity extends Activity {
       if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0 || fitScale <= 0f) return;
       ss = scale; sx = x; sy = y;
       if (!isFit) {
-        fitScale = Math.min((float) width / imageWidth, (float) height / imageHeight);
+        fitScale = Math.min((float) width / imageWidth, (float) height / canvasHeight());
         float[] t = computeFitTarget(chromeVisible);
         es = t[0]; ex = t[1]; ey = t[2];
         isFit = true;
@@ -2055,7 +2325,7 @@ public final class HdrPreviewActivity extends Activity {
   }
   private void fitLocked() {
     if (width <= 0 || height <= 0 || imageWidth <= 0 || imageHeight <= 0) return;
-    fitScale = Math.min((float) width / imageWidth, (float) height / imageHeight);
+    fitScale = Math.min((float) width / imageWidth, (float) height / canvasHeight());
     float[] t = computeFitTarget(chromeVisible);
     scale = t[0]; x = t[1]; y = t[2];
     isFit = true;
@@ -2076,16 +2346,39 @@ public final class HdrPreviewActivity extends Activity {
   private int displayedColor;
   private long displayedVersion;
   private AppModel.Source displayedSource;
+  private android.widget.PopupWindow frameMenu;
+  private long frameSession;
+  private String frameJson="";
+  private void showFrameMenu() {
+    if(closing || exportDraft.format==6 || frameMenu!=null) return;
+    if(colorMenu!=null) colorMenu.dismiss();
+    FramePicker picker=new FramePicker(this,exportDraft.frame,false,exportDraft,()->{
+      if(closing) return;
+      photoFrame=exportDraft.photoFrame;
+      if(editingTaskIndex<0) exportDraft.frame.store(getSharedPreferences(UiStrings.PREFERENCES,0));
+      pushLuma();
+    });
+    picker.setPadding(dp(8),0,dp(8),dp(8));
+    android.widget.ScrollView scroll=new android.widget.ScrollView(this);
+    scroll.addView(picker);
+    frameMenu=new android.widget.PopupWindow(scroll,Math.min(windowRoot.getWidth(),dp(410)),-2,true);
+    frameMenu.setBackgroundDrawable(UiStyle.shape(scroll,getColor(R.color.preview_surface_container),16));
+    frameMenu.setOutsideTouchable(true);
+    frameMenu.setElevation(dp(8));
+    frameMenu.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+    frameMenu.setOnDismissListener(()->{frameMenu=null;picker.flush();});
+    frameMenu.showAsDropDown(landscapeUi ? topRow1 : topBar,0,0,Gravity.END);
+  }
   private android.widget.PopupWindow colorMenu;
   private long colorMenuVersion;
   private final Runnable refreshColor = this::decode;
 
   private void showInputColor() {
+    if(frameMenu!=null) frameMenu.dismiss();
     if (closing || displayedSource == null || colorMenu != null) return;
     AppModel.Source source = displayedSource;
     long version = displayedVersion;
-    boolean zh = UiStrings.chinese(this);
-    String auto = zh ? "自动" : "Auto";
+    String auto = UiStrings.get(this, "Auto");
     String[] spaces = {auto, "Rec.2020 ST2084", "Rec.2020 HLG", "ACES", "ACEScc", "ACEScct", "ACEScg", "Adobe RGB (1998)",
         "DaVinci Wide Gamut / DaVinci Intermediate", "DaVinci Wide Gamut / Linear", "DCI-P3",
         "Display P3", "P3-D65 Gamma 2.4", "P3-D65 Gamma 2.6", "P3-D65 ST2084", "ProPhoto RGB",
@@ -2204,7 +2497,6 @@ public final class HdrPreviewActivity extends Activity {
         }
         if (handle == 0) throw new IOException("Unable to decode this image.");
         float[] stats = NativeBridge.previewStats(handle);
-        int[] hist = NativeBridge.previewHistogram(handle);
         if (stats == null || stats.length < 3 || stats[0] <= 0 || stats[1] <= 0)
           throw new IOException("Invalid image dimensions.");
         long ready = handle;
@@ -2229,8 +2521,9 @@ public final class HdrPreviewActivity extends Activity {
               referenceNits = stats[3] >= 0 ? stats[3] : 203f;
               isSdr = stats[4] > 0.5f;
             }
-            if (resetFit) fitLocked();
+            if (resetFit) { fitLocked(); probe.reset(); }
           }
+          frameSession=0;
           displayedSource = current;
           displayedVersion = revision;
           displayedColor = color;
@@ -2241,7 +2534,7 @@ public final class HdrPreviewActivity extends Activity {
             titleView.setCompoundDrawablesWithIntrinsicBounds(0, 0, allowed ? android.R.drawable.arrow_down_float : 0, 0);
           }
           model.changed();
-          histogramView.setSourceHistogram(hist);
+          histogramView.clearScope();
           configureRulerForActiveTool();
           pushLuma();
           attach(view.getHolder().getSurface());
@@ -2305,23 +2598,67 @@ public final class HdrPreviewActivity extends Activity {
     }
   }
 
-  private void requestRender() { synchronized (lock) { retries = 0; scheduleLocked(0); } }
-  private void scheduleLocked(long delay) {
+  // A busy swapchain must never hold a newer animation or gesture frame behind a timer.
+  private final Runnable retryRender = () -> {
+    synchronized (lock) { scheduleLocked(); }
+  };
+  private void requestRender() { synchronized (lock) { retries = 0; scheduleLocked(); } }
+  private void scheduleLocked() {
     if (closing || handler == null || renderPending) return;
+    handler.removeCallbacks(retryRender);
     renderPending = true;
-    if (!handler.postDelayed(this::render, delay)) renderPending = false;
+    if (!handler.post(this::render)) renderPending = false;
   }
+  // Only the GL worker writes the reusable output. Hand it back after the UI copies it.
+  private boolean scopePending, scopeDeferred;
+
+  private void updateScope(long session) {
+    HistogramOverlayView.Mode mode = histogramView.mode();
+    if (mode == HistogramOverlayView.Mode.CURVE) return;
+    synchronized (lock) {
+      if (scopePending) {
+        scopeDeferred = true;
+        return;
+      }
+    }
+    int[] data = histogramView.output(mode);
+    if (!NativeBridge.previewScope(session, scopeResolution, mode == HistogramOverlayView.Mode.WAVEFORM, data)) return;
+    synchronized (lock) { scopePending = true; }
+    runOnUiThread(() -> {
+      try {
+        synchronized (lock) { if (closing || nativeSession != session) return; }
+        histogramView.setScope(mode, data);
+      } finally {
+        synchronized (lock) {
+          scopePending = false;
+          if (scopeDeferred) scheduleLocked();
+          scopeDeferred = false;
+        }
+      }
+    });
+  }
+
   private void render() {
-    long session; int w, h; float zoom, tx, ty, hdr;
+    long session; int w, h, px, py, clipTop, clipRight, clipBottom;
+    float zoom, tx, ty, hdr, lensX, lensY, radius, markerOpacity;
     synchronized (lock) {
       renderPending = false;
       if (closing || !surfaceReady || !attached || nativeSession == 0 || width <= 0 || height <= 0) return;
       session = nativeSession; w = width; h = height; zoom = scale; tx = x; ty = y; hdr = displayHeadroom;
+      px = probe.px; py = probe.py;
+      lensX = probe.lensX; lensY = probe.lensY;
+      radius = chromeVisible && showProbe ? probe.lensRadius : 0;
+      markerOpacity = showProbe && probe.centered ? probe.markerOpacity : 0;
+      clipTop = probe.clipTop; clipRight = probe.clipRight; clipBottom = probe.clipBottom;
     }
-    int result = NativeBridge.previewRender(session, w, h, zoom, tx, ty, hdr);
+    int result = NativeBridge.previewRender(session, w, h, zoom, tx, ty, hdr, px, py, lensX, lensY, radius,
+        getResources().getDisplayMetrics().density, markerOpacity, clipTop, clipRight, clipBottom);
+    if (result > 0 && chromeVisible && showProbe) probe.sample(session, px, py);
+    if (result > 0 && chromeVisible && showHistogram) updateScope(session);
     synchronized (lock) {
       if (closing || !surfaceReady) return;
-      if (result == 0 && retries++ < 10) scheduleLocked(16);
+      if (result == 0 && !renderPending && retries++ < 12)
+        handler.postDelayed(retryRender, retries <= 2 ? 2 : 16);
       else if (result < 0) runOnUiThread(() -> unavailable("This display cannot present native HDR preview."));
     }
   }
@@ -2345,6 +2682,7 @@ public final class HdrPreviewActivity extends Activity {
     leavingExport = false;
     cancelExportTransition();
     detachExportBack();
+    if(frameMenu!=null) frameMenu.dismiss();
     if (valueDialog != null) valueDialog.dismiss();
     if (hdrDisplay != null && Build.VERSION.SDK_INT >= 34) {
       hdrDisplay.unregisterHdrSdrRatioChangedListener(hdrRatioListener);

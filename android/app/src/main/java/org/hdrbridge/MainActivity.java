@@ -48,7 +48,7 @@ public class MainActivity extends Activity {
   }
 
   void setLanguage(String language) {
-    if (!"en".equals(language) && !"zh-CN".equals(language)) return;
+    if (UiStrings.indexOf(language) < 0) return;
     if (language.equals(UiStrings.language(this))) return;
     // Relabel in place to preserve drafts, selections and running jobs.
     previewLanguage = language;
@@ -124,12 +124,17 @@ public class MainActivity extends Activity {
     build();
     if (state != null && state.containsKey("settingsFormat")) {
       showSettings(null);
+      settingsDialog.restore(state);
+      settingsDialog.resolution.setSelection(state.getInt("settingsResolution"));
       settingsDialog.format.setSelection(state.getInt("settingsFormat"));
       settingsDialog.appearance.setSelection(state.getInt("settingsAppearance", appearance));
     }
   }
   @Override protected void onSaveInstanceState(Bundle state) {
     if (settingsDialog != null && settingsDialog.isShowing()) {
+      state.putLong("settingsFrame",settingsDialog.frame.pack());
+      state.putInt("settingsPage",settingsDialog.page);
+      state.putInt("settingsResolution", settingsDialog.resolution.getSelectedItemPosition());
       state.putInt("settingsFormat", settingsDialog.format.getSelectedItemPosition());
       state.putString("settingsLanguage", UiStrings.language(this));
       state.putInt("settingsAppearance", settingsDialog.appearance.getSelectedItemPosition());
@@ -1015,6 +1020,7 @@ public class MainActivity extends Activity {
       return;
     }
     Options snap = current.copy();
+    snap.frame.load(getSharedPreferences(UiStrings.PREFERENCES,0));
     model.addTasks(snap, folder);
     refresh();
     toast("Added to queue");
@@ -1603,6 +1609,7 @@ public class MainActivity extends Activity {
                 Options previous = value;
                 boolean suffixOn = value.useSuffix;
                 value = drafts.containsKey(n) ? drafts.get(n) : Options.load(prefs, n);
+                value.frame = previous.frame;
                 value.useSuffix = suffixOn;
                 value.carryCustomSuffixFrom(previous);
                 render();
@@ -1644,7 +1651,9 @@ public class MainActivity extends Activity {
         });
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
           boolean suffixOn = value.useSuffix;
+          FramePrefs oldFrame=value.frame;
           value = Options.defaults(value.format);
+          value.frame=oldFrame;
           value.useSuffix = suffixOn;
           drafts.put(value.format, value);
           render();

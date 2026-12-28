@@ -121,6 +121,9 @@ struct ConversionOptions {
   DecodeOptions decode;
   std::string mode = "jxl-pq16";
   // Photo-frame output and typography. Empty captions select EXIF-derived text.
+  int frame_style = 0;       // outer, inset, bar, overlay
+  int frame_background = 0;  // blur, white, charcoal, light blur, dark blur
+  bool frame_camera = true, frame_parameters = true;
   std::string frame_format = "jpeg";
   std::string frame_font_path;
   std::string frame_logo_path;
@@ -256,6 +259,7 @@ struct PreviewImage {
   bool is_sdr = false;
   std::string frame_caption1;
   std::string frame_caption2;
+  bool frame_has_logo = false;
   std::vector<uint8_t> exif;
   std::vector<uint8_t> xmp;
   TimingDiagnostics timings;
@@ -270,7 +274,7 @@ struct PreviewFrameOverlay {
   float h_norm = 1.0f;
   float radius_norm = 0.0f;
   float shadow_sigma_norm = 0.0f;
-  std::vector<uint8_t> text_alpha;  // width * height white logo + caption alpha mask
+  std::vector<uint8_t> text_alpha;  // RG8: caption coverage, photo darkening
 };
 
 using ProgressCallback = std::function<void(int, const std::string&)>;
@@ -296,7 +300,7 @@ PreviewFrameOverlay render_preview_frame_overlay(
     const std::vector<uint8_t>& xmp,
     const std::string& font_path,
     const std::string& logo_dir,
-    uint32_t max_edge = 1024);
+    uint32_t max_edge = 1024, const ConversionOptions& options = {});
 struct VerificationRequirements {
   std::string representation;
   int gainmap_scale = 0;

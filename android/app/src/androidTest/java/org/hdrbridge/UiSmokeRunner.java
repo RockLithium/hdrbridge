@@ -520,14 +520,18 @@ final class UiSmokeRunner {
         String draft = "_双语?unfinished";
         suffix.setText(draft); suffix.setSelection(3);
         String language = UiStrings.language(context);
-        String targetLanguage = "zh-CN".equals(language) ? "en" : "zh-CN";
+        String targetLanguage = "ru".equals(language) ? "en" : "ru";
         View title = findTag(activity.getWindow().getDecorView(), "settings_toggle");
         title.performClick();
         android.widget.Spinner languages = settingsLanguage();
-        boolean menuCorrect = languages.getCount() == 2
+        boolean menuCorrect = languages.getCount() == 6
             && "English".equals(languages.getItemAtPosition(0))
-            && "简体中文".equals(languages.getItemAtPosition(1))
-            && languages.getSelectedItemPosition() == ("zh-CN".equals(language) ? 1 : 0);
+            && "Español".equals(languages.getItemAtPosition(1))
+            && "Français".equals(languages.getItemAtPosition(2))
+            && "Русский".equals(languages.getItemAtPosition(3))
+            && "日本語".equals(languages.getItemAtPosition(4))
+            && "简体中文".equals(languages.getItemAtPosition(5))
+            && languages.getSelectedItemPosition() == UiStrings.indexOf(language);
         applyLanguage(targetLanguage);
         retained[0] = menuCorrect && activity.current == options && draft.equals(activity.current.suffix)
             && suffix == findTag(activity.getWindow().getDecorView(), "output_suffix")
@@ -791,7 +795,7 @@ final class UiSmokeRunner {
 
   private void applyLanguage(String language) {
     android.widget.Spinner spinner = settingsLanguage();
-    int index = "zh-CN".equals(language) ? 1 : 0;
+    int index = UiStrings.indexOf(language);
     spinner.setSelection(index, true);
     spinner.getOnItemSelectedListener().onItemSelected(spinner, spinner.getSelectedView(), index, index);
     activity.settingsDialog.getWindow().getDecorView().findViewWithTag("settings_save").performClick();

@@ -46,6 +46,9 @@ RestartApplications=no
 SetupLogging=yes
 UsePreviousAppDir=yes
 UsePreviousGroup=yes
+UsePreviousTasks=yes
+DisableDirPage=no
+ChangesEnvironment=yes
 VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany=HDR Bridge
 VersionInfoDescription=HDR Bridge Windows x64 Installer
@@ -57,8 +60,26 @@ LicenseFile={#LicenseFile}
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+LastErrorMessage=%1.%nError %2: %3
+SetupAppRunningError=Setup has detected that %1 is currently running.%nPlease close all instances of it now, then click OK to continue, or Cancel to exit.
+UninstallAppRunningError=Uninstall has detected that %1 is currently running.%nPlease close all instances of it now, then click OK to continue, or Cancel to exit.
+ExitSetupMessage=Setup is not complete. If you exit now, the program will not be installed.%nYou may run Setup again at another time to complete the installation.%nExit Setup?
+InvalidPath=You must enter a full path with drive letter; for example:%nC:\APP%nor a UNC path in the form:%n\\server\share
+DiskSpaceWarning=Setup requires at least %1 KB of free space to install, but the selected drive only has %2 KB available.%nDo you want to continue anyway?
+BadDirName32=Folder names cannot include any of the following characters:%n%1
+DirExists=The folder:%n%1%nalready exists. Would you like to install to that folder anyway?
+DirDoesntExist=The folder:%n%1%ndoes not exist. Would you like the folder to be created?
+PreviousInstallNotCompleted=The installation/removal of a previous program was not completed. You will need to restart your computer to complete that installation.%nAfter restarting your computer, run Setup again to complete the installation of [name].
+PrepareToInstallNeedsRestart=Setup must restart your computer. After restarting your computer, run Setup again to complete the installation of [name].%nWould you like to restart now?
+FinishedRestartMessage=To complete the installation of [name], Setup must restart your computer.%nWould you like to restart now?
+SetupAborted=Setup was not completed.%nPlease correct the problem and run Setup again.
+UninstalledMost=%1 uninstall complete.%nSome elements could not be removed. These can be removed manually.
+UninstalledAndNeedsRestart=To complete the uninstallation of %1, your computer must be restarted.%nWould you like to restart now?
+
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+Name: "addtopath"; Description: "Add HDR Bridge CLI to PATH"; Flags: unchecked
 
 [InstallDelete]
 Type: files; Name: "{app}\docs\COMPATIBILITY_MATRIX.md"
@@ -68,8 +89,15 @@ Type: dirifempty; Name: "{app}\docs"
 Type: files; Name: "{app}\assets\frame-logos\LICENSE-yiyin.txt"
 Type: files; Name: "{app}\assets\frame-logos\songdian-w.svg"
 
+[INI]
+Filename: "{app}\installed.dat"; Section: "Install"; Key: "CurrentUser"; String: "0"; Check: IsAdminInstallMode
+Filename: "{app}\installed.dat"; Section: "Install"; Key: "CurrentUser"; String: "1"; Check: not IsAdminInstallMode
+
+[UninstallDelete]
+Type: files; Name: "{app}\installed.dat"
+
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "hdrbridge-cli.exe"; Flags: ignoreversion recursesubdirs createallsubdirs; AfterInstall: RecordPackageFile
 
 [Icons]
 Name: "{group}\HDR Bridge"; Filename: "{app}\hdrbridge.exe"; WorkingDir: "{app}"
@@ -77,6 +105,7 @@ Name: "{autodesktop}\HDR Bridge"; Filename: "{app}\hdrbridge.exe"; WorkingDir: "
 
 [Run]
 Filename: "{app}\hdrbridge.exe"; Parameters: "--post-install"; Description: "{cm:LaunchProgram,HDR Bridge}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\hdrbridge.exe"; Parameters: "--post-install"; Flags: nowait runasoriginaluser skipifnotsilent; Check: IsAppUpdate
 
 [Code]
 const
@@ -86,6 +115,134 @@ function FindWindow(lpClassName, lpWindowName: string): HWND;
   external 'FindWindowW@user32.dll stdcall';
 function PostMessage(hWnd: HWND; Msg: UINT; wParam, lParam: Longint): Boolean;
   external 'PostMessageW@user32.dll stdcall';
+
+function OpenEvent(Access: Cardinal; Inherit: Boolean; Name: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SignalEvent(Event: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function OpenProcess(Access: Cardinal; Inherit: Boolean; PID: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Timeout: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsAppUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATEPID|}') <> '';
+end;
+
+#include "cli_path.iss"
+
+function CanReplace(Path: string): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  try
+    Stream := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+    Stream.Free;
+    Result := True;
+  except
+  end;
+end;
+
+function WaitUntilReplaceable(Path: string; var Retries: Integer): Boolean;
+begin
+  Result := not FileExists(Path) or CanReplace(Path);
+  while not Result and (Retries > 0) do
+  begin
+    Dec(Retries);
+    Sleep(100);
+    Result := not FileExists(Path) or CanReplace(Path);
+  end;
+end;
+
+var
+  AppClosed: Boolean;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+var
+  PID: string;
+  AppDir: string;
+  Process, Ready: THandle;
+  Retries, Attempts: Integer;
+begin
+  Result := '';
+  AppDir := ExpandConstant('{app}');
+  if WizardIsTaskSelected('addtopath') then
+  begin
+    Result := CliPathError(AppDir + '\bin');
+    if Result <> '' then
+    begin
+      if not IsAppUpdate() then Exit;
+      Log('CLI PATH preflight: ' + Result);
+      Result := '';
+    end;
+  end;
+  if not IsAppUpdate() then Exit;
+  if (CompareText(AppDir, ExpandConstant('{param:UPDATEPATH|}')) <> 0) or
+     not FileExists(AppDir + '\installed.dat') then
+  begin
+    Result := 'The installation directory has changed. Run Setup manually.';
+    Exit;
+  end;
+  { Share two seconds of retries across the CLI preflight and all file checks. }
+  Retries := 20;
+  if not WaitUntilReplaceable(AppDir + '\bin\hdrbridge.exe', Retries) or
+     not WaitUntilReplaceable(AppDir + '\hdrbridge-console.dll', Retries) then
+  begin
+    Result := 'Close all HDR Bridge CLI instances before updating.';
+    Exit;
+  end;
+  if not AppClosed then
+  begin
+    PID := ExpandConstant('{param:UPDATEPID|}');
+    Result := 'Could not close HDR Bridge. Close it and run Setup manually.';
+    Process := OpenProcess($00100000, False, StrToIntDef(PID, 0));
+    if Process = 0 then Exit;
+    try
+      Ready := OpenEvent($00100002, False, 'Local\HDRBridgeUpdate-' + PID);
+      if Ready = 0 then Exit;
+      try
+        if not SignalEvent(Ready) then Exit;
+        { The initiator resets Ready if another instance cannot safely close. }
+        for Attempts := 1 to 300 do
+        begin
+          if WaitForSingleObject(Process, 100) = 0 then Break;
+          if WaitForSingleObject(Ready, 0) <> 0 then
+          begin
+            Result := 'Close all other HDR Bridge and CLI instances before updating.';
+            Exit;
+          end;
+        end;
+        if WaitForSingleObject(Process, 0) <> 0 then Exit;
+        AppClosed := True;
+        Result := '';
+      finally
+        CloseHandle(Ready);
+      end;
+    finally
+      CloseHandle(Process);
+    end;
+  end;
+  if not WaitUntilReplaceable(AppDir + '\hdrbridge.exe', Retries) or
+     not WaitUntilReplaceable(AppDir + '\bin\hdrbridge.exe', Retries) or
+     not WaitUntilReplaceable(AppDir + '\hdrbridge-console.dll', Retries) then
+    Result := 'Close all other HDR Bridge and CLI instances before updating.';
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Caption: string;
+begin
+  if CurPageID = wpPreparing then
+  begin
+    Caption := WizardForm.PreparingLabel.Caption;
+    while StringChangeEx(Caption, #13#10#13#10, #13#10, True) > 0 do;
+    WizardForm.PreparingLabel.Caption := Caption;
+  end;
+end;
 
 function InitializeUninstall(): Boolean;
 var
@@ -98,7 +255,7 @@ begin
     Exit;
 
   if MsgBox(
-       'HDR Bridge is currently running.' + #13#10 + #13#10 +
+       'HDR Bridge is currently running.' + #13#10 +
        'Close it now and continue uninstalling?',
        mbConfirmation, MB_YESNO) <> IDYES then
   begin

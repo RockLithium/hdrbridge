@@ -51,7 +51,7 @@ std::string default_font() {
   const auto size = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
   if (!size || size >= exe.size()) throw std::runtime_error("Cannot locate CLI assets");
   exe.resize(size);
-  const auto path = (std::filesystem::path(exe).parent_path() / "assets/fonts/Roboto-Bold.ttf").u8string();
+  const auto path = (std::filesystem::path(exe).parent_path().parent_path() / "assets/fonts/Roboto-Bold.ttf").u8string();
   return {path.begin(), path.end()};
 #else
   throw std::runtime_error("Specify --frame-font");
@@ -210,15 +210,15 @@ void validate_conversion(hdrbridge::ConversionOptions& o, const Flags& flags) {
   flags.require("--tiff-uncompressed", tiff, "requires TIFF");
   flags.require("--tiff-compression", tiff && o.tiff_compressed, "requires compressed TIFF");
   for (const auto& key : flags.keys)
-    if (key.starts_with("--frame-") && !o.photo_frame) throw UsageError(key + " requires --photo-frame");
+    if ((key.starts_with("--frame-") || key.starts_with("--no-frame-")) && !o.photo_frame) throw UsageError(key + " requires --photo-frame");
 }
 
 void usage() {
   std::cout << "HDR Bridge CLI " HDRBRIDGE_VERSION R"(
-  hdrbridge-cli --help | --version
-  hdrbridge-cli inspect <input> [input options]
-  hdrbridge-cli convert <input> <output> [--format=<format>] [input options] [output options]
-  hdrbridge-cli verify <output> <format> [--representation=direct|gainmap]
+  hdrbridge --help | --version
+  hdrbridge inspect <input> [input options]
+  hdrbridge convert <input> <output> [--format=<format>] [input options] [output options]
+  hdrbridge verify <output> <format> [--representation=direct|gainmap]
       [--gainmap-scale=1|2|4] [--icc|--no-icc]
 
 Formats: jpeg (Ultra HDR), png, avif, jxl, tiff, jxr, exr.
@@ -245,6 +245,8 @@ Output options:
   --exr-precision=fp16|fp32  --exr-compression=1..9 | --exr-uncompressed
   EXR additionally supports --gamut=aces|acescg|prophoto|srgb (always linear).
   --photo-frame  --frame-font=<path>  --frame-logos=<directory>
+  --frame-style=outer|inset|bar|overlay  --frame-background=blur|white|charcoal|light|dark
+  --no-frame-camera  --no-frame-parameters
   --frame-caption1=<text>  --frame-caption2=<text>
   --luma-nits=0..10000 or --luma-mult=0..50 selects the brightness mode.
   --luma-mode=identity|nits|mult selects explicitly when both targets are supplied.
@@ -257,7 +259,7 @@ JSON results go to stdout, progress and errors to stderr. See CLI.md for example
 }
 
 #ifdef _WIN32
-int wmain(int argc, wchar_t** args) {
+extern "C" __declspec(dllexport) int hdrbridge_main(int argc, wchar_t** args) {
 #else
 int main(int argc, char** args) {
 #endif
@@ -369,6 +371,16 @@ int main(int argc, char** args) {
           options.mode = output_mode(flag.substr(flag.find('=') + 1));
         }
         else if (flag.starts_with("--frame-logos=")) options.frame_logo_path = flag.substr(14);
+        else if (flag.starts_with("--frame-style=") || flag.starts_with("--frame-background=")) {
+          const bool style=flag.starts_with("--frame-style=");
+          const std::vector<std::string> names=style ? std::vector<std::string>{"outer","inset","bar","overlay"}
+                                                   : std::vector<std::string>{"blur","white","charcoal","light","dark"};
+          const auto it=std::find(names.begin(),names.end(),flag.substr(flag.find('=')+1));
+          if(it==names.end()) throw UsageError("Invalid frame option");
+          (style ? options.frame_style : options.frame_background)=int(it-names.begin());
+        }
+        else if (flag == "--no-frame-camera") options.frame_camera = false;
+        else if (flag == "--no-frame-parameters") options.frame_parameters = false;
         else if (flag == "--photo-frame") options.photo_frame = true;
         else if (flag.rfind("--frame-font=", 0) == 0) options.frame_font_path = flag.substr(13);
         else if (flag.rfind("--frame-caption1=", 0) == 0) options.frame_caption1 = flag.substr(17);
@@ -423,6 +435,10 @@ int main(int argc, char** args) {
         else throw UsageError("unknown option: " + flag);
       }
       if (options.mode.empty()) options.mode = inferred_mode(args[3]);
+      const bool explicit_bg=flags.keys.count("--frame-background")!=0;
+      if(options.frame_style==2 && !explicit_bg) options.frame_background=1;
+      if((options.frame_style==3 && explicit_bg) || (options.frame_style<2 && options.frame_background>2) ||
+         (options.frame_style==2 && !options.frame_background)) throw UsageError("Background incompatible with frame style");
       validate_conversion(options, flags);
       if (options.photo_frame && options.frame_font_path.empty()) options.frame_font_path = default_font();
       set_quality(options, quality, base_quality, gainmap_quality);

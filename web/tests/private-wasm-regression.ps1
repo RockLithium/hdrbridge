@@ -1,7 +1,7 @@
 param(
   [string]$FixtureRoot = (Join-Path $PSScriptRoot "..\..\..\private-fixtures\golden-inputs"),
   [string]$OutputRoot = (Join-Path $PSScriptRoot "..\..\..\private-fixtures\test-output\web-regression"),
-  [string]$Cli = (Join-Path $PSScriptRoot "..\..\build-vs\bin\Release\hdrbridge-cli.exe"),
+  [string]$Cli = (Join-Path $PSScriptRoot "..\..\build-vs\bin\Release\bin\hdrbridge.exe"),
   [string]$CoreModule = (Join-Path $PSScriptRoot "..\public\codecs\hdrbridge\hdrbridge-core.mjs")
 )
 

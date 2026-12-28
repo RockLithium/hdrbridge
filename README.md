@@ -31,17 +31,21 @@ Available outputs:
 - FP16 or FP32 linear OpenEXR;
 - embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images.
 
-Optional Frame overlay (blurred border, camera logo and caption) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs.
+Optional [Photo Frame](docs/OUTPUT_FORMATS.md#frame-photo-frame) (Outer, Inset, Bar or Overlay) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs.
 
 See [output formats](docs/OUTPUT_FORMATS.md) for controls and defaults.
 
 The Inspector reports the encoded source representation, metadata, gain-map components and reconstructed HDR separately. The task queue is sequential so large images do not accumulate in memory; tasks retain independent settings, status and progress, and a bad or unsupported file does not stop the rest of the queue.
 
-Download the Windows x64 installer or portable ZIP from [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases). The package also includes `hdrbridge-cli.exe` for command-line inspection, conversion and verification; see the [CLI guide](docs/CLI.md). The installer supports in-place upgrades. Both builds are unsigned; Windows may show a SmartScreen or unknown-publisher warning.
+Download the Windows x64 installer or portable ZIP from [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases). The [CLI](docs/CLI.md) is `bin\hdrbridge.exe`. Select **Add HDR Bridge CLI to PATH** during installation to use `hdrbridge` in a new terminal. The installer supports in-place upgrades. Both builds are unsigned; Windows may show a SmartScreen or unknown-publisher warning.
 
-Click **HDR Bridge** to open **Settings** for language, appearance, working format, update checks and third-party licenses. Right-click one or more files in **FILES** and choose **Interpret Image** to override the input color space; images with gain maps and CMYK images are skipped. **Apply** updates the preview, Inspector and queued tasks using those files, and a confirmed source replacement resets the override to Auto.
+Click **HDR Bridge** to open **Settings** for language (English, Spanish, French, Russian, Japanese or Simplified Chinese), appearance, working format, scope resolution, Photo Frame defaults, update checks and third-party licenses. Right-click one or more files in **FILES** and choose **Interpret Image** to override the input color space; images with gain maps and CMYK images are skipped. **Apply** updates the preview, Inspector and queued tasks using those files, and a confirmed source replacement resets the override to Auto.
 
-The desktop checks for updates in the background; click the version beside the title or use **Settings** to check manually. Updates are downloaded and verified before opening the installer, with confirmation before download and installation. Updates never interrupt active conversions: if a conversion queue is running, installation waits until you click the version label after the queue finishes. Updating from a portable copy runs the standard installer rather than replacing the portable folder in place.
+In **PREVIEW**, click **Frame** to toggle the active style. Click its arrow or right-click **Frame** to change the style, background, field visibility or per-image captions.
+
+Use the histogram button to toggle the scope and click the scope to switch between the RGB histogram and waveform. Turn on the eyedropper to [read a pixel](docs/COLOR_PIPELINE.md#scopes-and-color-sampler) under the pointer; right-click to pin it while adjusting the image, and right-click again or press **Esc** to unpin.
+
+Both Windows builds check for updates in the background, or manually via the version label or **Settings**. The portable build updates only the version indicator in the background and offers to open the GitHub release page on manual checks. The installed build asks before downloading and installing an update; after verification and any Windows permission prompt, idle windows from the same installation close (other copies stay open), installation runs and HDR Bridge restarts. Updates never interrupt active conversions: if a queue is running, click the version label after it finishes to install.
 
 ## Web application
 
@@ -49,7 +53,7 @@ The browser version lives in [`web/`](web/) and is built independently from the 
 
 ## Android application
 
-The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English/Simplified Chinese interface, a file library, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native Edit & Preview uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface. See the Android guide for usage and platform limitations.
+The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English, Spanish, French, Russian, Japanese and Simplified Chinese interface, a file library, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native [Edit & Preview](android/README.md#hdr-preview) uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface.
 
 ## Build on Windows
 
@@ -62,7 +66,7 @@ cmake --build --preset windows-release
 ctest --test-dir build-vs -C Release --output-on-failure
 ```
 
-Run `build-vs\bin\Release\hdrbridge.exe` or `build-vs\bin\Release\hdrbridge-cli.exe --help`.
+Run `build-vs\bin\Release\hdrbridge.exe` or `build-vs\bin\Release\bin\hdrbridge.exe --help`.
 
 ## Documentation
 

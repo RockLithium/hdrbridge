@@ -11,8 +11,12 @@
 #include "hdrbridge_core.h"
 #include "hdrbridge_version.h"
 #include "hdr_preview.h"
+#include "photo_frame/caption_glyph.h"
 
 namespace {
+JavaVM* glyph_vm = nullptr;
+jclass glyph_class = nullptr;
+jmethodID glyph_method = nullptr;
 std::mutex operation_mutex;
 std::atomic_bool cancelled{false};
 
@@ -74,6 +78,7 @@ hdrbridge::ConversionOptions options_from_json(const std::string& input) {
   OPTION(diagnostic_windows_compatible_icc); OPTION(copy_exif); OPTION(copy_xmp);
   OPTION(overwrite); OPTION(gainmap_export_format);
   OPTION(frame_format); OPTION(frame_font_path); OPTION(frame_logo_path);
+  OPTION(frame_style); OPTION(frame_background); OPTION(frame_camera); OPTION(frame_parameters);
   OPTION(frame_caption1); OPTION(frame_caption2);
   OPTION(photo_frame); OPTION(luma_mode); OPTION(luma_target_nits);
   OPTION(luma_multiplier); OPTION(luma_midtone_follow); OPTION(luma_color_boost);
@@ -117,6 +122,46 @@ struct Callback {
   }
 };
 }
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+  JNIEnv* env = nullptr;
+  if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+  auto cls = env->FindClass("org/hdrbridge/NativeBridge");
+  if (!cls) return JNI_ERR;
+  glyph_method = env->GetStaticMethodID(cls, "captionGlyph", "(IF)[I");
+  if (!glyph_method) return JNI_ERR;
+  glyph_class = static_cast<jclass>(env->NewGlobalRef(cls));
+  if (!glyph_class) return JNI_ERR;
+  glyph_vm = vm;
+  return JNI_VERSION_1_6;
+}
+
+hdrbridge::detail::CaptionGlyph hdrbridge::detail::system_caption_glyph(int codepoint, float em) {
+  JNIEnv* env = nullptr;
+  if (!glyph_vm) return {};
+  const bool attach = glyph_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK;
+  if (attach && glyph_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return {};
+  struct ThreadScope {
+    bool attached;
+    ~ThreadScope() { if (attached) glyph_vm->DetachCurrentThread(); }
+  } scope{attach};
+
+  auto data = static_cast<jintArray>(env->CallStaticObjectMethod(glyph_class, glyph_method, codepoint, em));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return {};
+  }
+  if (!data) return {};
+  const auto n = env->GetArrayLength(data);
+  std::vector<jint> pixels(n);
+  env->GetIntArrayRegion(data, 0, n, pixels.data());
+  env->DeleteLocalRef(data);
+  if (n < 5 || int64_t(pixels[3]) * pixels[4] != n - 5) return {};
+  CaptionGlyph glyph{pixels[0] / 64.f, pixels[1], pixels[2], pixels[3], pixels[4], {}};
+  glyph.alpha.resize(n - 5);
+  for (int i = 5; i < n; ++i) glyph.alpha[i - 5] = uint32_t(pixels[i]) >> 24;
+  return glyph;
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_nativeVersion(JNIEnv* env, jclass) {
   return env->NewStringUTF(HDRBRIDGE_VERSION_STRING);
 }
@@ -206,10 +251,13 @@ Java_org_hdrbridge_NativeBridge_previewAttachSurface(JNIEnv* env, jclass, jlong 
 
 extern "C" JNIEXPORT jint JNICALL
 Java_org_hdrbridge_NativeBridge_previewRender(JNIEnv*, jclass, jlong handle, jint width, jint height,
-                                            jfloat scale, jfloat x, jfloat y, jfloat displayHeadroom) {
+                                            jfloat scale, jfloat x, jfloat y, jfloat displayHeadroom,
+                                            jint px, jint py, jfloat lensX, jfloat lensY, jfloat radius,
+                                            jfloat density, jfloat opacity, jint top, jint right, jint bottom) {
   auto* renderer = preview_renderer(handle);
   if (!renderer) return static_cast<int>(hdrbridge::android_preview::FrameResult::Unavailable);
-  try { return static_cast<int>(renderer->render(width, height, scale, x, y, displayHeadroom)); }
+  try { return static_cast<int>(renderer->render(width, height, scale, x, y, displayHeadroom,
+      {px, py, lensX, lensY, radius, density, opacity, top, right, bottom})); }
   catch (...) { return static_cast<int>(hdrbridge::android_preview::FrameResult::Unavailable); }
 }
 
@@ -227,24 +275,28 @@ Java_org_hdrbridge_NativeBridge_previewSetLuma(JNIEnv*, jclass, jlong handle,
   }
 }
 
-extern "C" JNIEXPORT jintArray JNICALL
-Java_org_hdrbridge_NativeBridge_previewHistogram(JNIEnv* env, jclass, jlong handle) {
-  const auto* renderer = preview_renderer(handle);
-  if (!renderer) return nullptr;
-  auto arr = env->NewIntArray(768);
-  if (arr) env->SetIntArrayRegion(arr, 0, 768, renderer->histogramBins());
-  return arr;
+extern "C" JNIEXPORT void JNICALL
+Java_org_hdrbridge_NativeBridge_previewProbe(JNIEnv* env, jclass, jlong handle, jint x, jint y, jfloatArray output) {
+  auto* renderer = preview_renderer(handle);
+  if (!renderer || !output || env->GetArrayLength(output) != 7) return;
+  const auto result = renderer->probe(x, y);
+  env->SetFloatArrayRegion(output, 0, 7, result.data());
 }
 
-extern "C" JNIEXPORT jintArray JNICALL
-Java_org_hdrbridge_NativeBridge_previewHistogramLive(JNIEnv* env, jclass, jlong handle, jint bypass) {
-  const auto* renderer = preview_renderer(handle);
-  if (!renderer) return nullptr;
-  int bins[768]{};
-  renderer->computeLiveHistogram(bins, bypass != 0);
-  auto arr = env->NewIntArray(768);
-  if (arr) env->SetIntArrayRegion(arr, 0, 768, bins);
-  return arr;
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_hdrbridge_NativeBridge_previewScope(JNIEnv* env, jclass, jlong handle, jint resolution,
+                                            jboolean wave, jintArray output) {
+  auto* renderer = preview_renderer(handle);
+  if (!renderer || !output) return JNI_FALSE;
+  try {
+    const auto* scope = renderer->updateScope(resolution, wave);
+    if (!scope) return JNI_FALSE;
+    const auto size = static_cast<jsize>(wave ? scope->waveform.size() : scope->histogram.size());
+    if (env->GetArrayLength(output) != size) return JNI_FALSE;
+    const jint* data = wave ? reinterpret_cast<const jint*>(scope->waveform.data()) : scope->histogram.data();
+    env->SetIntArrayRegion(output, 0, size, data);
+    return JNI_TRUE;
+  } catch (...) { return JNI_FALSE; }
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL
@@ -266,6 +318,12 @@ Java_org_hdrbridge_NativeBridge_previewCaptions(JNIEnv* env, jclass, jlong handl
     if (env->ExceptionCheck()) env->ExceptionClear();
   }
   return arr;
+}
+
+extern "C" JNIEXPORT jfloat JNICALL
+Java_org_hdrbridge_NativeBridge_previewFrameOptions(JNIEnv* env, jclass, jlong handle, jstring json) {
+  if(auto* renderer=preview_renderer(handle)) return renderer->setFrameOptions(options_from_json(str(env,json)));
+  return 1.f;
 }
 
 extern "C" JNIEXPORT void JNICALL

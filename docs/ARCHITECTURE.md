@@ -4,6 +4,7 @@ HDR Bridge has a shared core and independent platform interfaces:
 
 ```text
 desktop/       native Windows UI
+localization/  shared and platform-specific Windows and Android UI strings
 core/          C++ HDR inspection, reconstruction, conversion and verification
 web/           browser UI, Worker and WASM adapters
 android/       native Android UI, JNI and platform adapters
@@ -11,7 +12,9 @@ android/       native Android UI, JNI and platform adapters
 
 The desktop UI calls the C++ core directly without an intermediate 8-bit UI buffer. The Windows CLI exposes the same inspection, conversion and verification operations as JSON.
 
-Photo Frame applies a shared border, camera logo and caption across standard outputs on Windows and Android, pairing unframed SDR/HDR rasters for gain-map outputs. Desktop and Android share the compositor, font rasterizer and SVG renderer. Fonts and logo sources are packaged as runtime assets.
+Each row in the localization catalogs contains the English key followed by the Spanish, French, Russian, Japanese and Simplified Chinese translations, in that order. CMake and Gradle combine `shared.json` with `windows.json` and `android.json` respectively at build time.
+
+Photo Frame applies shared layouts, camera logos and captions across standard outputs on Windows and Android, pairing unframed SDR/HDR rasters for gain-map outputs. Desktop and Android share the compositor, SVG renderer and `stb_truetype` font rasterizer (for both export and preview caption masks), falling back to DirectWrite on Windows and system fonts on Android for missing glyphs. Fonts and logo sources are packaged as runtime assets.
 
 The Web UI calls the portable core through a C/WASM boundary:
 
@@ -56,9 +59,11 @@ For core filesystem outputs, each output reserves its own temporary sibling file
 
 AVIF and JPEG XL gain-map verification checks the map dimensions and RGB channels. During conversion, Windows and the CLI also measure reconstruction error across the full raster for these formats, Ultra HDR and direct AVIF. Android and Web skip this diagnostic. Extraction verifies the written bytes and image header without another full decode.
 
+Windows and Android share the [scope sampling rules](COLOR_PIPELINE.md#scopes-and-color-sampler) in `core/include/hdr_rgb_scope.h`, using deterministic jitter on reduced grids so sample positions stay fixed during adjustments. The histogram uses 256 bins per channel and the waveform uses a 1024 × 1024 grid per channel. Windows computes scopes with Direct3D 11 compute shaders and reads sampled pixels through alternating GPU readback buffers; Android uses OpenGL ES 3.1 compute shaders with a CPU fallback and samples the decoded preview raster directly.
+
 ## Desktop shell
 
-The desktop posts each completed task's verification and timing to Activity immediately; the end-of-batch message contains the counts. Update checking and download run outside the conversion core. A downloaded installer is checked against the Release SHA-256 and checked again before launch. Updates never interrupt active conversions: if a conversion queue is running, installation waits until you click the version label after the queue finishes.
+The desktop posts each completed task's verification and timing to Activity immediately; the end-of-batch message contains the counts. Update checking and download run outside the conversion core. The Windows installer writes the installation scope to `installed.dat` beside the executable; without this marker, background checks only update the version indicator and manual checks offer to open the release page. For installed copies, a downloaded installer is verified against the Release SHA-256 and checked again before launch. After any required elevation, it validates the target directory, signals the initiating window and waits for it to exit before replacing files and restarting HDR Bridge. The desktop uses Windows Restart Manager to identify processes using the installed executables and requests a coordinated exit from idle windows of the same installation. A busy window or running CLI blocks the update. Updates never interrupt active conversions: if a conversion queue is running, installation waits until you click the version label after the queue finishes.
 
 ## Platform boundaries
 

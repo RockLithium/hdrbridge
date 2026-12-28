@@ -116,6 +116,48 @@ std::vector<uint16_t> build_ultrahdr_sdr_base_srgb16(
   return out;
 }
 
+// libultrahdr accepts EXIF but has no source XMP setter. Insert APP1 before
+// MPF so the relative offset to the gain map stays unchanged. Only the primary
+// image size in the two-picture MP index grows.
+static std::vector<uint8_t> copy_uhdr_xmp(const uint8_t* data, size_t size,
+                                          const std::vector<uint8_t>& packet) {
+  constexpr char id[] = "http://ns.adobe.com/xap/1.0/";
+  const auto unchanged = [&] { return std::vector<uint8_t>(data, data + size); };
+  if (packet.size() > 65533 - sizeof(id) || !jpeg::ordinary_xmp(packet) || size > UINT32_MAX) return unchanged();
+  const size_t length = 2 + sizeof(id) + packet.size();
+  size_t insert = 2;
+  for (size_t pos = 2; pos + 4 <= size && data[pos] == 0xff;) {
+    const auto marker = data[pos + 1];
+    const size_t len = data[pos + 2] * 256u + data[pos + 3];
+    if (marker == 0xda || len < 2 || len > size - pos - 2) break;
+    const auto* payload = data + pos + 4;
+    if (marker == 0xe1 && len >= sizeof(id)+2 && !std::memcmp(payload,id,sizeof(id)))
+      return unchanged();
+    if (marker == 0xe0 || marker == 0xe1) insert = pos + 2 + len;
+    // Match the MP index emitted by the bundled encoder (big endian, 3 tags).
+    if (marker == 0xe2 && len == 88 && !std::memcmp(payload,"MPF\0MM\0*\0\0\0\x08\0\x03",14) &&
+        !std::memcmp(payload+38,"\xb0\x02\0\x07\0\0\0\x20\0\0\0\x32",12)) {
+      const size_t field = pos + 4 + 54 + 4;
+      uint64_t primary = 0;
+      for (int i=0;i<4;++i) primary = primary * 256 + data[field+i];
+      if (primary < pos + 2 + len || primary + 2 > size || primary + length + 2 > UINT32_MAX ||
+          data[primary] != 0xff || data[primary+1] != 0xd8) break;
+      std::vector<uint8_t> result;
+      result.reserve(size + length + 2);
+      result.insert(result.end(), data, data + insert);
+      result.insert(result.end(), {0xff,0xe1,uint8_t(length>>8),uint8_t(length)});
+      result.insert(result.end(), id, id + sizeof(id));
+      result.insert(result.end(), packet.begin(), packet.end());
+      result.insert(result.end(), data + insert, data + size);
+      primary += length + 2;
+      for (int i=0;i<4;++i) result[field+length+2+i] = uint8_t(primary >> (24-8*i));
+      return result;
+    }
+    pos += 2 + len;
+  }
+  return unchanged();
+}
+
 std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const ConversionOptions& options,
                                      const HdrStats& stats) {
   DecodedImage gamut_source = decoded;
@@ -143,6 +185,7 @@ std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const Conversi
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(encoder.get());
   if (!output || !output->data || output->data_sz == 0) throw std::runtime_error("Ultra HDR encoder returned empty output");
   const auto* first = static_cast<const uint8_t*>(output->data);
+  if (options.copy_xmp && !decoded.xmp.empty()) return copy_uhdr_xmp(first, output->data_sz, decoded.xmp);
   return {first, first + output->data_sz};
 }
 

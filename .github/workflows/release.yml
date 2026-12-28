@@ -107,9 +107,12 @@ jobs:
           $installArguments = "/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$install`""
           $process = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList $installArguments
           if ($process.ExitCode -ne 0 -or
-              -not (Test-Path -LiteralPath (Join-Path $install "hdrbridge.exe"))) {
+              -not (Test-Path -LiteralPath (Join-Path $install "hdrbridge.exe")) -or
+              -not (Test-Path -LiteralPath (Join-Path $install "installed.dat"))) {
             throw "Installer smoke installation failed"
           }
+          $cliVersion = & (Join-Path $install "bin\hdrbridge.exe") --version
+          if ($LASTEXITCODE -ne 0 -or $cliVersion -ne $version) { throw "Installed CLI version check failed" }
           $uninstaller = Join-Path $install "unins000.exe"
           $process = Start-Process -FilePath $uninstaller -Wait -PassThru -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")

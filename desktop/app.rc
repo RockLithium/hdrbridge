@@ -5,3 +5,6 @@ UBUNTU_REGULAR RCDATA "assets\\Ubuntu-R.ttf"
 UBUNTU_BOLD RCDATA "assets\\Ubuntu-B.ttf"
 UBUNTU_LICENSE RCDATA "assets\\Ubuntu-LICENSE.txt"
 1 RT_MANIFEST "app.manifest"
+
+FRAME_BLUR RCDATA "../assets/frame-preview/blur.png"
+FRAME_CARDS RCDATA "../assets/frame-preview/cards.jpg"

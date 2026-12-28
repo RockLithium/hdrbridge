@@ -20,7 +20,17 @@ bool is_sof(uint8_t marker) {
 
 }  // namespace
 
-Probe inspect(const void* bytes, size_t size) {
+bool ordinary_xmp(const std::vector<uint8_t>& packet) {
+  if (packet.empty()) return false;
+  // Do not propagate source gain-map relationships or incomplete Extended XMP.
+  for (auto name : {"ns.adobe.com/hdr-gain-map/", "ns.apple.com/HDRGainMap/",
+                    "urn:com:apple:photo:2020:aux:hdrgainmap", "ns.google.com/photos/1.0/container/",
+                    "HasExtendedXMP"})
+    if (contains(packet.data(), packet.size(), name)) return false;
+  return true;
+}
+
+Probe inspect(const void* bytes, size_t size, XmpFilter accept_xmp) {
   const auto* data = static_cast<const uint8_t*>(bytes);
   if (!data || size < 4 || data[0] != 0xff || data[1] != 0xd8) {
     throw std::runtime_error("JPEG probe input is not a JPEG stream");
@@ -65,6 +75,7 @@ Probe inspect(const void* bytes, size_t size) {
       }
       if (standard_xmp && result.xmp.empty()) {
         result.xmp.assign(payload + xmp_prefix, payload + payload_size);
+        if (accept_xmp && !accept_xmp(result.xmp)) result.xmp.clear();
       }
     } else if (marker == 0xe2) {
       const bool icc = payload_size >= 14 &&

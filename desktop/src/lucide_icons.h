@@ -45,6 +45,23 @@ inline void draw_lucide_eye(HDC dc, const RECT& rc, COLORREF color, bool off, in
   }
 }
 
+inline void draw_dropper(HDC dc, const RECT& rc, COLORREF color) {
+  Gdiplus::Graphics g(dc);
+  g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  g.TranslateTransform((rc.left + rc.right)*.5f, (rc.top + rc.bottom)*.5f);
+  g.RotateTransform(45.f);
+  const float scale = (rc.bottom-rc.top)/26.f;
+  g.ScaleTransform(scale, scale);
+  Gdiplus::Pen pen(to_gp(color), 1.6f);
+  pen.SetLineJoin(Gdiplus::LineJoinRound);
+  Gdiplus::SolidBrush bulb(to_gp(color));
+  g.FillEllipse(&bulb, -3,-11,6,6);
+  g.FillRectangle(&bulb,-3,-8,6,5);
+  g.DrawLine(&pen,-5,-3,5,-3);
+  Gdiplus::Point stem[]{{-2,-3},{-2,6},{0,10},{2,6},{2,-3}};
+  g.DrawLines(&pen,stem,5);
+}
+
 inline void draw_lucide_histogram(HDC dc, const RECT& rc, COLORREF color, int dpi) {
   Gdiplus::Graphics g(dc);
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);

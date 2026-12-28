@@ -19,6 +19,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $source "hdrbridge.exe"))) {
     throw "Prepared portable directory does not contain hdrbridge.exe: $source"
 }
 
+foreach ($file in 'bin\hdrbridge.exe', 'hdrbridge-console.dll') {
+    if (-not (Test-Path -LiteralPath (Join-Path $source $file))) {
+        throw "Prepared portable directory does not contain $file"
+    }
+}
+
 if (-not $IsccPath) {
     $candidates = @(
         (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),

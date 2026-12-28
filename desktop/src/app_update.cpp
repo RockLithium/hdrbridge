@@ -2,7 +2,6 @@
 
 #include <windows.h>
 #include <winhttp.h>
-#include <shellapi.h>
 #include <shldisp.h>
 #include <shlobj.h>
 #include <bcrypt.h>
@@ -489,14 +488,15 @@ bool verify_installer(const std::filesystem::path& path, std::string_view expect
   return true;
 }
 
-bool launch_installer(const VerifiedInstaller& installer, std::string* error) {
-  if (!verify_installer(installer.path, installer.sha256, installer.size, error)) return false;
-  SHELLEXECUTEINFOW info{}; info.cbSize = sizeof(info); info.fMask = SEE_MASK_NOCLOSEPROCESS;
-  // Inno Setup needs to start before UAC to retain the original user's launch context.
-  info.lpVerb = L"open"; info.lpFile = installer.path.c_str(); info.nShow = SW_SHOWNORMAL;
-  if (!ShellExecuteExW(&info)) { set_error(error, "Could not launch the installer."); return false; }
-  if (info.hProcess) CloseHandle(info.hProcess);
-  return true;
+std::filesystem::path installation_directory() {
+  std::wstring path(32768, L'\0');
+  const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+  if (!length || length >= path.size()) return {};
+  path.resize(length);
+  const auto directory = std::filesystem::path(path).parent_path();
+  std::error_code ec;
+  return std::filesystem::is_regular_file(directory / L"installed.dat", ec)
+      ? directory : std::filesystem::path{};
 }
 
 bool relaunch_from_explorer_if_elevated() {

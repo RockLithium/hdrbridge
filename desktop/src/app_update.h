@@ -41,8 +41,8 @@ std::optional<VerifiedInstaller> download_installer(
     const Release& release, ProgressCallback progress = {}, std::string* error = nullptr);
 bool verify_installer(const std::filesystem::path& path, std::string_view expected_sha256,
                       std::uint64_t expected_size = 0, std::string* error = nullptr);
-// Call only after the user confirms the update in the UI. Uses the normal installer/UAC flow.
-bool launch_installer(const VerifiedInstaller& installer, std::string* error = nullptr);
+// Portable copies have no installation directory.
+std::filesystem::path installation_directory();
 // Used only when an installer launches the GUI. Requires initialized COM.
 bool relaunch_from_explorer_if_elevated();
 

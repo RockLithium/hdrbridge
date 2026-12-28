@@ -5,6 +5,8 @@
 
 namespace hdrbridge::detail {
 
+bool frame_has_caption(const DecodedImage&, const ConversionOptions&);
+
 struct GainMapFramePair {
   DecodedImage hdr;               // framed canonical Rec.2020 PQ16
   std::vector<uint16_t> converted_hdr;  // Only needed outside Rec.2020.
