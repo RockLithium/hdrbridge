@@ -60,6 +60,10 @@ inline Verification verify_rgb_gainmap(const gainmap::ReconstructedHdr& reconstr
     verification.checks.push_back("linear reconstruction error measured over " +
         std::to_string(pixel_count) + " pixels (full raster) (1.0 = 203 nits)");
   }
+  if (verification.passed && decoded) {
+    const bool black = verification.range_measured ? verification.max_value == 0.0 : is_black_rgb(pixels);
+    if (black && !is_black_rgb(decoded->rgb)) verification.checks.push_back(kBlackReconstruction);
+  }
   return verification;
 }
 

@@ -26,12 +26,6 @@ struct InputDialog {
   Prompt prompt_type = Prompt::none;
   WorkingFormat working = WorkingFormat::pq16;
 
-  static constexpr const wchar_t* gamuts[] = {
-      L"Auto", L"Rec.2020", L"ACES", L"ACEScg", L"Adobe RGB (1998)", L"DaVinci Wide Gamut", L"DCI-P3", L"P3-D65", L"ProPhoto RGB", L"sRGB / Rec.709"};
-  static constexpr const wchar_t* curves[] = {
-      L"Auto", L"ST2084", L"HLG", L"ACEScc", L"ACEScct", L"Adobe RGB (1998)", L"DaVinci Intermediate", L"Gamma 1.8",
-      L"Gamma 2.2", L"Gamma 2.4", L"Gamma 2.6", L"Linear (80 nit)", L"Linear (203 nit)", L"ProPhoto RGB", L"Rec.709 (OETF)", L"Rec.2020 (OETF)", L"sRGB"};
-
   bool show(HWND owner) { return run(owner) == IDOK; }
 
   INT_PTR run(HWND owner) {
@@ -73,9 +67,9 @@ struct InputDialog {
     }
     if (split) {
       if (!changed || changed == gamut)
-        choice(w, gamut, values.gamut ? static_cast<int>(*values.gamut) : int(std::size(gamuts)), int(std::size(gamuts)));
+        choice(w, gamut, static_cast<int>(values.gamut.value_or(InputGamut::count)), int(std::size(input_gamuts)));
       if (!changed || changed == curve)
-        choice(w, curve, values.transfer ? static_cast<int>(*values.transfer) : int(std::size(curves)), int(std::size(curves)));
+        choice(w, curve, static_cast<int>(values.transfer.value_or(InputTransfer::count)), int(std::size(input_transfers)));
     } else {
       const bool uniform = values.gamut && values.transfer;
       const auto* item = uniform ? input_preset(draft.front()) : nullptr;
@@ -83,9 +77,9 @@ struct InputDialog {
       if (uniform && !item) {
         const auto g = static_cast<size_t>(*values.gamut);
         const auto t = static_cast<size_t>(*values.transfer);
-        custom = !g ? i18n::tr(L"Auto") : gamuts[g];
+        custom = !g ? i18n::tr(L"Auto") : widen(input_gamuts[g].name);
         custom += L" / ";
-        custom += !t ? i18n::tr(L"Auto") : curves[t];
+        custom += !t ? i18n::tr(L"Auto") : widen(input_transfers[t].name);
       }
       const int count = int(std::size(input_presets));
       choice(w, preset, item ? int(item - input_presets) : count, count, custom);
@@ -302,12 +296,9 @@ struct InputDialog {
       combo(preset, 18, px(36), 406);
       combo(gamut, 18, px(36), 199);
       combo(curve, 225, px(36), 199);
-      for (const auto& item : input_presets) {
-        const std::wstring name(item.name.begin(), item.name.end());
-        add(preset, i18n::tr(name.c_str()));
-      }
-      for (auto label : gamuts) add(gamut, i18n::tr(label));
-      for (auto label : curves) add(curve, i18n::tr(label));
+      for (const auto& item : input_presets) add(preset, i18n::tr(widen(item.name).c_str()));
+      for (const auto& item : input_gamuts) add(gamut, i18n::tr(widen(item.name).c_str()));
+      for (const auto& item : input_transfers) add(curve, i18n::tr(widen(item.name).c_str()));
       control(separate, L"BUTTON", i18n::tr(L"Separate color gamut and transfer function"),
               BS_AUTOCHECKBOX | WS_TABSTOP, 18, check_y, 406, px(22));
       control(hint, L"STATIC", i18n::tr(L"Images with gain maps and CMYK images will be skipped."),
@@ -477,12 +468,12 @@ struct InputDialog {
     } else if (HIWORD(wp) == CBN_SELCHANGE) {
       const auto index = static_cast<size_t>(selected(w, id));
       const size_t count = id == preset ? std::size(input_presets) :
-                           id == gamut ? std::size(gamuts) : std::size(curves);
+                           id == gamut ? std::size(input_gamuts) : std::size(input_transfers);
       if (index >= count) return TRUE;
       for (auto& color : self->draft) {
-        if (id == preset && index < std::size(input_presets)) color = input_presets[index].color;
-        if (id == gamut && index < std::size(gamuts)) color.gamut = static_cast<InputGamut>(index);
-        if (id == curve && index < std::size(curves)) color.transfer = static_cast<InputTransfer>(index);
+        if (id == preset) color = input_presets[index].color;
+        if (id == gamut) color.gamut = static_cast<InputGamut>(index);
+        if (id == curve) color.transfer = static_cast<InputTransfer>(index);
       }
     } else return FALSE;
     self->refresh(w, split, id);

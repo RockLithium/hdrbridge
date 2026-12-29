@@ -272,18 +272,32 @@ void interpret_rgb(DecodedImage& image, DecodeOptions options, const SdrColorEnc
   std::array<double, 3> scale{};
   for (int c = 0; c < 3; ++c)
     scale[c] = limited_depths[c] ? (256.0 - std::ldexp(1.0, 8 - limited_depths[c])) / 219.0 : source.signal_scale;
+  const auto signal = [&](double raw, int c) {
+    return limited_depths[c] ? raw * scale[c] - 16.0/219.0 : (raw - source.signal_offset) * scale[c];
+  };
+  std::vector<double> log_lut;
+  if (const auto log = transform.camera_log(); log && samples.empty() && size >= 65536 &&
+      limited_depths[0] == limited_depths[1] && limited_depths[1] == limited_depths[2]) {
+    log_lut.resize(65536);
+    for (size_t i = 0; i < log_lut.size(); ++i)
+      log_lut[i] = kBt2408WhiteNits * log(signal(i / 65535.0, 0));
+  }
   parallel_pixel_blocks(size / 3, [&](size_t begin, size_t end) {
     for (size_t p = begin; p < end; ++p) {
       InputTransform::RGB rgb;
       for (int c = 0; c < 3; ++c) {
         const size_t i = 3*p + c;
+        if (!log_lut.empty()) {
+          rgb[c] = log_lut[image.rgb[i]];
+          continue;
+        }
         const double raw = samples.empty() ? image.rgb[i] / 65535.0 : samples[i];
-        const double v = limited_depths[c] ? raw * scale[c] - 16.0/219.0 : (raw - source.signal_offset) * scale[c];
+        const double v = signal(raw, c);
         if (!auto_sdr) rgb[c] = v;
         else rgb[c] = kBt2408WhiteNits * (curves[c] ? cmsEvalToneCurveFloat(curves[c], static_cast<float>(v))
                                                    : linearize(raw, source, c));
       }
-      rgb = auto_sdr ? transform.to_rec2020(rgb) : transform(rgb);
+      rgb = auto_sdr || !log_lut.empty() ? transform.to_rec2020(rgb) : transform(rgb);
       for (int c = 0; c < 3; ++c) {
         if (fp32) image.linear[3*p+c] = finite_float(rgb[c]);
         else image.rgb[3*p+c] = encode_pq(rgb[c] / kBt2408WhiteNits);

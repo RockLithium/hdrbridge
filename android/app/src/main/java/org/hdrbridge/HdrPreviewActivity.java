@@ -2405,18 +2405,11 @@ public final class HdrPreviewActivity extends Activity {
     if (closing || displayedSource == null || colorMenu != null) return;
     AppModel.Source source = displayedSource;
     long version = displayedVersion;
-    String auto = UiStrings.get(this, "Auto");
-    String[] spaces = {auto, "Rec.2020 ST2084", "Rec.2020 HLG", "ACES", "ACEScc", "ACEScct", "ACEScg", "Adobe RGB (1998)",
-        "DaVinci Wide Gamut / DaVinci Intermediate", "DaVinci Wide Gamut / Linear", "DCI-P3",
-        "Display P3", "P3-D65 Gamma 2.4", "P3-D65 Gamma 2.6", "P3-D65 ST2084", "ProPhoto RGB",
-        "Rec.709 (OETF)", "Rec.709 Gamma 2.2", "Rec.709 Gamma 2.4", "Rec.2020 (OETF)",
-        "Rec.2020 Gamma 2.4", "scRGB", "sRGB"};
-    int[] pairs = {0, 0x101, 0x201, 0xc02, 0x303, 0x403, 0xc03, 0x504, 0x605, 0xc05, 0xa06, 0x1007, 0x907, 0xa07, 0x107, 0xd08,
-        0xe09, 0x809, 0x909, 0xf01, 0x901, 0xb09, 0x1009};
-    String[] gamuts = {auto, "Rec.2020", "ACES", "ACEScg", "Adobe RGB (1998)", "DaVinci Wide Gamut", "DCI-P3", "P3-D65", "ProPhoto RGB", "sRGB / Rec.709"};
-    String[] curves = {auto, "ST2084", "HLG", "ACEScc", "ACEScct", "Adobe RGB (1998)",
-        "DaVinci Intermediate", "Gamma 1.8", "Gamma 2.2", "Gamma 2.4", "Gamma 2.6",
-        "Linear (80 nit)", "Linear (203 nit)", "ProPhoto RGB", "Rec.709 (OETF)", "Rec.2020 (OETF)", "sRGB"};
+    String[] spaces = NativeBridge.inputPresets();
+    int[] pairs = NativeBridge.inputPresetCodes();
+    String[] gamuts = NativeBridge.inputGamuts();
+    String[] curves = NativeBridge.inputTransfers();
+    spaces[0] = gamuts[0] = curves[0] = UiStrings.get(this, "Auto");
     android.content.SharedPreferences prefs = getSharedPreferences(Options.PREFERENCES, 0);
     boolean separateInitially = prefs.getBoolean("separateInputColor", false);
     int[] draft = {source.color};

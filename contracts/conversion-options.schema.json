@@ -31,13 +31,18 @@
     "properties": {
       "inputGamut": {
         "description": "Input primaries after range and YCbCr decoding. Expand an input preset into inputGamut and inputTransfer.",
-        "enum": ["auto", "rec2020", "aces", "acescg", "adobe", "dwg", "dci-p3", "p3-d65", "prophoto", "rec709"],
+        "enum": [
+          "auto", "rec2020", "aces", "acescg", "adobe", "apple-wg", "awg3", "awg4", "blackmagic", "cinema", "dwg",
+          "dci-p3", "d-gamut", "p3-d65", "prophoto", "rwg", "s-gamut3", "s-gamut3-cine", "rec709", "v-gamut"
+        ],
         "default": "auto"
       },
       "inputTransfer": {
         "enum": [
-          "auto", "st2084", "hlg", "acescc", "acescct", "adobe", "intermediate", "gamma18",
-          "gamma22", "gamma24", "gamma26", "linear80", "linear203", "prophoto", "rec709", "rec2020", "srgb"
+          "auto", "st2084", "hlg", "acescc", "acescct", "adobe", "apple-log", "logc3", "logc4", "film-gen5",
+          "clog2", "clog3", "intermediate", "d-log", "f-log", "f-log2", "gamma18", "gamma22", "gamma24",
+          "gamma26", "linear80", "linear203", "l-log", "log3g10", "n-log", "prophoto", "rec709", "rec2020",
+          "s-log3", "srgb", "v-log"
         ],
         "default": "auto"
       },

@@ -1,7 +1,10 @@
 #pragma once
 
 #include "infrastructure/pixel_workers.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 namespace hdrbridge::detail {
 
@@ -10,6 +13,12 @@ inline constexpr bool measure_reconstruction = false;
 #else
 inline constexpr bool measure_reconstruction = true;
 #endif
+
+inline constexpr char kBlackReconstruction[] = "non-black HDR input reconstructed as black";
+
+inline bool is_black_rgb(const std::vector<uint16_t>& rgb) {
+  return !rgb.empty() && std::all_of(rgb.begin(), rgb.end(), [](uint16_t code) { return code == 0; });
+}
 
 struct VerificationStats {
   double minimum = std::numeric_limits<double>::infinity();

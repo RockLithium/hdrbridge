@@ -100,10 +100,7 @@ std::array<double, 9> bradford_adapt(double sx, double sy, double dx, double dy)
        0.8951,  0.2664, -0.1614,
       -0.7502,  1.7135,  0.0367,
        0.0389, -0.0685,  1.0296};
-  constexpr std::array<double, 9> Minv{
-       0.9869929, -0.1470543,  0.1599627,
-       0.4323053,  0.5183603,  0.0492912,
-      -0.0085287,  0.0400428,  0.9684867};
+  static const auto Minv = mat_inv(M);
   const auto src = apply_gamut_matrix(M, sx / sy, 1.0, (1.0 - sx - sy) / sy);
   const auto dst = apply_gamut_matrix(M, dx / dy, 1.0, (1.0 - dx - dy) / dy);
   const std::array<double, 9> D{

@@ -54,11 +54,28 @@ template <typename T> void read(const nlohmann::json& j, const char* key, T& val
 }
 hdrbridge::DecodeOptions decode_options(int code) {
   const int gamut = code & 255, transfer = (code >> 8) & 255;
-  if (code < 0 || code > 0x1ffff || gamut > static_cast<int>(hdrbridge::InputGamut::rec709) ||
-      transfer > static_cast<int>(hdrbridge::InputTransfer::srgb))
+  if (code < 0 || code > 0x1ffff || gamut >= static_cast<int>(hdrbridge::InputGamut::count) ||
+      transfer >= static_cast<int>(hdrbridge::InputTransfer::count))
     throw std::invalid_argument("Invalid input color selection");
   return {{static_cast<hdrbridge::InputGamut>(gamut), static_cast<hdrbridge::InputTransfer>(transfer)},
           code & 0x10000 ? hdrbridge::WorkingFormat::linear_fp32 : hdrbridge::WorkingFormat::pq16};
+}
+
+template<class T, size_t N>
+jobjectArray input_names(JNIEnv* env, const T (&items)[N]) {
+  auto cls = env->FindClass("java/lang/String");
+  if (!cls) return nullptr;
+  auto result = env->NewObjectArray(static_cast<jsize>(N), cls, nullptr);
+  env->DeleteLocalRef(cls);
+  if (!result) return nullptr;
+  for (size_t i = 0; i < N; ++i) {
+    auto name = env->NewStringUTF(items[i].name);
+    if (!name) return nullptr;
+    env->SetObjectArrayElement(result, static_cast<jsize>(i), name);
+    env->DeleteLocalRef(name);
+    if (env->ExceptionCheck()) return nullptr;
+  }
+  return result;
 }
 
 hdrbridge::ConversionOptions options_from_json(const std::string& input) {
@@ -166,6 +183,27 @@ hdrbridge::detail::CaptionGlyph hdrbridge::detail::system_caption_glyph(int code
 
 extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_nativeVersion(JNIEnv* env, jclass) {
   return env->NewStringUTF(HDRBRIDGE_VERSION_STRING);
+}
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_hdrbridge_NativeBridge_inputPresets(JNIEnv* env, jclass) {
+  return input_names(env, hdrbridge::input_presets);
+}
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_hdrbridge_NativeBridge_inputGamuts(JNIEnv* env, jclass) {
+  return input_names(env, hdrbridge::input_gamuts);
+}
+extern "C" JNIEXPORT jobjectArray JNICALL Java_org_hdrbridge_NativeBridge_inputTransfers(JNIEnv* env, jclass) {
+  return input_names(env, hdrbridge::input_transfers);
+}
+extern "C" JNIEXPORT jintArray JNICALL Java_org_hdrbridge_NativeBridge_inputPresetCodes(JNIEnv* env, jclass) {
+  static_assert(std::size(hdrbridge::input_gamuts) <= 256 && std::size(hdrbridge::input_transfers) <= 256);
+  constexpr jsize count = std::size(hdrbridge::input_presets);
+  jint codes[count];
+  for (jsize i = 0; i < count; ++i) {
+    auto color = hdrbridge::input_presets[i].color;
+    codes[i] = static_cast<int>(color.gamut) | (static_cast<int>(color.transfer) << 8);
+  }
+  auto result = env->NewIntArray(count);
+  if (result) env->SetIntArrayRegion(result, 0, count, codes);
+  return result;
 }
 extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_inspectWithColor(JNIEnv* env, jclass, jstring path, jint code) {
   try { std::lock_guard<std::mutex> lock(operation_mutex); return java_string(env, hdrbridge::to_json(hdrbridge::inspect(str(env, path), decode_options(code)))); }

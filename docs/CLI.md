@@ -62,10 +62,11 @@ Extraction requires `--format=gainmap-extract`. Choose `--gainmap-format=origina
 
 `inspect <input>` and `convert` accept `--working=pq16|fp32`. The default PQ16 working image clips Rec.2020 channels to 0–10000 nits. Linear FP32 retains signed and extended values until output constraints apply, at twice the RGB storage cost.
 
-Use `--input-space=<preset>` to override both primaries and transfer, or `--input-gamut` and `--input-transfer` to set them separately. Run `--help` for exact names. Values are case-sensitive and applied in argument order. Both default to Auto. Overrides apply after range and YCbCr decoding. Gain-map and CMYK sources do not support manual interpretation. Some ICC profiles require a full override.
+Use `--input-space=<preset>` to override both primaries and transfer, or `--input-gamut` and `--input-transfer` to set them separately. Run `--help` for exact names. Values are case-sensitive and applied in argument order. Both default to Auto. Overrides apply after range and YCbCr decoding. Gain-map and CMYK sources do not support manual interpretation. Some ICC profiles require a full override. See the [color pipeline](COLOR_PIPELINE.md) for camera log details.
 
 ```powershell
 .\bin\hdrbridge.exe inspect sample.png "--input-space=Rec.2020 HLG"
+.\bin\hdrbridge.exe convert frame.png hdr.png "--input-space=S-Gamut3.Cine / S-Log3" --working=fp32
 .\bin\hdrbridge.exe convert sample.png hdr.jxl --working=fp32 --input-gamut=p3-d65 --input-transfer=linear203
 .\bin\hdrbridge.exe convert log.exr linear.exr --input-space=ACEScct --working=fp32 --gamut=acescg --exr-precision=fp32
 .\bin\hdrbridge.exe convert photo.HIF bright.jpg --luma-mult=2 --luma-color-boost=0.5

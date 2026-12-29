@@ -1,6 +1,7 @@
 #pragma once
 
 #include "input_color.h"
+#include "color/camera_log.h"
 #include "color/gamut.h"
 #include "color/hdr_transfer.h"
 #include "color/luminance_mapping.h"
@@ -43,7 +44,19 @@ class InputTransform {
         break;
       case InputGamut::aces: set_xy(kAP0); break;
       case InputGamut::acescg: set_xy(kAP1); break;
+      case InputGamut::apple_wg: set_xy({.3127,.329,.725,.301,.221,.814,.068,-.076}); break;
+      case InputGamut::awg3: set_xy({.3127,.329,.684,.313,.221,.848,.0861,-.102}); break;
+      case InputGamut::awg4: set_xy({.3127,.329,.7347,.2653,.1424,.8576,.0991,-.0308}); break;
+      case InputGamut::blackmagic:
+        set_xy({.312717,.3290312,.7177215,.3171181,.228041,.861569,.1005841,-.0820452});
+        break;
+      case InputGamut::cinema: set_xy({.3127,.329,.74,.27,.17,1.14,.08,-.1}); break;
       case InputGamut::dwg: set_xy(kDWG); break;
+      case InputGamut::dgamut: set_xy({.3127,.329,.71,.31,.21,.88,.09,-.08}); break;
+      case InputGamut::rwg: set_xy({.3127,.329,.780308,.304253,.121595,1.493994,.095612,-.084589}); break;
+      case InputGamut::sgamut3: set_xy({.3127,.329,.73,.28,.14,.855,.1,-.05}); break;
+      case InputGamut::sgamut3_cine: set_xy({.3127,.329,.766,.275,.225,.8,.089,-.087}); break;
+      case InputGamut::vgamut: set_xy({.3127,.329,.73,.28,.165,.84,.1,-.03}); break;
       case InputGamut::prophoto:
         set_xy(kROMM);
         break;
@@ -58,8 +71,10 @@ class InputTransform {
     return identity_ ? linear : apply_gamut_matrix(matrix_, linear[0], linear[1], linear[2]);
   }
 
+  CameraLogDecoder camera_log() const { return camera_log_; }
+
   bool measured_reference() const {
-    return tc_ == InputTransfer::st2084 || tc_ == InputTransfer::hlg ||
+    return camera_log_ || tc_ == InputTransfer::st2084 || tc_ == InputTransfer::hlg ||
            tc_ == InputTransfer::linear80 || tc_ == InputTransfer::linear203 || tc_ == InputTransfer::intermediate ||
            tc_ == InputTransfer::acescc || tc_ == InputTransfer::acescct;
   }
@@ -71,6 +86,8 @@ class InputTransform {
       if (y <= 0) return {};
       const double scale = 1000.0 * std::pow(y, .2);
       for (double& x : signal) x *= scale;
+    } else if (camera_log_) {
+      for (double& x : signal) x = kBt2408WhiteNits * camera_log_(x);
     } else {
       for (double& x : signal) x = decode(x);
     }
@@ -124,6 +141,7 @@ class InputTransform {
   }
 
   InputTransfer tc_;
+  CameraLogDecoder camera_log_ = camera_log_decoder(tc_);
   RGB weights_{};
   std::array<double, 9> matrix_{};
   bool identity_ = false;

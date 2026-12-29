@@ -67,21 +67,18 @@ int report_error(int code, const char* message) {
   return code;
 }
 
-template<class T, size_t N>
-T parse_choice(std::string_view value, const std::string_view (&choices)[N]) {
-  for (size_t i = 0; i < N; ++i)
-    if (choices[i] == value) return static_cast<T>(i);
+template<class T>
+T parse_choice(std::string_view value, std::span<const hdrbridge::InputChoice> choices) {
+  for (size_t i = 0; i < choices.size(); ++i)
+    if (choices[i].key == value) return static_cast<T>(i);
   throw UsageError("Unknown input option: " + std::string(value));
 }
 
 bool decode_option(std::string_view flag, hdrbridge::DecodeOptions& options) {
   using namespace hdrbridge;
-  static constexpr std::string_view gamuts[]{"auto", "rec2020", "aces", "acescg", "adobe", "dwg", "dci-p3", "p3-d65", "prophoto", "rec709"};
-  static constexpr std::string_view curves[]{"auto", "st2084", "hlg", "acescc", "acescct", "adobe",
-      "intermediate", "gamma18", "gamma22", "gamma24", "gamma26", "linear80", "linear203", "prophoto", "rec709", "rec2020", "srgb"};
-  static constexpr std::string_view formats[]{"pq16", "fp32"};
-  if (flag.starts_with("--input-gamut=")) options.color.gamut = parse_choice<InputGamut>(flag.substr(14), gamuts);
-  else if (flag.starts_with("--input-transfer=")) options.color.transfer = parse_choice<InputTransfer>(flag.substr(17), curves);
+  static constexpr InputChoice formats[]{{"PQ16", "pq16"}, {"Linear FP32", "fp32"}};
+  if (flag.starts_with("--input-gamut=")) options.color.gamut = parse_choice<InputGamut>(flag.substr(14), input_gamuts);
+  else if (flag.starts_with("--input-transfer=")) options.color.transfer = parse_choice<InputTransfer>(flag.substr(17), input_transfers);
   else if (flag.starts_with("--working=")) options.working = parse_choice<WorkingFormat>(flag.substr(10), formats);
   else if (flag.starts_with("--input-space=")) {
     for (const auto& preset : input_presets) {
@@ -245,10 +242,15 @@ Legacy --mode and mode names remain accepted.
 
 Input options:
   --working=pq16|fp32  --input-space=<preset>
-  --input-gamut=auto|rec2020|aces|acescg|adobe|dwg|dci-p3|p3-d65|prophoto|rec709
-  --input-transfer=auto|st2084|hlg|acescc|acescct|adobe|intermediate|gamma18|gamma22|gamma24|gamma26|linear80|linear203|prophoto|rec709|rec2020|srgb
-  Presets:
 )";
+  const auto choices = [](const char* option, std::span<const hdrbridge::InputChoice> items) {
+    std::cout << "  " << option << '=';
+    for (size_t i = 0; i < items.size(); ++i) std::cout << (i ? "|" : "") << items[i].key;
+    std::cout << '\n';
+  };
+  choices("--input-gamut", hdrbridge::input_gamuts);
+  choices("--input-transfer", hdrbridge::input_transfers);
+  std::cout << "  Presets:\n";
   for (const auto& preset : hdrbridge::input_presets) std::cout << "    " << preset.name << '\n';
   std::cout << R"(
 Output options:

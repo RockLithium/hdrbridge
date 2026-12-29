@@ -51,3 +51,5 @@ Subsampled RY/BY channels use OpenEXR’s chroma reconstruction filter in floati
 Gain maps cannot recover colors clipped during conversion to the selected output gamut.
 
 Each encoder is followed by a format-appropriate readback check, except for portable jxrlib JPEG XR builds on Web and Android. Verification covers structure, color signaling, dimensions, numerical range where measured and, where applicable, exact equality with the encoder input buffer.
+
+Quantization can turn very dark pixels or even an entire image black. If a nonblack HDR image reconstructs as entirely black during gain-map export, HDR Bridge records this in `verification.checks` and allows the export. Standalone `verify` has no reference image for this comparison.

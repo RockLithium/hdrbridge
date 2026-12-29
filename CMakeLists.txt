@@ -28,6 +28,7 @@ find_package(TIFF REQUIRED)
 find_package(lcms2 CONFIG REQUIRED)
 find_path(JXL_INCLUDE_DIR jxl/encode.h REQUIRED)
 find_library(JXL_LIBRARY NAMES jxl REQUIRED)
+find_library(JXL_CMS_LIBRARY NAMES jxl_cms REQUIRED)
 find_library(JXL_THREADS_LIBRARY NAMES jxl_threads REQUIRED)
 
 set(UHDR_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -69,6 +70,7 @@ target_link_libraries(hdrbridge_core PUBLIC
   heif
   avif
   "${JXL_LIBRARY}"
+  "${JXL_CMS_LIBRARY}"
   "${JXL_THREADS_LIBRARY}"
   uhdr-static
   nlohmann_json::nlohmann_json

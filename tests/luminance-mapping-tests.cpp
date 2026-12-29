@@ -3,6 +3,7 @@
 #include "color/luminance_mapping.h"
 #include "color/gamut.h"
 #include "color/input_transform.h"
+#include "color/sdr_input.h"
 #include "image/hdr_stats.h"
 #include "color/pq.h"
 #include <algorithm>
@@ -28,11 +29,41 @@ int main() try {
     require(selection.update(draft[0]).transfer == InputTransfer::automatic &&
             selection.update(draft[2]).transfer == InputTransfer::hlg, "preserve mixed transfers");
     require(input_color_name(draft[2]) == "sRGB / Rec.709 / HLG", "custom input pair");
+    struct LogReference {
+      InputTransfer transfer;
+      double black, gray18, white90;
+    };
+    constexpr LogReference camera_codes[] = {
+        {InputTransfer::apple_log, .150476452, .488272459, .681686796},
+        {InputTransfer::logc3, .092809, .391006832, .559431892},
+        {InputTransfer::logc4, .092864125, .278395837, .417959359},
+        {InputTransfer::film_gen5, .092465753, .383561644, .521383526},
+        {InputTransfer::canon_log2, .092864125, .398254693, .562304265},
+        {InputTransfer::canon_log3, .12512219, .343389370, .564473583},
+        {InputTransfer::dlog, .0929, .398764556, .572944426},
+        {InputTransfer::flog, .092864, .459318459, .689503346},
+        {InputTransfer::flog2, .092864, .391007242, .557132364},
+        {InputTransfer::llog, .09, .435313904, .619557106},
+        {InputTransfer::log3g10, .091551488, .333332912, .483360528},
+        {InputTransfer::nlog, .124372628, .363667770, .589634333},
+        {InputTransfer::slog3, 95./1023, 420./1023, .584452842},
+        {InputTransfer::vlog, .125, .423311449, .588167438},
+    };
     for (const auto& preset : input_presets) {
       require(input_preset(preset.color) == &preset, "ambiguous preset");
       if (preset.color == InputColor{}) continue;
       const detail::InputTransform decode(preset.color);
       const auto tc = preset.color.transfer;
+      const auto code = std::find_if(std::begin(camera_codes), std::end(camera_codes),
+                                     [&](auto ref) { return ref.transfer == tc; });
+      if (code != std::end(camera_codes)) {
+        require(decode.measured_reference(), "camera log must use measured luminance");
+        for (const auto [value, expected] : {std::pair{code->black, 0.}, std::pair{code->gray18, 36.54},
+                                             std::pair{code->white90, 182.7}})
+          for (double c : decode({value,value,value}))
+            require(std::abs(c - expected) < .005, preset.name);
+        continue;
+      }
       const double unit = tc == InputTransfer::intermediate ? .513837 :
           tc == InputTransfer::acescc || tc == InputTransfer::acescct ? 9.72 / 17.52 : 1.;
       const auto white = decode({unit,unit,unit});
@@ -51,8 +82,32 @@ int main() try {
             a[2] == 203. * 65504, "ACEScc toe and ceiling");
     require(std::abs(b[0]) < 1e-12 && std::abs(b[1] - 203. / 128) < 1e-12 &&
             b[2] < 0, "ACEScct linear toe");
+    const detail::InputTransform apple2({InputGamut::apple_wg, InputTransfer::apple_log});
+    const auto blue = apple2({.150476452, .150476452, .681686796});
+    require(std::abs(blue[0] + 23.21747) < .001 && std::abs(blue[1] + 31.67470) < .001 &&
+            std::abs(blue[2] - 198.43740) < .001, "Apple Log 2 blue in linear Rec.2020");
     const detail::InputTransform p3({InputGamut::p3_d65, InputTransfer::srgb});
     require(p3({1,0,0})[2] < 0, "keep signed P3 residual before storage");
+    const detail::InputTransform bmd({InputGamut::blackmagic, InputTransfer::linear203});
+    for (double channel : bmd({1,1,1}))
+      require(std::abs(channel - 203) < 1e-10, "Bradford adaptation must preserve neutral white");
+  }
+  {
+    // Both sides of the LUT threshold must expand the range once, before decoding.
+    const DecodeOptions opts{{InputGamut::sgamut3_cine, InputTransfer::slog3}, WorkingFormat::linear_fp32};
+    detail::DecodedImage ramp;
+    ramp.rgb.resize(65536 * 3);
+    for (size_t i = 0; i < ramp.rgb.size(); ++i) ramp.rgb[i] = static_cast<uint16_t>(i);
+    detail::DecodedImage pixel;
+    pixel.rgb = {0, 31567, 65535};
+    std::copy(pixel.rgb.begin(), pixel.rgb.end(), ramp.rgb.begin());
+    detail::interpret_rgb(pixel, opts, {}, {}, {10,10,10});
+    detail::interpret_rgb(ramp, opts, {}, {}, {10,10,10});
+    require(pixel.measured_reference == true && ramp.measured_reference == true,
+            "camera log must use measured luminance with and without the LUT");
+    require(pixel.linear.size() == 3 && ramp.linear.size() == 65536 * 3 &&
+            std::equal(pixel.linear.begin(), pixel.linear.end(), ramp.linear.begin()) &&
+            pixel.linear[0] < 0 && pixel.linear[2] > 10000, "camera log table lost range or gamut");
   }
   {
     const float limit = std::numeric_limits<float>::max();

@@ -18,6 +18,7 @@
 #include "metadata/exif_payload.h"
 #include "metadata/source_metadata.h"
 #include "hdrbridge_threads.h"
+#include <jxl/cms.h>
 #include <jxl/color_encoding.h>
 #include <jxl/decode_cxx.h>
 #include <jxl/encode_cxx.h>
@@ -26,6 +27,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <span>
 #include <stdexcept>
 
@@ -64,6 +66,59 @@ static JxlEncoderFrameSettings* jxl_frame_settings(JxlEncoder* encoder, int effo
   return frame;
 }
 
+// libjxl's fast PQ inverse lifts black before XYB quantization. Use our PQ16
+// table for the encoder's PQ -> linear sRGB step, keeping its per-thread buffers.
+static JxlCmsInterface pq16_encoder_cms() {
+  static const auto& lut = pq_nits_lut();
+  static const auto& base = *JxlGetDefaultCms();
+  struct Transform {
+    void* inner;
+    JxlPrimaries primaries;
+    double scale;
+  };
+  auto cms = base;
+  cms.init = [](void* data, size_t threads, size_t width, const JxlColorProfile* src,
+                const JxlColorProfile* dst, float target) -> void* {
+    auto* inner = base.init(data, threads, width, src, dst, target);
+    if (!inner) return nullptr;
+    const auto& in = src->color_encoding;
+    const auto& out = dst->color_encoding;
+    const bool pq16 = target > 0 && src->num_channels == 3 && dst->num_channels == 3 &&
+        in.color_space == JXL_COLOR_SPACE_RGB && out.color_space == JXL_COLOR_SPACE_RGB &&
+        in.white_point == JXL_WHITE_POINT_D65 && out.white_point == JXL_WHITE_POINT_D65 &&
+        in.transfer_function == JXL_TRANSFER_FUNCTION_PQ &&
+        (in.primaries == JXL_PRIMARIES_2100 || in.primaries == JXL_PRIMARIES_P3) &&
+        out.transfer_function == JXL_TRANSFER_FUNCTION_LINEAR && out.primaries == JXL_PRIMARIES_SRGB;
+    auto* t = new (std::nothrow) Transform{inner, in.primaries, pq16 ? 1.0 / target : 0.0};
+    if (!t) base.destroy(inner);
+    return t;
+  };
+  cms.get_src_buf = [](void* data, size_t thread) {
+    return base.get_src_buf(static_cast<Transform*>(data)->inner, thread);
+  };
+  cms.get_dst_buf = [](void* data, size_t thread) {
+    return base.get_dst_buf(static_cast<Transform*>(data)->inner, thread);
+  };
+  cms.run = [](void* data, size_t thread, const float* src, float* dst, size_t count) -> JXL_BOOL {
+    const auto& t = *static_cast<Transform*>(data);
+    if (!t.scale) return base.run(t.inner, thread, src, dst, count);
+    const auto nits = [](float v) { return lut[static_cast<size_t>(std::clamp(v, 0.f, 1.f) * 65535.f + .5f)]; };
+    for (size_t i = 0; i < count; ++i, src += 3, dst += 3) {
+      std::array<double, 3> rgb{nits(src[0]), nits(src[1]), nits(src[2])};
+      if (t.primaries == JXL_PRIMARIES_P3) rgb = apply_gamut_matrix(kP3ToRec2020, rgb[0], rgb[1], rgb[2]);
+      rgb = apply_gamut_matrix(kRec2020ToRec709, rgb[0], rgb[1], rgb[2]);
+      for (int c = 0; c < 3; ++c) dst[c] = static_cast<float>(rgb[c] * t.scale);
+    }
+    return JXL_TRUE;
+  };
+  cms.destroy = [](void* data) {
+    auto* t = static_cast<Transform*>(data);
+    base.destroy(t->inner);
+    delete t;
+  };
+  return cms;
+}
+
 std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOptions& options,
                                 const std::vector<uint16_t>& pixels) {
   auto encoder = JxlEncoderMake(nullptr);
@@ -85,6 +140,8 @@ std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOpt
   basic.num_color_channels = 3;
   basic.num_extra_channels = 0;
   basic.uses_original_profile = options.lossless || options.diagnostic_icc_only ? JXL_TRUE : JXL_FALSE;
+  if (!basic.uses_original_profile && options.output_transfer == "pq")
+    JxlEncoderSetCms(encoder.get(), pq16_encoder_cms());
   if (JxlEncoderSetBasicInfo(encoder.get(), &basic) != JXL_ENC_SUCCESS) throw std::runtime_error("cannot set JXL basic info");
 
   if (options.diagnostic_icc_only) {
@@ -213,9 +270,8 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
     const DecodedImage& metadata_source,
     const std::vector<uint16_t>& base,
     const ReadGain& read_gain,
-    double maximum_gain,
-    const ConversionOptions& options,
-    double minimum_gain = 0.0, double headroom = 0.0) {
+    double minimum_gain, double maximum_gain, double peak_nits,
+    const ConversionOptions& options) {
   const double offset = options.preserve_sdr_base ? 1.0 / 64 : 0.0;
   const uint32_t width = metadata_source.info.width;
   const uint32_t height = metadata_source.info.height;
@@ -272,13 +328,15 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
   append_be16(metadata, 0); append_be16(metadata, 0);
   metadata.push_back(static_cast<uint8_t>(0x40 | (channels == 3 ? 0x80 : 0)));
   // Skia expects an explicit denominator for every ISO 21496-1 rational.
-  const auto fraction = [&](double value) {
-    constexpr uint32_t denominator = 1000000u;
+  const auto fraction = [&](double value, uint32_t denominator = 1000000u) {
     append_be32(metadata, static_cast<uint32_t>(std::llround(value * denominator)));
     append_be32(metadata, denominator);
   };
   fraction(0.0);
-  fraction(options.preserve_sdr_base ? headroom : maximum_gain);
+  // Display headroom follows the HDR peak, even when the gain is negative.
+  // Keep the two headrooms distinct below SDR white so the map still applies.
+  const double headroom = std::log2(std::max(1.0, peak_nits / 203.0));
+  fraction(std::max(1.0 / 128, headroom), 1u << 20);
   for (uint32_t c = 0; c < channels; ++c) {
     fraction(minimum_gain);
     fraction(maximum_gain);
@@ -303,29 +361,35 @@ std::vector<uint8_t> encode_gainmap_jxl(const DecodedImage& decoded,
   const GainMapSource source(decoded, options.output_gamut);
   const auto curve = source.curve(pixel_count, options.reinhard_base);
   std::vector<uint16_t> base(pixel_count * 3u);
-  std::vector<double> local_minimum(default_worker_count());
+  struct Range {
+    double minimum_scale = 1.0, peak_nits = 0.0;
+  };
+  std::vector<Range> ranges(default_worker_count());
   const size_t gain_workers = parallel_indexed_blocks(
       pixel_count, [&](size_t worker, size_t begin, size_t end) {
-        double minimum = 1.0;
+        Range range;
         for (size_t p = begin; p < end; ++p) {
           const size_t idx = p * 3u;
           const auto rgb = source.rgb(idx);
           const double scale = curve.scale(rgb);
-          minimum = std::min(minimum, scale);
+          range.minimum_scale = std::min(range.minimum_scale, scale);
+          range.peak_nits = std::max({range.peak_nits, rgb[0], rgb[1], rgb[2]});
           write_gainmap_base(rgb, scale, base.data() + idx);
         }
-        local_minimum[worker] = minimum;
+        ranges[worker] = range;
       });
-  double minimum_scale = 1.0;
-  for (size_t worker = 0; worker < gain_workers; ++worker)
-    minimum_scale = std::min(minimum_scale, local_minimum[worker]);
-  const double maximum_gain = std::max(1.0, -std::log2(minimum_scale));
+  Range total;
+  for (size_t worker = 0; worker < gain_workers; ++worker) {
+    total.minimum_scale = std::min(total.minimum_scale, ranges[worker].minimum_scale);
+    total.peak_nits = std::max(total.peak_nits, ranges[worker].peak_nits);
+  }
+  const double maximum_gain = std::max(1.0, -std::log2(total.minimum_scale));
   // Undo the common RGB scale before base quantization, without a full gain buffer.
   const auto read_gain = [&](size_t idx) {
     const float gain = static_cast<float>(-std::log2(curve.scale(source.rgb(idx))));
     return std::array<float, 3>{gain, gain, gain};
   };
-  return pack_gainmap_jxl_bundle(decoded, base, read_gain, maximum_gain, options);
+  return pack_gainmap_jxl_bundle(decoded, base, read_gain, 0.0, maximum_gain, total.peak_nits, options);
 }
 
 std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_source,
@@ -367,10 +431,8 @@ std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_s
         for (size_t i = begin * 3; i < end * 3; ++i) {
           const double value = gain_at(i);
           range.maximum = std::max(range.maximum, value);
-          if (options.preserve_sdr_base) {
-            range.minimum = std::min(range.minimum, value);
-            range.peak = std::max(range.peak, hdr_pq16[i]);
-          }
+          range.peak = std::max(range.peak, hdr_pq16[i]);
+          if (options.preserve_sdr_base) range.minimum = std::min(range.minimum, value);
         }
         ranges[worker] = range;
       });
@@ -380,12 +442,11 @@ std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_s
     total.minimum = std::min(total.minimum, ranges[worker].minimum);
     total.peak = std::max(total.peak, ranges[worker].peak);
   }
-  // A near-black base can require a large gain even on a modest display.
-  const double headroom = std::log2(std::max(2.0, lut[total.peak] / 203.0));
   const auto read_gain = [&](size_t idx) {
     return std::array<float, 3>{float(gain_at(idx)), float(gain_at(idx + 1)), float(gain_at(idx + 2))};
   };
-  return pack_gainmap_jxl_bundle(metadata_source, base_srgb16, read_gain, total.maximum, options, total.minimum, headroom);
+  return pack_gainmap_jxl_bundle(metadata_source, base_srgb16, read_gain,
+                                 total.minimum, total.maximum, lut[total.peak], options);
 }
 
 Verification decode_jxl(const std::vector<uint8_t>& data, const std::vector<uint16_t>* expected) {

@@ -6,7 +6,9 @@ On Windows and Android, **Interpret Image** overrides the input primaries and tr
 
 OpenEXR Auto assumes linear values and uses `acesImageContainerFlag`, then a recognized `colorInteropID`, then `chromaticities`, falling back to Rec.709 primaries. In multipart files, the first part’s color ID takes precedence over the selected part’s ID. Inspector flags conflicting color signals. A positive, finite `whiteLuminance` sets the nits per unit, defaulting to 203.
 
-**Interpret Image** also includes DaVinci Wide Gamut Linear and three log presets — ACEScc (AP1), ACEScct (AP1) and DaVinci Intermediate (DaVinci Wide Gamut) — all decoding to 203 nits per linear unit. Below encoded black, ACEScct follows its linear segment, while ACEScc mirrors the curve to recover negative linear values from DaVinci Resolve exports.
+**Interpret Image** also includes DaVinci Wide Gamut Linear, ACEScc and ACEScct (AP1), DaVinci Intermediate and camera log presets. These use 203 nits per linear unit, placing 18% gray at 36.54 nits. Below encoded black, ACEScct follows its linear segment, while ACEScc mirrors the curve to recover negative linear values from DaVinci Resolve exports.
+
+Select the camera log preset manually for stills that retain the original log signal. HDR Bridge recovers scene-linear RGB without applying a viewing LUT or the BT.2100 PQ OOTF. ARRI LogC3 uses the EI 800 curve.
 
 ## Canonical working representation
 
@@ -40,6 +42,8 @@ y = min(1, x (a + x / W²) / (1 + a x))
 Reinhard uses the same equation with fixed `W = 10000 / 203` and `a = 1`. Each linear channel is divided by 203 and scaled by `y / x` before sRGB encoding. Black stays black. In Adaptive mode, when `P ≤ 203`, values up to SDR white pass through unchanged. Pixels above the curve's white point map their brightest channel to SDR white while preserving their RGB ratios. The gain map is computed against the HDR image, whose highlights remain available for reconstruction.
 
 Gain-map AVIF and HEIC encode each channel's full log-gain range without outlier clipping so isolated highlights retain their color, at the cost of coarser quantization at a given bit depth. Chroma subsampling, gain-map downscaling and lossy compression can still shift colors around bright edges.
+
+Gain-map AVIF, HEIC and JPEG XL set the display headroom for full reconstruction from the highest linear RGB channel in the final HDR image, including any frame. When that peak is at or below SDR white, they signal 1/128 stop above SDR white so a display with a small amount of HDR headroom can still apply the full gain.
 
 ## Photo Frame
 

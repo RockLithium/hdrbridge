@@ -2,6 +2,7 @@
 #include "hdrbridge_core.h"
 #include "codecs/exr.h"
 #include "color/gainmap_base.h"
+#include "color/pq.h"
 #include "canonical/input.h"
 #include <OpenEXR/ImfOutputFile.h>
 #include <OpenEXR/ImfFrameBuffer.h>
@@ -315,6 +316,23 @@ int main() {
     }
     exr_alpha_roundtrip(dir);
     precision_regression(dir / "precision.png");
+    {
+      const auto black = dir / "black.png";
+      write_png16(black, width, height, [](unsigned, unsigned, unsigned) { return 0u; });
+      hdrbridge::ConversionOptions o;
+      o.mode = "jxl-pq16";
+      o.lossless = false;
+      o.image_quality = .95f;
+      for (const char* gamut : {"rec2020", "p3"}) {
+        o.output_gamut = gamut;
+        const auto out = dir / ("black-" + o.output_gamut + ".jxl");
+        hdrbridge::convert(black, out, o);
+        const auto image = hdrbridge::detail::decode_input_uncached(out, {}, nullptr, {});
+        const auto peak = std::max_element(image.rgb.begin(), image.rgb.end());
+        require(peak != image.rgb.end() && hdrbridge::detail::inverse_pq(*peak / 65535.0) < 0.0001,
+                "lossy PQ JPEG XL lifted black above 0.0001 nit");
+      }
+    }
     const auto src = dir / "source.png";
     fixture(src);
     require(hdrbridge::inspect(src).asset_kind == "direct-hdr", "HDR classification");
@@ -418,6 +436,10 @@ int main() {
       const auto generated = dir / "generated.jxl";
       convert(original, generated, o);
       compare_preview(decode_preview(generated, width), decode_preview(kept, width), .002, "signed gain");
+      const auto retained_info = inspect(kept);
+      require(retained_info.gain_map_min[0] < 0 && retained_info.alternate_hdr_headroom == 1.0 / 128 &&
+              inspect(generated).alternate_hdr_headroom == retained_info.alternate_hdr_headroom,
+              "dimmed JPEG XL must apply the full gain even on a low-headroom display");
     }
     {
       using namespace hdrbridge;

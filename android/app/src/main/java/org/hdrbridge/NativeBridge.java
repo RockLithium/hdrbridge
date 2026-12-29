@@ -43,6 +43,10 @@ public final class NativeBridge {
     void onProgress(int percent, String message);
   }
   public static native String nativeVersion();
+  static native String[] inputPresets();
+  static native String[] inputGamuts();
+  static native String[] inputTransfers();
+  static native int[] inputPresetCodes();
   public static String inspect(String path) { return inspectWithColor(path, 0); }
   static native String inspectWithColor(String path, int decode);
   public static native String convert(

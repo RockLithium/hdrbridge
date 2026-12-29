@@ -1903,6 +1903,18 @@ void test_reconstruction_error() {
   require(result.passed && std::abs(result.reconstruction_max_abs_error - peak) < 1e-9 &&
           std::abs(result.reconstruction_rmse - peak / std::sqrt(double(source.rgb.size()))) < 1e-9,
           "full-raster RGB error for a single 10000-nit channel");
+
+  image.rec2020_pq_rgb = source.rgb;
+  const auto check_black = [&](const hdrbridge::detail::DecodedImage* reference, bool expect_note) {
+    const auto v = hdrbridge::detail::verify_rgb_gainmap(image, reference, 1, false);
+    const bool noted = std::find(v.checks.begin(), v.checks.end(),
+                                 hdrbridge::detail::kBlackReconstruction) != v.checks.end();
+    require(v.passed && noted == expect_note, "report black reconstruction only for a non-black reference");
+  };
+  check_black(&source, false);
+  check_black(nullptr, false);
+  source.rgb.back() = 1;
+  check_black(&source, true);
 }
 
 void test_bilinear_edge_clamping() {

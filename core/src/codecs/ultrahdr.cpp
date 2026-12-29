@@ -375,18 +375,17 @@ Verification decode_ultrahdr(const std::vector<uint8_t>& bytes,
         : "gain-map capacity does not match chosen target peak");
     if (!v.reconstruction_space.empty()) v.checks.push_back("linear Rec.2020 source reconstruction RMSE recorded");
   }
-  // Black is a valid image. Only reject a black reconstruction when the
-  // encoder was actually given non-black pixels.
   const bool dimensions_match = !expected ||
       (expected->info.width == v.width && expected->info.height == v.height);
-  const bool signal_ok = v.max_value > 0.0 || (v.max_value == 0.0 &&
-      (!expected || (!expected->rgb.empty() && std::all_of(expected->rgb.begin(), expected->rgb.end(),
-          [](uint16_t code) { return code == 0; }))));
-  v.checks.push_back(v.finite && signal_ok && dimensions_match
-      ? "finite HDR reconstruction consistent with source dimensions and signal"
-      : "invalid HDR reconstruction or unexpected loss of signal");
+  const bool valid_reconstruction = v.finite && v.max_value >= 0.0 && dimensions_match;
+  v.checks.push_back(valid_reconstruction
+      ? "finite HDR reconstruction with matching dimensions"
+      : "invalid HDR reconstruction or dimension mismatch");
+  if (valid_reconstruction && expected && v.min_value == 0.0 && v.max_value == 0.0 &&
+      !is_black_rgb(expected->rgb))
+    v.checks.push_back(kBlackReconstruction);
   v.passed = v.width > 0 && v.height > 0 && base_width == v.width && base_height == v.height &&
-             gain_width > 0 && gain_height > 0 && metadata && v.finite && dimensions_match && signal_ok;
+             gain_width > 0 && gain_height > 0 && metadata && valid_reconstruction;
   if (expected_stats && metadata) {
     const double expected_capacity = expected_stats->chosen_target_nits / 203.0;
     v.passed = v.passed && std::abs(metadata->hdr_capacity_max - expected_capacity) <=
