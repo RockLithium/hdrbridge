@@ -1,0 +1,298 @@
+--- a/include/avif/avif.h
++++ b/include/avif/avif.h
+@@ -1749,6 +1749,20 @@
+                                                avifTransferCharacteristics altTransferCharacteristics,
+                                                avifGainMap * gainMap,
+                                                avifDiagnostics * diag);
++
++// HDR Bridge extension. Dispatch must join all workers before returning.
++#define AVIF_GAIN_MAP_ROWS 1
++typedef void (*avifGainMapRows)(void * context, uint32_t begin, uint32_t end);
++typedef avifResult (*avifGainMapDispatch)(uint32_t width, uint32_t height, avifGainMapRows rows, void * context);
++AVIF_API avifResult avifRGBImageComputeGainMapRows(avifGainMapDispatch dispatch,
++                                               const avifRGBImage * baseRgbImage,
++                                               avifColorPrimaries baseColorPrimaries,
++                                               avifTransferCharacteristics baseTransferCharacteristics,
++                                               const avifRGBImage * altRgbImage,
++                                               avifColorPrimaries altColorPrimaries,
++                                               avifTransferCharacteristics altTransferCharacteristics,
++                                               avifGainMap * gainMap,
++                                               avifDiagnostics * diag);
+ // Convenience function. Same as above but takes avifImage images as input
+ // instead of avifRGBImage. Gain map computation is performed in RGB space so
+ // the images are converted to RGB first.
+--- a/src/gainmap.c
++++ b/src/gainmap.c
+@@ -375,7 +375,7 @@
+ avifResult avifFindMinMaxWithoutOutliers(const float * gainMapF, size_t numPixels, float * rangeMin, float * rangeMax)
+ {
+     const float bucketSize = 0.01f;        // Size of one bucket. Empirical value.
+-    const float maxOutliersRatio = 0.001f; // 0.1%
++    const float maxOutliersRatio = 0.0f; // Preserve sparse highlights across all three channels.
+     const int maxOutliersOnEachSide = (int)avifRoundf(numPixels * maxOutliersRatio / 2.0f);
+ 
+     float min = gainMapF[0];
+@@ -534,6 +534,111 @@
+     return AVIF_RESULT_OK;
+ }
+ 
++typedef struct avifRawGainJob {
++    uint32_t width;
++    const avifRGBImage * baseRgbImage;
++    const avifRGBImage * altRgbImage;
++    avifRGBColorSpaceInfo baseRGBInfo, altRGBInfo;
++    float (*baseGammaToLinear)(float);
++    float (*altGammaToLinear)(float);
++    avifBool colorSpacesDiffer, useBaseColorSpace, singleChannel;
++    double (*rgbConversionCoeffs)[3];
++    int numGainMapChannels;
++    float * yCoeffs, * baseOffset, * alternateOffset;
++    float ** gainMapF;
++    float (*peaks)[2];
++} avifRawGainJob;
++
++static void avifComputeRawRows(void * context, uint32_t begin, uint32_t end)
++{
++    const avifRawGainJob * job = context;
++    for (uint32_t j = begin; j < end; ++j) {
++        float baseMax = 1.0f, altMax = 1.0f;
++        for (uint32_t i = 0; i < job->width; ++i) {
++            float baseRGBA[4];
++            avifGetRGBAPixel(job->baseRgbImage, i, j, &job->baseRGBInfo, baseRGBA);
++            float altRGBA[4];
++            avifGetRGBAPixel(job->altRgbImage, i, j, &job->altRGBInfo, altRGBA);
++
++            // Convert to linear.
++            for (int c = 0; c < 3; ++c) {
++                baseRGBA[c] = job->baseGammaToLinear(baseRGBA[c]);
++                altRGBA[c] = job->altGammaToLinear(altRGBA[c]);
++            }
++
++            if (job->colorSpacesDiffer) {
++                if (job->useBaseColorSpace) {
++                    // convert altRGBA to baseRGBA's color space
++                    avifLinearRGBConvertColorSpace(altRGBA, job->rgbConversionCoeffs);
++                } else {
++                    // convert baseRGBA to altRGBA's color space
++                    avifLinearRGBConvertColorSpace(baseRGBA, job->rgbConversionCoeffs);
++                }
++            }
++
++            for (int c = 0; c < job->numGainMapChannels; ++c) {
++                float base = baseRGBA[c];
++                float alt = altRGBA[c];
++                if (job->singleChannel) {
++                    // Convert to grayscale.
++                    base = job->yCoeffs[0] * baseRGBA[0] + job->yCoeffs[1] * baseRGBA[1] + job->yCoeffs[2] * baseRGBA[2];
++                    alt = job->yCoeffs[0] * altRGBA[0] + job->yCoeffs[1] * altRGBA[1] + job->yCoeffs[2] * altRGBA[2];
++                }
++                if (base > baseMax) {
++                    baseMax = base;
++                }
++                if (alt > altMax) {
++                    altMax = alt;
++                }
++                const float ratio = (alt + job->alternateOffset[c]) / (base + job->baseOffset[c]);
++                const float ratioLog2 = log2f(AVIF_MAX(ratio, kEpsilon));
++                job->gainMapF[c][(size_t)j * job->width + i] = ratioLog2;
++            }
++        }
++        job->peaks[j][0] = baseMax;
++        job->peaks[j][1] = altMax;
++    }
++}
++
++typedef struct avifPackGainJob {
++    avifRGBImage * rgb;
++    avifRGBColorSpaceInfo info;
++    int channels;
++    float ** values;
++    float * minimum, * maximum;
++    float gamma[3];
++} avifPackGainJob;
++
++static void avifPackGainRows(void * context, uint32_t begin, uint32_t end)
++{
++    const avifPackGainJob * job = context;
++    const uint32_t width = job->rgb->width;
++    for (uint32_t j = begin; j < end; ++j) {
++        for (uint32_t i = 0; i < width; ++i) {
++            float rgba[4] = { 0, 0, 0, 1 };
++            for (int c = 0; c < job->channels; ++c) {
++                const float range = job->maximum[c] - job->minimum[c];
++                if (range > 0.0f) {
++                    const float value = job->values[c][(size_t)j * width + i];
++                    const float v = AVIF_CLAMP(value, job->minimum[c], job->maximum[c]);
++                    rgba[c] = avifNanSafeClamp(powf((v - job->minimum[c]) / range, job->gamma[c]));
++                }
++            }
++            if (job->channels == 1) {
++                rgba[1] = rgba[2] = rgba[0];
++            }
++            avifSetRGBAPixel(job->rgb, i, j, &job->info, rgba);
++        }
++    }
++}
++
++static avifResult avifSerialGainRows(uint32_t width, uint32_t height, avifGainMapRows rows, void * context)
++{
++    (void)width;
++    rows(context, 0, height);
++    return AVIF_RESULT_OK;
++}
++
+ avifResult avifRGBImageComputeGainMap(const avifRGBImage * baseRgbImage,
+                                       avifColorPrimaries baseColorPrimaries,
+                                       avifTransferCharacteristics baseTransferCharacteristics,
+@@ -542,6 +647,23 @@
+                                       avifTransferCharacteristics altTransferCharacteristics,
+                                       avifGainMap * gainMap,
+                                       avifDiagnostics * diag)
++{
++    return avifRGBImageComputeGainMapRows(avifSerialGainRows, baseRgbImage, baseColorPrimaries, baseTransferCharacteristics,
++                                          altRgbImage, altColorPrimaries, altTransferCharacteristics, gainMap, diag);
++}
++
++avifResult avifRGBImageComputeGainMapRows(avifGainMapDispatch dispatch,
++                                               const avifRGBImage * baseRgbImage,
++                                               avifColorPrimaries baseColorPrimaries,
++                                               avifTransferCharacteristics baseTransferCharacteristics,
++                                               const avifRGBImage * altRgbImage,
++                                               avifColorPrimaries altColorPrimaries,
++                                               avifTransferCharacteristics altTransferCharacteristics,
++                                               avifGainMap * gainMap,
++                                               avifDiagnostics * diag)
+ {
++    if (!dispatch) {
++        dispatch = avifSerialGainRows;
++    }
+     avifDiagnosticsClearError(diag);
+ 
+@@ -669,51 +791,26 @@
+         }
+     }
+ 
+-    // Compute raw gain map values.
+-    float baseMax = 1.0f;
+-    float altMax = 1.0f;
+-    for (uint32_t j = 0; j < height; ++j) {
+-        for (uint32_t i = 0; i < width; ++i) {
+-            float baseRGBA[4];
+-            avifGetRGBAPixel(baseRgbImage, i, j, &baseRGBInfo, baseRGBA);
+-            float altRGBA[4];
+-            avifGetRGBAPixel(altRgbImage, i, j, &altRGBInfo, altRGBA);
+-
+-            // Convert to linear.
+-            for (int c = 0; c < 3; ++c) {
+-                baseRGBA[c] = baseGammaToLinear(baseRGBA[c]);
+-                altRGBA[c] = altGammaToLinear(altRGBA[c]);
+-            }
+-
+-            if (colorSpacesDiffer) {
+-                if (gainMap->useBaseColorSpace) {
+-                    // convert altRGBA to baseRGBA's color space
+-                    avifLinearRGBConvertColorSpace(altRGBA, rgbConversionCoeffs);
+-                } else {
+-                    // convert baseRGBA to altRGBA's color space
+-                    avifLinearRGBConvertColorSpace(baseRGBA, rgbConversionCoeffs);
+-                }
+-            }
+-
+-            for (int c = 0; c < numGainMapChannels; ++c) {
+-                float base = baseRGBA[c];
+-                float alt = altRGBA[c];
+-                if (singleChannel) {
+-                    // Convert to grayscale.
+-                    base = yCoeffs[0] * baseRGBA[0] + yCoeffs[1] * baseRGBA[1] + yCoeffs[2] * baseRGBA[2];
+-                    alt = yCoeffs[0] * altRGBA[0] + yCoeffs[1] * altRGBA[1] + yCoeffs[2] * altRGBA[2];
+-                }
+-                if (base > baseMax) {
+-                    baseMax = base;
+-                }
+-                if (alt > altMax) {
+-                    altMax = alt;
+-                }
+-                const float ratio = (alt + alternateOffset[c]) / (base + baseOffset[c]);
+-                const float ratioLog2 = log2f(AVIF_MAX(ratio, kEpsilon));
+-                gainMapF[c][(size_t)j * width + i] = ratioLog2;
+-            }
+-        }
++    // The extrema must still describe the whole image.
++    float (*peaks)[2] = avifAlloc((size_t)height * sizeof(*peaks));
++    if (!peaks) {
++        res = AVIF_RESULT_OUT_OF_MEMORY;
++        goto cleanup;
++    }
++    avifRawGainJob raw = { width, baseRgbImage, altRgbImage, baseRGBInfo, altRGBInfo, baseGammaToLinear,
++                           altGammaToLinear, colorSpacesDiffer, gainMap->useBaseColorSpace, singleChannel,
++                           rgbConversionCoeffs, numGainMapChannels, yCoeffs, baseOffset, alternateOffset, gainMapF, peaks };
++    res = dispatch(width, height, avifComputeRawRows, &raw);
++    float baseMax = 1.0f, altMax = 1.0f;
++    if (res == AVIF_RESULT_OK) {
++        for (uint32_t j = 0; j < height; ++j) {
++            baseMax = AVIF_MAX(baseMax, peaks[j][0]);
++            altMax = AVIF_MAX(altMax, peaks[j][1]);
++        }
++    }
++    avifFree(peaks);
++    if (res != AVIF_RESULT_OK) {
++        goto cleanup;
+     }
+ 
+     // Populate the gain map metadata's headrooms.
+@@ -759,32 +856,6 @@
+         }
+     }
+ 
+-    // Scale the gain map values to map [min, max] range to [0, 1].
+-    for (int c = 0; c < numGainMapChannels; ++c) {
+-        const float range = AVIF_MAX(gainMapMaxLog2[c] - gainMapMinLog2[c], 0.0f);
+-
+-        if (range == 0.0f) {
+-            for (uint32_t j = 0; j < height; ++j) {
+-                for (uint32_t i = 0; i < width; ++i) {
+-                    // If the range is 0, the gain map values will be multiplied by zero when tonemapping so the values
+-                    // don't matter, but we still need to make sure that gainMapF is in [0,1].
+-                    gainMapF[c][(size_t)j * width + i] = 0.0f;
+-                }
+-            }
+-        } else {
+-            // Remap [min; max] range to [0; 1]
+-            const float gainMapGamma = avifUnsignedFractionToFloat(gainMap->gainMapGamma[c]);
+-            for (uint32_t j = 0; j < height; ++j) {
+-                for (uint32_t i = 0; i < width; ++i) {
+-                    float v = gainMapF[c][(size_t)j * width + i];
+-                    v = AVIF_CLAMP(v, gainMapMinLog2[c], gainMapMaxLog2[c]);
+-                    v = powf((v - gainMapMinLog2[c]) / range, gainMapGamma);
+-                    gainMapF[c][(size_t)j * width + i] = avifNanSafeClamp(v);
+-                }
+-            }
+-        }
+-    }
+-
+     // Convert the gain map to YUV.
+     const uint32_t requestedWidth = gainMapImage->width;
+     const uint32_t requestedHeight = gainMapImage->height;
+@@ -808,15 +879,13 @@
+         avifDiagnosticsPrintf(diag, "Unsupported RGB color space");
+         return AVIF_RESULT_NOT_IMPLEMENTED;
+     }
+-    for (uint32_t j = 0; j < height; ++j) {
+-        for (uint32_t i = 0; i < width; ++i) {
+-            const size_t offset = (size_t)j * width + i;
+-            const float r = gainMapF[0][offset];
+-            const float g = singleChannel ? r : gainMapF[1][offset];
+-            const float b = singleChannel ? r : gainMapF[2][offset];
+-            const float rgbaPixel[4] = { r, g, b, 1.0f };
+-            avifSetRGBAPixel(&gainMapRGB, i, j, &gainMapRGBInfo, rgbaPixel);
+-        }
++    avifPackGainJob pack = { &gainMapRGB, gainMapRGBInfo, numGainMapChannels, gainMapF, gainMapMinLog2, gainMapMaxLog2, { 0 } };
++    for (int c = 0; c < numGainMapChannels; ++c) {
++        pack.gamma[c] = avifUnsignedFractionToFloat(gainMap->gainMapGamma[c]);
++    }
++    res = dispatch(width, height, avifPackGainRows, &pack);
++    if (res != AVIF_RESULT_OK) {
++        goto cleanup;
+     }
+ 
+     res = avifImageRGBToYUV(gainMapImage, &gainMapRGB);

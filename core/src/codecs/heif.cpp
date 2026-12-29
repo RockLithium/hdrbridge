@@ -232,7 +232,7 @@ struct MetaPrimaryInfo {
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> dimg_refs;
   std::vector<PropEntry> props;  // 0-based (ISOBMFF ipma is 1-based)
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ipma;
-  std::vector<uint8_t> iloc_payload;  // raw iloc box payload
+  std::vector<uint8_t> iloc_payload;
 };
 
 static bool parse_meta_box(const std::vector<uint8_t>& bytes, MetaPrimaryInfo& out) {
@@ -606,16 +606,7 @@ static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const O
   heif_storage_size(opened.context.get(), opened.handle.get(), info.width, info.height);
   info.bit_depth = static_cast<uint32_t>(std::max(heif_image_handle_get_luma_bits_per_pixel(opened.handle.get()), 0));
 
-  heif_image_tiling tiling{};
-  tiling.version = 1;
-  const heif_error tile_error = heif_image_handle_get_image_tiling(opened.handle.get(), 1, &tiling);
-  if (tile_error.code == heif_error_Ok) {
-    info.grid_columns = tiling.num_columns;
-    info.grid_rows = tiling.num_rows;
-    info.tile_width = tiling.tile_width;
-    info.tile_height = tiling.tile_height;
-    info.is_grid = tiling.num_columns > 1 || tiling.num_rows > 1;
-  }
+  read_heif_tiling(opened.handle.get(), info);
 
   heif_color_profile_nclx* raw_nclx = nullptr;
   const heif_error color_error = heif_image_handle_get_nclx_color_profile(opened.handle.get(), &raw_nclx);
@@ -654,7 +645,6 @@ static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const O
   const heif_item_id primary_item_id = heif_image_handle_get_item_id(opened.handle.get());
   const VuiNclx vui = inspect_container_bits(opened.bytes, info, primary_item_id);
   info.has_alpha = heif_image_handle_has_alpha_channel(opened.handle.get()) != 0;
-  // Merge partial or absent container nclx with bitstream VUI before color resolution.
   if (vui.present) {
     if (!info.native_color_present) {
       info.native_color_present = (vui.primaries != 2 || vui.transfer != 2 || vui.matrix != 2);
@@ -681,7 +671,6 @@ static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const O
   info.format = info.container_brand == "avif" ? "AVIF" : "HEIF/HIF";
   resolve_color_signaling(info, false);
 #if defined(_WIN32) || defined(__ANDROID__)
-  // Extended HDR primaries from valid RGB/Gray ICC with PQ/HLG transfer.
   if (info.asset_kind != "direct-hdr" && !info.gain_map_present && !raw_profile.empty()) {
     std::array<double, 9> test_m{};
     std::array<double, 3> test_w{};
@@ -1317,9 +1306,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
         hdr_transfer(parsed_icc.transfer) &&
         (result.info.resolved_signaling_source == "ICC" ||
          result.info.resolved_signaling_source == "Conflict");
-    if (use_hdr_icc && convert_hdr_with_icc_to_rec2020_pq(result, raw_profile, 16)) {
-      // Converted via custom RGB ICC.
-    } else
+    if (!use_hdr_icc || !convert_hdr_with_icc_to_rec2020_pq(result, raw_profile, 16))
 #endif
     {
       convert_pq_to_rec2020_pq(result.rgb, result.info.primaries);

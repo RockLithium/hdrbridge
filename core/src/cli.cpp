@@ -23,13 +23,14 @@ struct UsageError : std::runtime_error {
 std::string output_mode(std::string_view name, bool extension = false) {
   if (name == "jpeg" || name == "jpg") return "ultrahdr";
   if (name == "png") return "png-pq16";
+  if (name == "heif" || name == "hif" || name == "heic") return "heif-pq10";
   if (name == "avif") return "avif-pq10";
   if (name == "jxl") return "jxl-pq16";
   if (name == "tiff" || name == "tif") return "tiff-pq16";
   if (name == "exr") return "exr";
   if (name == "jxr") return "jxr-scrgb-fp16";
   if (!extension) {
-    for (const auto mode : {"ultrahdr", "png-pq16", "avif-pq10", "jxl-pq16",
+    for (const auto mode : {"ultrahdr", "png-pq16", "avif-pq10", "heif-pq10", "jxl-pq16",
                             "tiff-pq16", "jxr-scrgb-fp16", "gainmap-extract"})
       if (name == mode) return mode;
   }
@@ -109,7 +110,7 @@ T option_value(const std::string& flag, T minimum, T maximum) {
 
 void set_quality(hdrbridge::ConversionOptions& options, int quality = 0,
                  int base_quality = -1, int gainmap_quality = -1) {
-  if (!quality) quality = options.mode == "jxl-pq16" ? 90 : 95;
+  if (!quality) quality = options.mode == "heif-pq10" ? 90 : 95;
   options.image_quality = quality / 100.0f;
   options.base_quality = base_quality < 0 ? quality : base_quality;
   options.gainmap_quality = gainmap_quality < 0 ? quality : gainmap_quality;
@@ -132,10 +133,10 @@ struct Flags {
 
 void check_representation(const std::string& mode, const std::string& representation, bool scale) {
   const bool jpeg = mode == "ultrahdr";
-  const bool flexible = mode == "avif-pq10" || mode == "jxl-pq16";
+  const bool flexible = mode == "avif-pq10" || mode == "heif-pq10" || mode == "jxl-pq16";
   if (jpeg && representation == "direct") throw UsageError("JPEG requires a gain map");
   if (!jpeg && !flexible && representation == "gainmap")
-    throw UsageError("Gain-map output requires JPEG, AVIF or JPEG XL");
+    throw UsageError("Gain-map output requires JPEG, AVIF, HEIF or JPEG XL");
   if (scale && (representation == "direct" || (!jpeg && !flexible)))
     throw UsageError("--gainmap-scale requires gain-map output");
 }
@@ -191,17 +192,32 @@ void validate_conversion(hdrbridge::ConversionOptions& o, const Flags& flags) {
       !(exr && (o.output_gamut == "aces" || o.output_gamut == "acescg" ||
                 o.output_gamut == "srgb" || o.output_gamut == "prophoto")))
     throw UsageError("Unsupported gamut for this format");
-  flags.require("--transfer", !map && !jxr && !exr, "requires direct PNG, AVIF, JPEG XL or TIFF");
+  flags.require("--transfer", !map && !jxr && !exr, "requires direct PNG, AVIF, HEIF, JPEG XL or TIFF");
   if (tiff && o.output_transfer == "hlg") throw UsageError("TIFF requires PQ");
   flags.require("--gamut", !jxr, "does not apply to scRGB JPEG XR");
   if (!flags.has("--gamut")) o.output_gamut = map ? "p3" : "rec2020";
 
   flags.require("--lossy", jxl || jxr, "requires JPEG XL or JPEG XR");
-  flags.require("--quality", jpeg || avif || ((jxl || jxr) && !o.lossless),
-                "requires JPEG, AVIF, lossy JPEG XL or lossy JPEG XR");
+  flags.require("--quality", jpeg || avif || o.mode == "heif-pq10" || ((jxl || jxr) && !o.lossless),
+                "requires JPEG, AVIF, HEIF, lossy JPEG XL or lossy JPEG XR");
   flags.require("--base-quality", jpeg, "requires Ultra HDR JPEG");
+  flags.require("--sdr-base", map || o.mode == "ultrahdr", "requires gain-map output");
+  flags.require("--preserve-sdr-base", map || o.mode == "ultrahdr", "requires gain-map output");
   flags.require("--gainmap-quality", map && (!jxl || !o.lossless), "requires a lossy gain map");
   flags.require("--avif-speed", avif, "requires AVIF");
+  const bool heif = o.mode == "heif-pq10";
+  flags.require("--heif-speed", heif, "requires HEIF");
+  flags.require("--heif-grid", heif, "requires HEIF");
+  if (flags.has("--heif-grid") && flags.has("--no-heif-grid"))
+    throw UsageError("Choose either --heif-grid or --no-heif-grid");
+  flags.require("--no-heif-grid", heif, "requires HEIF");
+  flags.require("--bit-depth", avif || heif, "requires AVIF or HEIF");
+  flags.require("--gainmap-bit-depth", (avif || heif) && map, "requires gain-map AVIF or HEIF");
+  flags.require("--chroma", avif || heif, "requires AVIF or HEIF");
+  if (flags.has("--chroma") && o.chroma != "420" && o.chroma != "422" && o.chroma != "444")
+    throw UsageError("--chroma expects 420, 422 or 444");
+  if (o.bit_depth % 2 || o.gainmap_bit_depth % 2 || (!map && o.bit_depth == 8))
+    throw UsageError("Direct HDR requires 10 or 12 bits, gain-map layers accept 8, 10 or 12");
   flags.require("--effort", jxl, "requires JPEG XL");
   flags.require("--png-compression", png, "requires PNG");
   flags.require("--no-icc", png, "requires PNG");
@@ -221,8 +237,9 @@ void usage() {
   hdrbridge verify <output> <format> [--representation=direct|gainmap]
       [--gainmap-scale=1|2|4] [--icc|--no-icc]
 
-Formats: jpeg (Ultra HDR), png, avif, jxl, tiff, jxr, exr.
+Formats: jpeg (Ultra HDR), png, avif, heif, jxl, tiff, jxr, exr.
 Convert infers the format from the output extension unless specified.
+HEIF defaults to direct 10-bit (.hif) or a 10-bit base and 10-bit ISO gain map (.heic).
 For extraction use --format=gainmap-extract [--gainmap-format=original|png|tiff|jpeg].
 Legacy --mode and mode names remain accepted.
 
@@ -237,7 +254,11 @@ Input options:
 Output options:
   --overwrite  --no-exif  --no-xmp
   --gamut=rec2020|p3  --transfer=pq|hlg  --representation=direct|gainmap
-  --quality=1..100  --lossy  --effort=1..10 (JPEG XL)  --avif-speed=0..9
+  --quality=1..100  --lossy  --effort=1..10 (JPEG XL)  --avif-speed=0..9  --heif-speed=0..9
+  AVIF/HEIF: --bit-depth=10|12 (also 8 for SDR base)  --gainmap-bit-depth=8|10|12 (default: base depth)  --chroma=420|422|444
+  HEIF: --heif-grid | --no-heif-grid  Tile layers over 4096 px or disable tiling.
+    Auto tiles 420/422 above 4096 px and all layers above the x265 single-image limit.
+  --sdr-base=adaptive|reinhard  --preserve-sdr-base
   --base-quality=0..100  --gainmap-quality=0..100  --gainmap-scale=1|2|4
   --single-channel-gainmap | --rgb-gainmap
   --no-icc  --png-icc-name=<description>  --png-compression=1..9
@@ -252,7 +273,7 @@ Output options:
   --luma-mode=identity|nits|mult selects explicitly when both targets are supplied.
   --luma-midtone=0.05..0.95  --luma-color-boost=0..1
 
-Verify checks scale for Ultra HDR or gain-map AVIF/JXL and ICC for PNG only.
+Verify checks scale for Ultra HDR or gain-map AVIF/HEIC/JXL and ICC for PNG only.
 JSON results go to stdout, progress and errors to stderr. See CLI.md for examples.
 )";
 }
@@ -381,6 +402,9 @@ int main(int argc, char** args) {
         }
         else if (flag == "--no-frame-camera") options.frame_camera = false;
         else if (flag == "--no-frame-parameters") options.frame_parameters = false;
+        else if (flag == "--sdr-base=adaptive" || flag == "--sdr-base=reinhard")
+          options.reinhard_base = flag == "--sdr-base=reinhard";
+        else if (flag == "--preserve-sdr-base") options.preserve_sdr_base = true;
         else if (flag == "--photo-frame") options.photo_frame = true;
         else if (flag.rfind("--frame-font=", 0) == 0) options.frame_font_path = flag.substr(13);
         else if (flag.rfind("--frame-caption1=", 0) == 0) options.frame_caption1 = flag.substr(17);
@@ -412,6 +436,12 @@ int main(int argc, char** args) {
         else if (flag.rfind("--representation=", 0) == 0) options.output_representation = flag.substr(17);
         else if (flag.rfind("--quality=", 0) == 0) quality = option_value(flag, 1, 100);
         else if (flag.rfind("--effort=", 0) == 0) options.effort = option_value(flag, 1, 10);
+        else if (flag.starts_with("--heif-speed=")) options.heif_speed = option_value(flag, 0, 9);
+        else if (flag == "--heif-grid") options.heif_grid = true;
+        else if (flag == "--no-heif-grid") options.heif_grid = false;
+        else if (flag.starts_with("--bit-depth=")) options.bit_depth = option_value(flag, 8, 12);
+        else if (flag.starts_with("--gainmap-bit-depth=")) options.gainmap_bit_depth = option_value(flag, 8, 12);
+        else if (flag.starts_with("--chroma=")) options.chroma = flag.substr(9);
         else if (flag.rfind("--avif-speed=", 0) == 0) options.avif_speed = option_value(flag, 0, 9);
         else if (flag.rfind("--base-quality=", 0) == 0) base_quality = option_value(flag, 0, 100);
         else if (flag.rfind("--gainmap-quality=", 0) == 0) gainmap_quality = option_value(flag, 0, 100);
@@ -435,6 +465,12 @@ int main(int argc, char** args) {
         else throw UsageError("unknown option: " + flag);
       }
       if (options.mode.empty()) options.mode = inferred_mode(args[3]);
+      if (options.mode == "heif-pq10" && !flags.has("--representation")) {
+        auto ext = std::filesystem::path(args[3]).extension().wstring();
+        for (auto& c : ext) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+        if (ext == L".heic") options.output_representation = "gainmap";
+      }
+      if (!flags.has("--gainmap-bit-depth")) options.gainmap_bit_depth = options.bit_depth;
       const bool explicit_bg=flags.keys.count("--frame-background")!=0;
       if(options.frame_style==2 && !explicit_bg) options.frame_background=1;
       if((options.frame_style==3 && explicit_bg) || (options.frame_style<2 && options.frame_background>2) ||

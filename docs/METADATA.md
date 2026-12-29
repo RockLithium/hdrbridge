@@ -31,12 +31,12 @@ Direct HDR classification does not require native CICP/NCLX. The resolver may ob
 | --------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | Ultra HDR JPEG              | normalized Exif, ordinary single-segment XMP, SDR-base ICC and ISO gain-map metadata | Extended XMP and source gain-map XMP are not copied                                  |
 | HDR PNG                     | normalized eXIf, XMP, cICP and (for PQ) target ICC                                | HLG outputs omit ICC; source color signaling is replaced by the selected output space   |
-| AVIF                        | normalized Exif/XMP items plus target NCLX                                        | conflicting source ICC/color signaling is not copied                                    |
+| AVIF / HEIF                 | normalized Exif/XMP items plus target NCLX (and ISO `tmap` metadata for gain maps) | conflicting source ICC/color signaling is not copied                                    |
 | JPEG XL                     | normalized EXIF/XMP boxes and native PQ/HLG structured color (direct) or SDR base color (gain-map) | direct output uses structured color without ICC                                         |
 | Direct HDR TIFF             | XMP, HDR-aware CICP ICC, Orientation 1 and Software tag                           | arbitrary source EXIF IFD cloning is not implemented                                    |
 | FP16 scRGB JPEG XR          | WIC pixel format and codec properties                                             | current WIC encoder does not clone Exif/XMP/ICC payloads                                |
 | OpenEXR | `chromaticities`, `whiteLuminance`, `colorInteropID` where defined, `acesImageContainerFlag` for uncompressed FP16 ACES, `adobe:xmp` XMP and `hdrbridgeExif` Exif | Exif is stored in a custom `hdrbridgeExif` attribute that other readers may ignore |
-| Photo Frame (standard outputs) | target color signaling (and recomputed gain-map metadata for JPEG/AVIF/JXL); captions from source EXIF with ordinary XMP fallback | source EXIF/XMP are not copied; EXIF/XMP controls are fixed off |
+| Photo Frame (standard outputs) | target color signaling (and recomputed gain-map metadata for JPEG/AVIF/HEIC/JXL); captions from source EXIF with ordinary XMP fallback | source EXIF/XMP are not copied; EXIF/XMP controls are fixed off |
 
 Apple, gain-map-container and Ultra HDR relationship metadata is input reconstruction data. It is removed after reconstruction when it would misdescribe a new direct-HDR output. Camera Exif is retained where the destination encoder supports it.
 

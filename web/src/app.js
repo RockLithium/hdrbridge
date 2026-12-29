@@ -112,7 +112,7 @@ const state = {
   copyExif: true,
   copyXmp: true,
   tiffCompression: "compressed",
-  encodingValues: { uhdr: 95, png: 4, jxl: 90, jxr: 95, avif: 95, tiff: 6 },
+  encodingValues: { uhdr: 95, png: 4, jxl: 95, jxr: 95, avif: 95, tiff: 6 },
   requestId: 0,
   pendingConversion: null,
   outputUrl: null,

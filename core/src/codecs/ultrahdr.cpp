@@ -3,6 +3,7 @@
 #include "codecs/uhdr_helpers.h"
 #include "metadata/exif_payload.h"
 #include "metadata/source_metadata.h"
+#include "color/gainmap_base.h"
 #include "color/gamut.h"
 #include "color/pq.h"
 #include "color/half_float.h"
@@ -16,7 +17,6 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <ultrahdr/ultrahdrcommon.h>
 
 #ifdef _WIN32
 #include "infrastructure/wic.h"
@@ -32,7 +32,7 @@ static uhdr_color_gamut_t uhdr_gamut_from_name(const std::string& name) {
 static void configure_uhdr_encoder(uhdr_codec_private_t* encoder,
                                    const DecodedImage& metadata_source,
                                    const ConversionOptions& options,
-                                   const HdrStats& stats) {
+                                   const HdrStats& stats, bool composed) {
   require_uhdr(uhdr_enc_set_quality(encoder, std::clamp(options.base_quality, 0, 100), UHDR_BASE_IMG), "set Ultra HDR base quality");
   require_uhdr(uhdr_enc_set_quality(encoder, std::clamp(options.gainmap_quality, 0, 100), UHDR_GAIN_MAP_IMG), "set Ultra HDR gain-map quality");
   require_uhdr(uhdr_enc_set_gainmap_scale_factor(encoder, std::clamp(options.gainmap_scale, 1, 128)), "set Ultra HDR gain-map scale");
@@ -40,7 +40,9 @@ static void configure_uhdr_encoder(uhdr_codec_private_t* encoder,
   require_uhdr(uhdr_enc_set_target_display_peak_brightness(
                    encoder, static_cast<float>(stats.chosen_target_nits)),
                "set faithful Ultra HDR target peak brightness");
-  require_uhdr(uhdr_enc_set_preset(encoder, UHDR_USAGE_BEST_QUALITY), "set Ultra HDR preset");
+  // Paired bases need two-pass estimation to cover negative log gains.
+  const auto preset = composed ? UHDR_USAGE_BEST_QUALITY : UHDR_USAGE_REALTIME;
+  require_uhdr(uhdr_enc_set_preset(encoder, preset), "set Ultra HDR preset");
   require_uhdr(uhdr_enc_set_output_format(encoder, UHDR_CODEC_JPG), "set Ultra HDR JPEG output");
   auto jpeg_exif = options.copy_exif
       ? jpeg_exif_from_heif(metadata_source.exif, metadata_source.info.width, metadata_source.info.height)
@@ -64,56 +66,6 @@ static std::vector<uint32_t> pack_pq16_to_rgba1010102(
     }
   });
   return packed;
-}
-
-std::vector<uint16_t> build_ultrahdr_sdr_base_srgb16(
-    const std::vector<uint16_t>& hdr_target_pq16,
-    uint32_t width, uint32_t height,
-    const std::string& hdr_gamut) {
-  if (!width || !height ||
-      static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / height) {
-    throw std::runtime_error("invalid HDR source for Ultra HDR SDR base generation");
-  }
-  const size_t pixel_count = static_cast<size_t>(width) * height;
-  if (pixel_count > std::numeric_limits<size_t>::max() / 3u ||
-      hdr_target_pq16.size() != pixel_count * 3u) {
-    throw std::runtime_error("invalid HDR source for Ultra HDR SDR base generation");
-  }
-  auto packed = pack_pq16_to_rgba1010102(hdr_target_pq16, width, height);
-  uhdr_raw_image_t hdr{};
-  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
-  hdr.cg = uhdr_gamut_from_name(hdr_gamut);
-  hdr.ct = UHDR_CT_PQ;
-  hdr.range = UHDR_CR_FULL_RANGE;
-  hdr.w = width;
-  hdr.h = height;
-  hdr.planes[UHDR_PLANE_PACKED] = packed.data();
-  hdr.stride[UHDR_PLANE_PACKED] = width;
-
-  std::vector<uint32_t> sdr_rgba8(pixel_count);
-  uhdr_raw_image_t sdr{};
-  sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
-  sdr.cg = UHDR_CG_UNSPECIFIED;
-  sdr.ct = UHDR_CT_UNSPECIFIED;
-  sdr.range = UHDR_CR_UNSPECIFIED;
-  sdr.w = width;
-  sdr.h = height;
-  sdr.planes[UHDR_PLANE_PACKED] = sdr_rgba8.data();
-  sdr.stride[UHDR_PLANE_PACKED] = width;
-
-  ultrahdr::UltraHdr helper;
-  require_uhdr(helper.toneMap(&hdr, &sdr), "tone map unframed Ultra HDR SDR base");
-
-  std::vector<uint16_t> out(pixel_count * 3u);
-  const auto* bytes = reinterpret_cast<const uint8_t*>(sdr_rgba8.data());
-  parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      out[i * 3u + 0u] = static_cast<uint16_t>(bytes[i * 4u + 0u]) * 257u;
-      out[i * 3u + 1u] = static_cast<uint16_t>(bytes[i * 4u + 1u]) * 257u;
-      out[i * 3u + 2u] = static_cast<uint16_t>(bytes[i * 4u + 2u]) * 257u;
-    }
-  });
-  return out;
 }
 
 // libultrahdr accepts EXIF but has no source XMP setter. Insert APP1 before
@@ -159,41 +111,16 @@ static std::vector<uint8_t> copy_uhdr_xmp(const uint8_t* data, size_t size,
 }
 
 std::vector<uint8_t> encode_ultrahdr(const DecodedImage& decoded, const ConversionOptions& options,
-                                     const HdrStats& stats) {
-  DecodedImage gamut_source = decoded;
-  if (options.output_gamut == "p3") {
-    gamut_source.rgb = convert_rec2020_pq_to_p3_pq(decoded);
-  } else if (options.output_gamut == "rec709") {
-    gamut_source.rgb = convert_rec2020_pq_to_rec709_pq(decoded);
-  }
-  auto packed = pq16_to_rgba1010102(gamut_source);
-  uhdr_raw_image_t hdr{};
-  hdr.fmt = UHDR_IMG_FMT_32bppRGBA1010102;
-  hdr.cg = uhdr_gamut_from_name(options.output_gamut);
-  hdr.ct = UHDR_CT_PQ;
-  hdr.range = UHDR_CR_FULL_RANGE;
-  hdr.w = decoded.info.width;
-  hdr.h = decoded.info.height;
-  hdr.planes[UHDR_PLANE_PACKED] = packed.data();
-  hdr.stride[UHDR_PLANE_PACKED] = decoded.info.width;
-
-  UhdrEncoderPtr encoder(uhdr_create_encoder());
-  if (!encoder) throw std::runtime_error("cannot create Ultra HDR encoder");
-  require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &hdr, UHDR_HDR_IMG), "set Ultra HDR PQ input");
-  configure_uhdr_encoder(encoder.get(), decoded, options, stats);
-  require_uhdr(uhdr_encode(encoder.get()), "encode Ultra HDR");
-  uhdr_compressed_image_t* output = uhdr_get_encoded_stream(encoder.get());
-  if (!output || !output->data || output->data_sz == 0) throw std::runtime_error("Ultra HDR encoder returned empty output");
-  const auto* first = static_cast<const uint8_t*>(output->data);
-  if (options.copy_xmp && !decoded.xmp.empty()) return copy_uhdr_xmp(first, output->data_sz, decoded.xmp);
-  return {first, first + output->data_sz};
+                                     const HdrStats& stats, std::vector<uint16_t> base) {
+  std::vector<uint16_t> converted;
+  if (options.output_gamut == "p3") converted = convert_rec2020_pq_to_p3_pq(decoded);
+  return encode_ultrahdr_with_base(decoded, std::move(converted), std::move(base), options, stats);
 }
 
 std::vector<uint8_t> encode_ultrahdr_with_base(
     const DecodedImage& hdr_canonical,
     std::vector<uint16_t> converted_hdr,
     std::vector<uint16_t> sdr_base_srgb16,
-    const std::string& sdr_gamut,
     const ConversionOptions& options,
     const HdrStats& stats) {
   const auto& hdr_target_pq16 = options.output_gamut == "rec2020" ? hdr_canonical.rgb : converted_hdr;
@@ -206,7 +133,7 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
   const size_t pixel_count = static_cast<size_t>(w) * h;
   if (pixel_count > std::numeric_limits<size_t>::max() / 3u ||
       hdr_target_pq16.size() != pixel_count * 3u ||
-      sdr_base_srgb16.size() != pixel_count * 3u) {
+      (!sdr_base_srgb16.empty() && sdr_base_srgb16.size() != pixel_count * 3u)) {
     throw std::runtime_error("invalid paired SDR/HDR buffers for Ultra HDR encoding");
   }
   UhdrEncoderPtr encoder(uhdr_create_encoder());
@@ -228,20 +155,34 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
   std::vector<uint32_t>().swap(packed);
 
   std::vector<uint32_t> sdr_rgba8(pixel_count);
-  auto* out_bytes = reinterpret_cast<uint8_t*>(sdr_rgba8.data());
-  parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) {
-      out_bytes[i * 4u + 0u] = static_cast<uint8_t>((sdr_base_srgb16[i * 3u + 0u] + 128u) / 257u);
-      out_bytes[i * 4u + 1u] = static_cast<uint8_t>((sdr_base_srgb16[i * 3u + 1u] + 128u) / 257u);
-      out_bytes[i * 4u + 2u] = static_cast<uint8_t>((sdr_base_srgb16[i * 3u + 2u] + 128u) / 257u);
-      out_bytes[i * 4u + 3u] = 255u;
-    }
-  });
-
-  std::vector<uint16_t>().swap(sdr_base_srgb16);
+  // Framed exports and retained bases supply SDR pixels. Otherwise write directly
+  // to the encoder's 8-bit buffer without allocating a full SDR16 image.
+  const auto pack_base = [&](size_t i, const uint16_t* rgb) {
+    auto* dst = reinterpret_cast<uint8_t*>(sdr_rgba8.data() + i);
+    for (size_t c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>((rgb[c] + 128u) / 257u);
+    dst[3] = 255;
+  };
+  const bool composed = !sdr_base_srgb16.empty();
+  if (!composed) {
+    const GainMapSource source(hdr_canonical, "p3");
+    const auto curve = source.curve(pixel_count, options.reinhard_base);
+    parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
+      for (size_t i = begin; i < end; ++i) {
+        const auto rgb = source.rgb(i * 3);
+        uint16_t base[3];
+        write_gainmap_base(rgb, curve.scale(rgb), base);
+        pack_base(i, base);
+      }
+    });
+  } else {
+    parallel_pixel_blocks(pixel_count, [&](size_t begin, size_t end) {
+      for (size_t i = begin; i < end; ++i) pack_base(i, sdr_base_srgb16.data() + i * 3);
+    });
+    std::vector<uint16_t>().swap(sdr_base_srgb16);
+  }
   uhdr_raw_image_t sdr{};
   sdr.fmt = UHDR_IMG_FMT_32bppRGBA8888;
-  sdr.cg = uhdr_gamut_from_name(sdr_gamut);
+  sdr.cg = UHDR_CG_DISPLAY_P3;
   sdr.ct = UHDR_CT_SRGB;
   sdr.range = UHDR_CR_FULL_RANGE;
   sdr.w = w;
@@ -251,11 +192,12 @@ std::vector<uint8_t> encode_ultrahdr_with_base(
 
   require_uhdr(uhdr_enc_set_raw_image(encoder.get(), &sdr, UHDR_SDR_IMG), "set Ultra HDR SDR base input");
   std::vector<uint32_t>().swap(sdr_rgba8);
-  configure_uhdr_encoder(encoder.get(), hdr_canonical, options, stats);
+  configure_uhdr_encoder(encoder.get(), hdr_canonical, options, stats, composed);
   require_uhdr(uhdr_encode(encoder.get()), "encode paired Ultra HDR");
   uhdr_compressed_image_t* output = uhdr_get_encoded_stream(encoder.get());
   if (!output || !output->data || output->data_sz == 0) throw std::runtime_error("Ultra HDR encoder returned empty output");
   const auto* first = static_cast<const uint8_t*>(output->data);
+  if (options.copy_xmp && !hdr_canonical.xmp.empty()) return copy_uhdr_xmp(first, output->data_sz, hdr_canonical.xmp);
   return {first, first + output->data_sz};
 }
 

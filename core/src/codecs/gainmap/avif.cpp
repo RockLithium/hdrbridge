@@ -4,6 +4,7 @@
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
 #include "image/orientation.h"
+#include "infrastructure/pixel_workers.h"
 #include "image/aperture.h"
 #include <avif/avif.h>
 #include <algorithm>
@@ -21,17 +22,17 @@ namespace {
 struct AvifDecoderDeleter {
   void operator()(avifDecoder* value) const { avifDecoderDestroy(value); }
 };
-struct AvifRgbDeleter {
-  void operator()(avifRGBImage* value) const {
-    if (value) {
-      avifRGBImageFreePixels(value);
-      delete value;
-    }
-  }
-};
-
 using AvifDecoderPtr = std::unique_ptr<avifDecoder, AvifDecoderDeleter>;
-using AvifRgbPtr = std::unique_ptr<avifRGBImage, AvifRgbDeleter>;
+
+struct RgbPixels : avifRGBImage {
+  explicit RgbPixels(const avifImage* image) : avifRGBImage{} {
+    avifRGBImageSetDefaults(this, image);
+    format = AVIF_RGB_FORMAT_RGB;
+  }
+  RgbPixels(const RgbPixels&) = delete;
+  RgbPixels& operator=(const RgbPixels&) = delete;
+  ~RgbPixels() { avifRGBImageFreePixels(this); }
+};
 
 void require_avif(avifResult result, const avifDiagnostics& diagnostics,
                   const char* operation) {
@@ -209,9 +210,23 @@ static double avif_base_linear(double value) {
       : std::pow((value + a) / (1.0 + a), 2.4);
 }
 
+// Full-width views preserve the horizontal chroma filter. Vertical chroma
+// interpolation and gain-map resizing need neighbouring rows.
+static bool independent_rows(const avifImage& base, const avifImage& map) {
+  return base.width == map.width && base.height == map.height &&
+         base.yuvFormat != AVIF_PIXEL_FORMAT_YUV420 && map.yuvFormat != AVIF_PIXEL_FORMAT_YUV420;
+}
+
+static avifImage row_view(const avifImage& image, uint32_t y, uint32_t height) {
+  const avifCropRect rect{0, y, image.width, height};
+  avifImage view{};
+  require_avif(avifImageSetViewRect(&view, &image, &rect), {}, "view AVIF rows");
+  return view;
+}
+
 std::optional<double> independent_formula_check(const avifImage* base_image,
                                  const avifGainMap* gain,
-                                 const avifRGBImage& official) {
+                                 const std::vector<uint16_t>& official) {
   if (!gain->image || gain->image->width != base_image->width ||
       gain->image->height != base_image->height ||
       base_image->colorPrimaries != AVIF_COLOR_PRIMARIES_SMPTE432 ||
@@ -220,26 +235,17 @@ std::optional<double> independent_formula_check(const avifImage* base_image,
     return std::nullopt;
   }
 
-  avifRGBImage base{};
-  avifRGBImageSetDefaults(&base, base_image);
-  base.format = AVIF_RGB_FORMAT_RGB;
-  if (avifRGBImageAllocatePixels(&base) != AVIF_RESULT_OK) throw std::bad_alloc();
-  struct FreeRgb { avifRGBImage* image; ~FreeRgb() { avifRGBImageFreePixels(image); } } free_base{&base};
-  avifResult result = avifImageYUVToRGB(base_image, &base);
-  if (result != AVIF_RESULT_OK) return std::nullopt;
-
-  avifRGBImage map{};
-  avifRGBImageSetDefaults(&map, gain->image);
-  map.format = AVIF_RGB_FORMAT_RGB;
-  if (avifRGBImageAllocatePixels(&map) != AVIF_RESULT_OK) throw std::bad_alloc();
-  FreeRgb free_map{&map};
-  result = avifImageYUVToRGB(gain->image, &map);
-  if (result != AVIF_RESULT_OK) return std::nullopt;
-
+  RgbPixels base(base_image), map(gain->image);
   const double base_headroom = fraction(gain->baseHdrHeadroom);
   const double alternate_headroom = fraction(gain->alternateHdrHeadroom);
   if (alternate_headroom == base_headroom || base.depth <= 8 || map.depth <= 8)
     return std::nullopt;
+  const bool sparse = independent_rows(*base_image, *gain->image);
+  if (sparse) base.height = map.height = 1;
+  if (avifRGBImageAllocatePixels(&base) != AVIF_RESULT_OK ||
+      avifRGBImageAllocatePixels(&map) != AVIF_RESULT_OK) throw std::bad_alloc();
+  if (!sparse && (avifImageYUVToRGB(base_image, &base) != AVIF_RESULT_OK ||
+                  avifImageYUVToRGB(gain->image, &map) != AVIF_RESULT_OK)) return std::nullopt;
   const double selected_headroom = std::max(base_headroom, alternate_headroom);
   const double f = std::clamp((selected_headroom - base_headroom) /
                               (alternate_headroom - base_headroom), 0.0, 1.0);
@@ -250,9 +256,16 @@ std::optional<double> independent_formula_check(const avifImage* base_image,
   const double map_max = static_cast<double>((1u << map.depth) - 1u);
   double maximum_error = 0.0;
   for (uint32_t y = 0; y < base_image->height; y += step_y) {
-    const auto* base_row = reinterpret_cast<const uint16_t*>(base.pixels + static_cast<size_t>(y) * base.rowBytes);
-    const auto* map_row = reinterpret_cast<const uint16_t*>(map.pixels + static_cast<size_t>(y) * map.rowBytes);
-    const auto* official_row = reinterpret_cast<const uint16_t*>(official.pixels + static_cast<size_t>(y) * official.rowBytes);
+    if (sparse) {
+      const auto b = row_view(*base_image, y, 1);
+      const auto m = row_view(*gain->image, y, 1);
+      if (avifImageYUVToRGB(&b, &base) != AVIF_RESULT_OK ||
+          avifImageYUVToRGB(&m, &map) != AVIF_RESULT_OK) return std::nullopt;
+    }
+    const size_t row = sparse ? 0 : y;
+    const auto* base_row = reinterpret_cast<const uint16_t*>(base.pixels + row * base.rowBytes);
+    const auto* map_row = reinterpret_cast<const uint16_t*>(map.pixels + row * map.rowBytes);
+    const auto* official_row = official.data() + size_t(y) * base_image->width * 3;
     for (uint32_t x = 0; x < base_image->width; x += step_x) {
       std::array<double, 3> p3_linear{};
       for (size_t channel = 0; channel < 3; ++channel) {
@@ -299,7 +312,7 @@ SourceInfo inspect_adobe_tmap_avif(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
-                                              std::atomic_bool* cancel) {
+                                              std::atomic_bool* cancel, bool base_only) {
   if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
   const auto decode_start = Clock::now();
   const auto bytes = read_file(path);
@@ -311,37 +324,56 @@ ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
   if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
 
   const auto reconstruction_start = Clock::now();
-  avifRGBImage* raw_rgb = new avifRGBImage{};
-  AvifRgbPtr rgb(raw_rgb);
-  avifRGBImageSetDefaults(rgb.get(), decoder->image);
-  rgb->format = AVIF_RGB_FORMAT_RGB;
-  rgb->depth = 16;
-  rgb->isFloat = AVIF_FALSE;
-  rgb->pixels = nullptr;
-  rgb->rowBytes = 0;
-  const float full_headroom = static_cast<float>(std::max(
+  const avifImage& image = *decoder->image;
+  const avifGainMap& gain = *image.gainMap;
+  const float full_headroom = base_only ? 0.0f : static_cast<float>(std::max(
       output.info.base_hdr_headroom, output.info.alternate_hdr_headroom));
-  avifContentLightLevelInformationBox clli{};
-  require_avif(avifImageApplyGainMap(
-                   decoder->image, decoder->image->gainMap, full_headroom,
-                   AVIF_COLOR_PRIMARIES_BT2020,
-                   AVIF_TRANSFER_CHARACTERISTICS_SMPTE2084,
-                   rgb.get(), &clli, &decoder->diag),
-               decoder->diag, "reconstruct full-capacity AVIF gain-map HDR");
-  output.max_cll = clli.maxCLL;
-  output.max_pall = clli.maxPALL;
-  if (auto error = independent_formula_check(decoder->image, decoder->image->gainMap, *rgb)) {
+  const size_t samples = checked_gainmap_samples(image.width, image.height, 3u);
+  // Views omit ICC metadata. Keep libavif's original profile checks for those inputs.
+  const bool striped = !image.icc.size && !gain.altICC.size && independent_rows(image, *gain.image) &&
+                       samples / 3 >= 524288;
+  auto apply = [&](const avifImage& base, const avifGainMap& map, uint32_t y,
+                   avifContentLightLevelInformationBox* clli) {
+    RgbPixels rgb(&base);
+    rgb.depth = 16;
+    rgb.isFloat = AVIF_FALSE;
+    avifDiagnostics diag{};
+    require_avif(avifImageApplyGainMap(&base, &map, full_headroom,
+                     AVIF_COLOR_PRIMARIES_BT2020, AVIF_TRANSFER_CHARACTERISTICS_SMPTE2084,
+                     &rgb, clli, &diag), diag, "reconstruct full-capacity AVIF gain-map HDR");
+    if (!striped) output.rec2020_pq_rgb.resize(samples);
+    for (uint32_t row = 0; row < base.height; ++row) {
+      std::memcpy(output.rec2020_pq_rgb.data() + size_t(y + row) * image.width * 3,
+                  rgb.pixels + size_t(row) * rgb.rowBytes, size_t(image.width) * 6);
+    }
+  };
+
+  if (striped) {
+    output.rec2020_pq_rgb.resize(samples);
+    // Bound libavif's temporary RGB rasters to about 256K pixels per worker.
+    const uint32_t rows = std::max(1u, 262144u / image.width);
+    hdrbridge::detail::parallel_row_blocks(image.height, image.width, [&](size_t begin, size_t end) {
+      for (size_t y = begin; y < end; y += rows) {
+        check_gainmap_cancel(cancel);
+        const auto height = static_cast<uint32_t>(std::min<size_t>(rows, end - y));
+        auto base = row_view(image, static_cast<uint32_t>(y), height);
+        auto map = row_view(*gain.image, static_cast<uint32_t>(y), height);
+        auto local = gain;
+        local.image = &map;
+        // Per-strip CLLI is not a whole-image measurement.
+        apply(base, local, static_cast<uint32_t>(y), nullptr);
+      }
+    });
+  } else {
+    avifContentLightLevelInformationBox clli{};
+    apply(image, gain, 0, &clli);
+    output.max_cll = clli.maxCLL;
+    output.max_pall = clli.maxPALL;
+  }
+
+  if (auto error = base_only ? std::nullopt : independent_formula_check(&image, &gain, output.rec2020_pq_rgb)) {
     output.independent_formula_max_error = *error;
     output.independent_formula_checked = true;
-  }
-  output.rec2020_pq_rgb.resize(
-      checked_gainmap_samples(decoder->image->width, decoder->image->height, 3u));
-  for (uint32_t y = 0; y < decoder->image->height; ++y) {
-    const auto* source = reinterpret_cast<const uint16_t*>(
-        rgb->pixels + static_cast<size_t>(y) * rgb->rowBytes);
-    std::copy_n(source, static_cast<size_t>(decoder->image->width) * 3u,
-                output.rec2020_pq_rgb.data() +
-                    static_cast<size_t>(y) * decoder->image->width * 3u);
   }
   output.reconstruction_ms = elapsed_ms(reconstruction_start);
 

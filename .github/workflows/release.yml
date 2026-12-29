@@ -61,6 +61,9 @@ jobs:
           cmake --build build --config Release --parallel
           ctest --test-dir build -C Release --output-on-failure
 
+      - name: Record Windows source dependencies
+        run: python scripts/release-sources.py collect vcpkg_installed/x64-windows build/_deps/libultrahdr-src windows-sources.json
+
       - name: Package portable application
         shell: pwsh
         run: |
@@ -139,6 +142,10 @@ jobs:
           @"
           $notes
 
+          ### License and source
+          The Windows and Android builds with x265 are distributed under [GPLv3](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/third_party/licenses/GPL-3.0.txt).
+          [Download the corresponding source](https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/HDRBridge-${{ github.ref_name }}-Source.zip), including native dependencies, patches and build instructions.
+
           ### SHA-256
           - HDRBridge-${{ github.ref_name }}-Windows-x64-Setup.exe: $setupHash
           - HDRBridge-${{ github.ref_name }}-Windows-x64.zip: $zipHash
@@ -153,6 +160,7 @@ jobs:
             dist/HDRBridge-${{ github.ref_name }}-Windows-x64.zip
             dist/SHA256SUMS.txt
             release-notes.md
+            windows-sources.json
 
   android-release:
     permissions:
@@ -166,6 +174,10 @@ jobs:
     needs: [windows-portable, android-release]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: windows-release
@@ -173,6 +185,11 @@ jobs:
         with:
           name: android-release
           path: android
+      - name: Verify and index the corresponding source
+        run: >-
+          python3 scripts/release-sources.py verify
+          android/dist/HDRBridge-${{ github.ref_name }}-Source.zip
+          windows-sources.json android/android-sources.json
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

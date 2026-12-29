@@ -808,7 +808,6 @@ HspHeifPackage build_hsp_heif_package(const std::vector<uint8_t>& bytes) {
     xmp_item = extract_valid_xmp(bytes, xmp_entry);
   }
 
-  // Assemble ISO/IEC 23008-12 HEIF container in memory.
   const std::string brand = sps.bit_depth_luma <= 8 ? "heic" : "heix";
   std::vector<uint8_t> ftyp_payload;
   ftyp_payload.insert(ftyp_payload.end(), brand.begin(), brand.end());

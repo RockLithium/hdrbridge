@@ -13,6 +13,4 @@ using UhdrDecoderPtr = std::unique_ptr<uhdr_codec_private_t, UhdrDecoderDeleter>
 
 void require_uhdr(const uhdr_error_info_t& error, const char* operation);
 
-std::vector<uint32_t> pq16_to_rgba1010102(const DecodedImage& decoded);
-
 }  // namespace hdrbridge::detail

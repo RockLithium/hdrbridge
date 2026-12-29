@@ -125,19 +125,11 @@ public class MainActivity extends Activity {
     if (state != null && state.containsKey("settingsFormat")) {
       showSettings(null);
       settingsDialog.restore(state);
-      settingsDialog.resolution.setSelection(state.getInt("settingsResolution"));
-      settingsDialog.format.setSelection(state.getInt("settingsFormat"));
-      settingsDialog.appearance.setSelection(state.getInt("settingsAppearance", appearance));
     }
   }
   @Override protected void onSaveInstanceState(Bundle state) {
     if (settingsDialog != null && settingsDialog.isShowing()) {
-      state.putLong("settingsFrame",settingsDialog.frame.pack());
-      state.putInt("settingsPage",settingsDialog.page);
-      state.putInt("settingsResolution", settingsDialog.resolution.getSelectedItemPosition());
-      state.putInt("settingsFormat", settingsDialog.format.getSelectedItemPosition());
-      state.putString("settingsLanguage", UiStrings.language(this));
-      state.putInt("settingsAppearance", settingsDialog.appearance.getSelectedItemPosition());
+      settingsDialog.saveDraft(state);
     }
     state.putInt("pendingStart", pendingStart);
     state.putBoolean("tasksSelected", tasksSelected);
@@ -563,11 +555,10 @@ public class MainActivity extends Activity {
         .setPositiveButton(t("Reset"), (dialog, which) -> resetOutputSettings()).show();
   }
   void resetOutputSettings() {
-    int format = current.format;
     android.content.SharedPreferences.Editor edit = prefs.edit();
     for (int i = 0; i < Options.LABELS.length; i++) edit.remove("options_" + i);
     edit.remove("format").remove("useSuffixGlobal").apply();
-    current = Options.defaults(format);
+    current = Options.defaults(0);
     saveCurrent();
     renderInline();
     updateLookSummaries();
@@ -594,7 +585,7 @@ public class MainActivity extends Activity {
     control.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
       public void onNothingSelected(AdapterView<?> p) {}
       public void onItemSelected(AdapterView<?> p, View v, int n, long id) {
-        if (n != index) {
+        if (n != index && container.isAttachedToWindow()) {
           onChange.accept(n);
           saveCurrent();
           renderInline();
@@ -616,8 +607,8 @@ public class MainActivity extends Activity {
       current.carryCustomSuffixFrom(previous);
     });
     int f = current.format;
-    boolean gamut = f == 0 || f == 1 || f == 2 || f == 3 || f == 5;
-    boolean transfer = f == 1 || f == 3 || f == 5;
+    boolean gamut = f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == Options.HEIF;
+    boolean transfer = f == 1 || f == 3 || f == 5 || f == Options.HEIF;
     if (f == Options.EXR) {
       inlineChoice(optionsPanel, false, "Color gamut", Options.EXR_LABELS,
           Math.max(0, Arrays.asList(Options.EXR_CODES).indexOf(current.gamut)), "output_gamut",
@@ -652,6 +643,11 @@ public class MainActivity extends Activity {
               current.compressed ? 0 : 1, "output_compression", n -> current.compressed = n == 0);
         }
       }
+    }
+    if (current.hasEncoding()) {
+      LinearLayout pair = row(optionsPanel);
+      inlineChoice(pair, true, "Bit depth", current.depths(), current.depthIndex(), "output_depth", current::setDepth);
+      inlineChoice(pair, true, "Chroma sampling", Options.CHROMA, current.chromaIndex(), "output_chroma", current::setChroma);
     }
     if (current.gainmap()) {
       if (f == 0) {
@@ -920,7 +916,7 @@ public class MainActivity extends Activity {
               }
               showPage(true);
             } else {
-              toast("Choose an output folder first");
+              toast("Select an output folder first");
             }
           }
         } catch (Exception e) {
@@ -1572,7 +1568,7 @@ public class MainActivity extends Activity {
     final HashMap<Integer, Options> drafts = new HashMap<>();
     LinearLayout panel;
     Spinner formatControl, transferControl, gamutControl, scaleControl,
-        channelsControl, extractControl, compressionControl;
+        channelsControl, extractControl, compressionControl, depthControl, chromaControl;
     EditText qualityControl, suffixControl;
     SeekBar qualitySlider;
     CheckBox losslessControl, exifControl, xmpControl, frameControl, suffixCheck;
@@ -1662,13 +1658,16 @@ public class MainActivity extends Activity {
       dialog.show();
     }
     Spinner spinner(String label, String[] choices, int index) {
+      return spinner(panel, label, choices, index);
+    }
+    Spinner spinner(LinearLayout parent, String label, String[] choices, int index) {
       TextView l = new TextView(MainActivity.this);
       text(l, label);
       l.setTextSize(13);
       l.setPadding(0, dp(8), 0, dp(2));
-      panel.addView(l);
+      parent.addView(l);
       Spinner s = new ChoiceSpinner(MainActivity.this, choices, index);
-      panel.addView(s);
+      parent.addView(s, -1, -2);
       return s;
     }
     CheckBox check(String label, boolean b) {
@@ -1696,21 +1695,32 @@ public class MainActivity extends Activity {
       rebuilding = true;
       panel.removeAllViews();
       transferControl = gamutControl = scaleControl = channelsControl =
-          extractControl = compressionControl = null;
+          extractControl = compressionControl = depthControl = chromaControl = null;
       qualityControl = suffixControl = null;
       qualitySlider = null;
       losslessControl = exifControl = xmpControl = frameControl = suffixCheck = null;
       int f = value.format;
       boolean gm = value.gainmap();
-      if (f == 1 || f == 3 || f == 5) {
-        String[] choices = (f == 3 || f == 5) ? new String[] {"PQ / ST2084", "HLG", "Gain Map"}
+      boolean hasTransfer = f == 1 || f == 3 || f == 5 || f == Options.HEIF;
+      LinearLayout colorRow = hasTransfer ? row(panel) : panel;
+      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == Options.HEIF) {
+        boolean jpegOnlyGamut = f == 0;
+        String[] labels = jpegOnlyGamut ? new String[] {"Display P3"}
+            : gm ? GAIN_MAP_GAMUT_LABELS : DIRECT_GAMUT_LABELS;
+        String[] codes = jpegOnlyGamut ? new String[] {"p3"}
+            : gm ? GAIN_MAP_GAMUT_CODES : DIRECT_GAMUT_CODES;
+        gamutControl = spinner(hasTransfer ? UiStyle.choiceCell(colorRow) : panel, "Gamut", labels,
+            Math.max(0, Arrays.asList(codes).indexOf(value.gamut)));
+      }
+      if (hasTransfer) {
+        String[] choices = (f == 3 || f == 5 || f == Options.HEIF) ? new String[] {"PQ / ST2084", "HLG", "Gain Map"}
                                               : new String[] {"PQ / ST2084", "HLG"};
-        transferControl = spinner("Transfer / representation", choices, value.transfer);
+        transferControl = spinner(UiStyle.choiceCell(colorRow), "HDR representation", choices, value.transfer);
         transferControl.setOnItemSelectedListener(
             new android.widget.AdapterView.OnItemSelectedListener() {
               public void onNothingSelected(android.widget.AdapterView<?> p) {}
               public void onItemSelected(android.widget.AdapterView<?> p, View v, int n, long id) {
-                if (rebuilding || n == value.transfer)
+                if (p != transferControl || rebuilding || n == value.transfer)
                   return;
                 try {
                   int previousTransfer = value.transfer;
@@ -1725,14 +1735,19 @@ public class MainActivity extends Activity {
               }
             });
       }
-      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5) {
-        boolean jpegOnlyGamut = f == 0;
-        String[] labels = jpegOnlyGamut ? new String[] {"Display P3"}
-            : gm ? GAIN_MAP_GAMUT_LABELS : DIRECT_GAMUT_LABELS;
-        String[] codes = jpegOnlyGamut ? new String[] {"p3"}
-            : gm ? GAIN_MAP_GAMUT_CODES : DIRECT_GAMUT_CODES;
-        gamutControl = spinner("Gamut", labels,
-            Math.max(0, Arrays.asList(codes).indexOf(value.gamut)));
+      if (value.hasEncoding()) {
+        LinearLayout encodingRow = row(panel);
+        depthControl = spinner(UiStyle.choiceCell(encodingRow), "Bit depth", value.depths(), value.depthIndex());
+        chromaControl = spinner(UiStyle.choiceCell(encodingRow), "Chroma sampling", Options.CHROMA, value.chromaIndex());
+        depthControl.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          public void onNothingSelected(AdapterView<?> p) {}
+          public void onItemSelected(AdapterView<?> p, View v, int n, long id) {
+            if (p != depthControl || rebuilding || n == value.depthIndex()) return;
+            value.suffix = suffixControl.getText().toString();
+            value.setDepth(n);
+            suffixControl.setText(value.suffix);
+          }
+        });
       }
       if (gm) {
         scaleControl = spinner("Gain map resolution", new String[] {"Quarter", "Half", "Full"},
@@ -1742,11 +1757,6 @@ public class MainActivity extends Activity {
         if (f == 0)
           channelsControl =
               spinner("Gain map channels", new String[] {"Mono", "RGB"}, value.channels);
-        else {
-          TextView t = new TextView(MainActivity.this);
-          text(t, "Gain map channels: RGB");
-          panel.addView(t);
-        }
       }
       if (f == Options.EXR) {
         gamutControl = spinner("Gamut", Options.EXR_LABELS,
@@ -1861,6 +1871,10 @@ public class MainActivity extends Activity {
         String[] codes = jpegOnlyGamut ? new String[] {"p3"}
             : value.gainmap() ? GAIN_MAP_GAMUT_CODES : DIRECT_GAMUT_CODES;
         next.setGamut((f == Options.EXR ? Options.EXR_CODES : codes)[gamutControl.getSelectedItemPosition()]);
+      }
+      if (depthControl != null) {
+        next.setDepth(depthControl.getSelectedItemPosition());
+        next.setChroma(chromaControl.getSelectedItemPosition());
       }
       if (transferControl != null)
         next.transfer = transferControl.getSelectedItemPosition();

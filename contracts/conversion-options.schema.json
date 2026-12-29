@@ -5,8 +5,8 @@
   "type": "object",
   "required": ["format", "mode"],
   "properties": {
-    "format": { "enum": ["ultrahdr-jpeg", "png", "avif", "jxl", "tiff", "jxr", "exr", "gainmap-extract"] },
-    "mode": { "enum": ["ultrahdr", "png-pq16", "avif-pq10", "jxl-pq16", "tiff-pq16", "jxr-scrgb-fp16", "exr", "gainmap-extract"] },
+    "format": { "enum": ["ultrahdr-jpeg", "png", "avif", "heif", "jxl", "tiff", "jxr", "exr", "gainmap-extract"] },
+    "mode": { "enum": ["ultrahdr", "png-pq16", "avif-pq10", "heif-pq10", "jxl-pq16", "tiff-pq16", "jxr-scrgb-fp16", "exr", "gainmap-extract"] },
     "overwrite": { "type": "boolean", "default": false }
   },
   "if": { "properties": { "format": { "const": "gainmap-extract" } } },
@@ -94,7 +94,17 @@
           "avifSpeed": { "type": "integer", "minimum": 0, "maximum": 9, "default": 6 },
           "imageQuality": { "$ref": "#/$defs/quality" }
         },
-        "$ref": "#/$defs/selectableRepresentation"
+        "$ref": "#/$defs/heifRepresentation"
+      },
+      {
+        "properties": {
+          "format": { "const": "heif" },
+          "mode": { "const": "heif-pq10" },
+          "heifSpeed": { "type": "integer", "minimum": 0, "maximum": 9, "default": 5 },
+          "heifGrid": { "type": "boolean", "description": "True tiles each HEIF layer with either dimension above 4096 pixels. False disables tiling and fails above the x265 single-image limit. If omitted, 420 and 422 use the 4096-pixel threshold and 444 tiles only above 142606336 pixels after padding." },
+          "imageQuality": { "$ref": "#/$defs/quality" }
+        },
+        "$ref": "#/$defs/heifRepresentation"
       },
       {
         "properties": {
@@ -162,9 +172,26 @@
       "properties": {
         "outputRepresentation": { "const": "gainmap", "default": "gainmap" },
         "outputGamut": { "enum": ["rec2020", "p3"], "default": "p3" },
+        "sdrBase": { "enum": ["adaptive", "reinhard"], "default": "adaptive" },
+        "preserveSdrBase": { "type": "boolean", "default": false },
         "gainMapScale": { "enum": [1, 2, 4], "default": 1 },
         "gainMapQuality": { "$ref": "#/$defs/jpegQuality" }
       }
+    },
+    "heifRepresentation": {
+      "$ref": "#/$defs/selectableRepresentation",
+      "properties": { "chroma": { "enum": ["420", "422", "444"] } },
+      "if": {
+        "required": ["outputRepresentation"],
+        "properties": { "outputRepresentation": { "const": "gainmap" } }
+      },
+      "then": {
+        "properties": {
+          "bitDepth": { "enum": [8, 10, 12], "default": 10 },
+          "gainMapBitDepth": { "enum": [8, 10, 12], "description": "Defaults to the SDR base bit depth." }
+        }
+      },
+      "else": { "properties": { "bitDepth": { "enum": [10, 12], "default": 10 } } }
     },
     "selectableRepresentation": {
       "if": {

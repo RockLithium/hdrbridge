@@ -1,0 +1,28 @@
+--- a/libheif/plugins/decoder_libde265.cc
++++ b/libheif/plugins/decoder_libde265.cc
+@@ -357,12 +357,22 @@
+     printf("put nal with size %d %x\n", nal_size, *(cdata+ptr));
+ #endif
+ 
+-    de265_push_NAL(decoder->ctx, cdata + ptr, nal_size, 0, (void*)user_data);
++    // The packet length has already been checked against the input buffer.
++    constexpr uint32_t max_packet = 256u * 1024 * 1024;
++    if (nal_size > max_packet) {
++      return {heif_error_Decoder_plugin_error, heif_suberror_Security_limit_exceeded, "HEVC NAL exceeds 256 MiB"};
++    }
++    auto* limits = de265_get_security_limits(decoder->ctx);
++    if (limits->max_NAL_size_bytes && nal_size > limits->max_NAL_size_bytes) {
++      limits->max_NAL_size_bytes = nal_size;
++    }
++    const auto status = de265_push_NAL(decoder->ctx, cdata + ptr, nal_size, 0, (void*)user_data);
++    if (status != DE265_OK) {
++      return {heif_error_Decoder_plugin_error, heif_suberror_Unspecified, de265_get_error_text(status)};
++    }
+     ptr += nal_size;
+   }
+ 
+-  // TODO(farindk): Set "err" if data could not be pushed
+-  //de265_push_data(decoder->ctx, data, size, 0, nullptr);
+ 
+   return {heif_error_Ok, heif_suberror_Unspecified, kSuccess};
+ }

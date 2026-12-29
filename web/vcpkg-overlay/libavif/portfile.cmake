@@ -8,6 +8,7 @@ vcpkg_from_github(
         dependencies.diff
         disable-source-utf8.patch
         wasm-decoder-thread-budget.patch
+        "${CMAKE_CURRENT_LIST_DIR}/../../../ports-overlay/libavif/gainmap-rows.patch"
 )
 file(REMOVE_RECURSE "${SOURCE_PATH}/third_party")
 

@@ -7,10 +7,37 @@ import org.junit.Test;
 
 public class OptionsTest {
   @Test
+  public void heifRepresentationControlsExtensionAndSurvivesTaskEditing() throws Exception {
+    Options o = Options.defaults(Options.HEIF);
+    assertEquals(90, o.quality);
+    assertEquals("photo_direct-pq10.hif", o.filename("photo.png"));
+    o.setDepth(1);
+    o.setChroma(1);
+    assertEquals("photo_direct-pq12.hif", o.filename("photo.png"));
+    o.applyTransfer(2);
+    assertEquals(10, o.depth());
+    assertEquals("420", o.json().getString("chroma"));
+    o.setDepth(0);
+    Options saved = Options.from(o.save());
+    assertEquals("heif-pq10", saved.json().getString("mode"));
+    assertEquals("gainmap", saved.json().getString("output_representation"));
+    assertEquals("photo_gainmap.heic", saved.filename("photo.png"));
+    saved.applyTransfer(1);
+    assertEquals("photo_direct-hlg12.hif", saved.filename("photo.png"));
+    assertEquals("422", saved.json().getString("chroma"));
+    saved.suffix = "_custom";
+    saved.applyTransfer(2);
+    assertEquals(8, saved.json().getInt("bit_depth"));
+    assertEquals(8, saved.json().getInt("gainmap_bit_depth"));
+    saved.setDepth(2);
+    assertEquals("_custom", saved.suffix);
+  }
+
+  @Test
   public void defaultsMapToExpectedNativeFormatsAndQualities() throws Exception {
     String[] modes = {"ultrahdr", "png-pq16", "tiff-pq16", "jxl-pq16", "jxr-scrgb-fp16",
         "avif-pq10", "gainmap-extract"};
-    int[] qualities = {95, 4, 6, 90, 100, 95, 95};
+    int[] qualities = {95, 4, 6, 95, 100, 95, 95};
     for (int i = 0; i < modes.length; i++) {
       Options option = Options.defaults(i);
       JSONObject nativeOptions = option.json();

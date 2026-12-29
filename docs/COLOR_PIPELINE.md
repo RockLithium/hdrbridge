@@ -22,11 +22,28 @@ PQ output encodes absolute luminance with ST 2084. HLG output applies the invers
 
 Gain-map inputs reconstruct HDR from an SDR base, gain map, item relationship and family-specific metadata. ISO Ultra HDR / Adobe `hdrgm` XMP JPEG, Apple auxiliary/MPF, ISO `tmap` HEIF/HEIC, OPPO trailing-`jxrs` HEIC, gain-map AVIF `tmap`, gain-map JPEG XL (`jhgm`) and gain-map TIFF SubIFD remain separate input paths. Mono and RGB input maps are decoded according to their actual raster channel layout. The SDR base is linearized using its signaled gamut and transfer curves before gain application, applying the alternate `tmap` gamut and Adaptive HDR ICC reference white when specified. JPEG XL supports sRGB, BT.709, linear and valid custom gamma base transfer functions, and TIFF reads the base RGB transfer curves and primaries from ICC. Reconstructed gain-map inputs write directly to the active working format, except gain-map JPEG starts from the decoder's linear FP16 output and gain-map AVIF passes through PQ16 even in Linear FP32 mode. Gain-map encoders receive a bounded Rec.2020/PQ16 image after luminance and color adjustments.
 
-Ultra HDR decodes that PQ16 image to linear light to derive an SDR base and ISO gain map. It uses a content-dependent peak with sparse-highlight protection instead of the 10000-nit PQ code-space ceiling. It supports mono or true per-channel RGB maps and defaults to a full-resolution RGB map. Gain-map AVIF and JPEG XL instead use a true per-channel RGB map only and default to full resolution; Display P3 and Rec.2020 SDR base gamuts are available, with Display P3 as the default. These are reconstructed HDR representations, not PQ/HLG metadata aliases.
+Ultra HDR JPEG uses a Display P3 SDR base and a content-dependent HDR capacity with sparse-highlight protection. It supports mono and RGB gain maps. Gain-map AVIF, HEIC and JPEG XL support Display P3 (default) and Rec.2020 SDR bases with RGB gain maps. All four formats default to full-resolution RGB gain maps.
+
+All four formats generate the SDR base from the adjusted photo before adding a frame unless **Preserve SDR base** is enabled and an SDR base is available. On Windows and Android, **Settings → Processing → SDR base** selects **Adaptive** (default) or **Reinhard** for generated bases, and each batch uses the settings in effect when it starts. Web uses Adaptive.
+
+**Preserve SDR base** (off by default) keeps the original SDR appearance before luminance and color adjustments for SDR inputs and gain-map inputs with an SDR base, converting the base to the output gamut and re-encoding it; other inputs still use the selected curve, and the HDR target and preview are unchanged. Dimming can require negative log gains, and lossy coding, reduced map resolution, monochrome maps or displays applying only part of the gain can introduce larger color or tone differences.
+
+In the base gamut, let `M = max(R, G, B)` in linear nits. For Adaptive, the peak `P` is the 99.95th percentile of `αM`, measured in 0.25-nit bins, with `α = 1` for opaque pixels. A modified extended Reinhard tone-mapping curve uses 203 nits as SDR white and an empirical coefficient of 1.6.
+
+```text
+x = M / 203
+W = max(1, P / 203)
+a = 1 - 1.6 (W - 1) / W²
+y = min(1, x (a + x / W²) / (1 + a x))
+```
+
+Reinhard uses the same equation with fixed `W = 10000 / 203` and `a = 1`. Each linear channel is divided by 203 and scaled by `y / x` before sRGB encoding. Black stays black. In Adaptive mode, when `P ≤ 203`, values up to SDR white pass through unchanged. Pixels above the curve's white point map their brightest channel to SDR white while preserving their RGB ratios. The gain map is computed against the HDR image, whose highlights remain available for reconstruction.
+
+Gain-map AVIF and HEIC encode each channel's full log-gain range without outlier clipping so isolated highlights retain their color, at the cost of coarser quantization at a given bit depth. Chroma subsampling, gain-map downscaling and lossy compression can still shift colors around bright edges.
 
 ## Photo Frame
 
-Direct outputs compose the frame on the canonical HDR raster, blending source alpha over the frame background. Gain-map outputs — Ultra HDR JPEG and gain-map AVIF or JPEG XL — frame the unframed SDR/HDR pair with shared geometry and recompute the gain map from the framed pair. Background blur uses adaptive resolution capped at 1024 px on the long edge. Captions read source EXIF with XMP fallback when available. The output omits both source metadata packets. Live previews use a smaller blur buffer and an approximate tone curve. Gain-map AVIF and JPEG XL use a clipped SDR base for the exported background, while Ultra HDR uses the library tone mapper. This can change background brightness and fine highlights compared with the preview.
+Direct outputs compose the frame on the canonical HDR raster, blending source alpha over the frame background. Gain-map outputs — Ultra HDR JPEG and gain-map AVIF, HEIC or JPEG XL — frame the unframed SDR/HDR pair with shared geometry and recompute the gain map from the framed pair. Background blur uses adaptive resolution capped at 1024 px on the long edge. Captions read source EXIF with XMP fallback when available. The output omits both source metadata packets. Blurred gain-map backgrounds use the adjusted photo and the selected tone curve even when preserving the original SDR foreground. Live previews use a smaller blur buffer and an approximate tone curve, so background brightness and fine highlights can differ from the export.
 
 Inset and Overlay draw white captions over a soft shadow. Inset sets HDR text white to the adjusted photo's P99.95 luminance clamped to 203–1000 nits (in live preview, estimated from the luminance target), while Overlay uses 203 nits over a darkened bottom gradient.
 
@@ -46,7 +63,7 @@ The Windows and Android previews measure the adjusted photo in linear Rec.2020 b
 
 The RGB histogram counts each channel by brightness. The waveform overlays the three channels, with horizontal position in the photo along the bottom and channel brightness on the vertical axis. Both scopes multiply RGB by alpha, use a PQ scale from 0 to 10000 nits and include the entire photo regardless of zoom or Frame. A Linear FP32 sample can fall outside this scale and appear at the nearest endpoint in the graph.
 
-**Settings → Scope resolution** controls how many source pixels contribute to the histogram and waveform. **Auto** (default) samples every pixel up to a 4096-pixel long edge, then scales the sampling grid proportionally to that limit. **Low** uses one quarter of each dimension, **Medium** uses half and **High** samples every pixel. Reduced sampling can miss isolated highlights. This setting has no effect on the sampler, the luminance reference, preview detail or export.
+**Settings → Processing → Scope resolution** controls how many source pixels contribute to the histogram and waveform. **Auto** (default) samples every pixel up to a 4096-pixel long edge, then scales the sampling grid proportionally to that limit. **Low** uses one quarter of each dimension, **Medium** uses half and **High** samples every pixel. Reduced sampling can miss isolated highlights. This setting has no effect on the sampler, the luminance reference, preview detail or export.
 
 ## Presentation
 

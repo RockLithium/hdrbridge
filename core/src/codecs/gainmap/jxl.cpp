@@ -345,7 +345,7 @@ SourceInfo inspect_iso_gainmap_jxl(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
-                                              std::atomic_bool* cancel, bool fp32) {
+                                              std::atomic_bool* cancel, bool fp32, bool base_only) {
   const auto begin = Clock::now();
   const auto file = read_file(path);
   const auto bundle = find_jhgm(file);
@@ -353,7 +353,7 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
   const auto metadata = parse_iso_gain_map_metadata(bundle.metadata, bundle.metadata_size);
   auto base = decode_jxl_raster(file.data(), file.size(), true, true);
   validate_jxl_hdr_base_color(base);
-  const auto map = decode_jxl_raster(bundle.gain_map, bundle.gain_map_size, true);
+  const auto map = decode_jxl_raster(bundle.gain_map, bundle.gain_map_size, !base_only);
   ReconstructedHdr output;
   output.info = describe_jxl_gainmap(path, metadata, base, map);
   output.exif = std::move(base.exif);
@@ -407,12 +407,13 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
           for (uint32_t x = 0; x < base.width; ++x) {
             const size_t pixel = static_cast<size_t>(y) * base.width + x;
             const auto sx = bilinear_axis_sample(x, map.width, base.width);
-            const double mono_encoded = mono_map
+            const double mono_encoded = !base_only && mono_map
                 ? sample_jxl_map_bilinear_at(map.pixels, map.width, map.channels, sx, sy, 0)
                 : 0.0;
             std::array<double, 3> base_linear_rgb{};
             for (size_t channel = 0; channel < 3; ++channel) {
               const double base_linear = base_lut[base.pixels[pixel * 3u + channel]];
+              if (base_only) { base_linear_rgb[channel] = base_linear; continue; }
               const double encoded_map = mono_map
                   ? mono_encoded
                   : sample_jxl_map_bilinear_at(map.pixels, map.width, map.channels, sx, sy, channel);

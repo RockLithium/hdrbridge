@@ -11,11 +11,14 @@ $cacheRoot = Join-Path $webRoot ".cache"
 $buildRoot = Join-Path $cacheRoot "build\hdrbridge-full"
 $installRoot = Join-Path $cacheRoot "vcpkg_installed"
 $aomOverlay = Join-Path $repoRoot 'ports-overlay/aom'
-$aomPort = Get-Content -LiteralPath (Join-Path $aomOverlay 'vcpkg.json') -Raw | ConvertFrom-Json
-$aomVersion = "$($aomPort.'version-semver')#$($aomPort.'port-version')"
-$heifPort = Get-Content -LiteralPath (Join-Path $webRoot 'vcpkg-overlay/libheif/vcpkg.json') -Raw | ConvertFrom-Json
-$heifPortVersion = if ($null -ne $heifPort.'port-version') { $heifPort.'port-version' } else { 0 }
-$heifVersion = "$($heifPort.version)#$heifPortVersion"
+function Get-OverlayVersion($directory) {
+  $port = Get-Content -LiteralPath (Join-Path $directory 'vcpkg.json') -Raw | ConvertFrom-Json
+  $version = if ($port.'version-semver') { $port.'version-semver' } else { $port.version }
+  return "$version#$([int]$port.'port-version')"
+}
+$aomVersion = Get-OverlayVersion $aomOverlay
+$avifVersion = Get-OverlayVersion (Join-Path $webRoot 'vcpkg-overlay/libavif')
+$heifVersion = Get-OverlayVersion (Join-Path $webRoot 'vcpkg-overlay/libheif')
 $prefix = Join-Path $installRoot "wasm32-emscripten"
 $outputRoot = Join-Path $webRoot "public\codecs\hdrbridge"
 $licenseRoot = Join-Path $webRoot "public\licenses"
@@ -39,6 +42,7 @@ $buildRoot = Join-Path $cacheRoot "build\hdrbridge-$variant"
 # Classic vcpkg installs do not replace an already installed overlay version.
 foreach ($overlayCheck in @(
     @{ Package = "aom:$triplet"; Version = $aomVersion; Label = "AOM" },
+    @{ Package = "libavif:$triplet"; Version = $avifVersion; Label = "libavif" },
     @{ Package = "libheif:$triplet"; Version = $heifVersion; Label = "libheif" }
 )) {
   $installedJson = & $vcpkg list $overlayCheck.Package --classic "--x-install-root=$installRoot" --x-json

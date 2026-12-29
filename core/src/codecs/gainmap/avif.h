@@ -8,7 +8,7 @@ namespace hdrbridge::gainmap {
 bool is_adobe_tmap_avif(const std::filesystem::path& path);
 SourceInfo inspect_adobe_tmap_avif(const std::filesystem::path& path);
 ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
-                                              std::atomic_bool* cancel = nullptr);
+                                              std::atomic_bool* cancel = nullptr, bool base_only = false);
 
 GainMapRaster extract_avif_gainmap(const std::filesystem::path& path,
                                    std::atomic_bool* cancel);

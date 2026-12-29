@@ -65,6 +65,8 @@ target_include_directories(hdrbridge_jni PRIVATE "${HDRBRIDGE_ROOT}/third_party/
 target_compile_definitions(hdrbridge_jni PRIVATE __ANSI__)
 target_compile_options(hdrbridge_jni PRIVATE -O3 -fexceptions -frtti)
 target_link_options(hdrbridge_jni PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--no-undefined")
+# Keep x265's ARM64 assembly references local to the JNI library.
+target_link_options(hdrbridge_jni PRIVATE "-Wl,--exclude-libs,libx265.a")
 target_link_libraries(hdrbridge_jni PRIVATE heif avif "${JXL_LIBRARY}" "${JXL_CMS_LIBRARY}"
   "${JXL_THREADS_LIBRARY}" "${HIGHWAY_LIBRARY}" "${BROTLI_enc}" "${BROTLI_dec}" "${BROTLI_common}"
   ${JXR_LIBRARIES} uhdr nlohmann_json::nlohmann_json PNG::PNG JPEG::JPEG TIFF::TIFF

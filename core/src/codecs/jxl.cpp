@@ -4,6 +4,7 @@
 #include "color/pq.h"
 #include "codecs/gainmap/verification.h"
 #include "color/gamut.h"
+#include "color/gainmap_base.h"
 #include "color/luminance_mapping.h"
 #include "color/signaling.h"
 #include "color/sdr_input.h"
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 
 namespace hdrbridge::detail {
@@ -50,6 +52,18 @@ static void add_jxl_metadata_boxes(JxlEncoder* encoder,
   }
 }
 
+static JxlEncoderFrameSettings* jxl_frame_settings(JxlEncoder* encoder, int effort,
+                                                   bool lossless, float quality) {
+  auto* frame = JxlEncoderFrameSettingsCreate(encoder, nullptr);
+  if (!frame || JxlEncoderFrameSettingsSetOption(frame, JXL_ENC_FRAME_SETTING_EFFORT,
+                                                std::clamp(effort, 1, 10)) != JXL_ENC_SUCCESS)
+    throw std::runtime_error("cannot configure JPEG XL frame");
+  const auto status = lossless ? JxlEncoderSetFrameLossless(frame, JXL_TRUE)
+      : JxlEncoderSetFrameDistance(frame, std::max(0.01f, 1.0f - quality) * 4.0f);
+  if (status != JXL_ENC_SUCCESS) throw std::runtime_error("cannot set JPEG XL quality");
+  return frame;
+}
+
 std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOptions& options,
                                 const std::vector<uint16_t>& pixels) {
   auto encoder = JxlEncoderMake(nullptr);
@@ -70,7 +84,7 @@ std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOpt
   basic.exponent_bits_per_sample = 0;
   basic.num_color_channels = 3;
   basic.num_extra_channels = 0;
-  basic.uses_original_profile = JXL_TRUE;
+  basic.uses_original_profile = options.lossless || options.diagnostic_icc_only ? JXL_TRUE : JXL_FALSE;
   if (JxlEncoderSetBasicInfo(encoder.get(), &basic) != JXL_ENC_SUCCESS) throw std::runtime_error("cannot set JXL basic info");
 
   if (options.diagnostic_icc_only) {
@@ -92,17 +106,7 @@ std::vector<uint8_t> encode_jxl(const DecodedImage& decoded, const ConversionOpt
     }
   }
 
-  JxlEncoderFrameSettings* frame = JxlEncoderFrameSettingsCreate(encoder.get(), nullptr);
-  if (!frame) throw std::runtime_error("cannot create JXL frame settings");
-  if (JxlEncoderFrameSettingsSetOption(frame, JXL_ENC_FRAME_SETTING_EFFORT,
-                                       std::clamp(options.effort, 1, 10)) != JXL_ENC_SUCCESS) {
-    throw std::runtime_error("cannot set JXL effort");
-  }
-  if (options.lossless) {
-    if (JxlEncoderSetFrameLossless(frame, JXL_TRUE) != JXL_ENC_SUCCESS) throw std::runtime_error("cannot enable JXL lossless");
-  } else {
-    JxlEncoderSetFrameDistance(frame, std::max(0.01f, 1.0f - options.image_quality) * 4.0f);
-  }
+  auto* frame = jxl_frame_settings(encoder.get(), options.effort, options.lossless, options.image_quality);
   const JxlPixelFormat format{3, JXL_TYPE_UINT16, JXL_NATIVE_ENDIAN, 0};
   if (JxlEncoderAddImageFrame(frame, &format, pixels.data(), pixels.size() * sizeof(uint16_t)) != JXL_ENC_SUCCESS) {
     throw std::runtime_error("cannot add JXL RGB16 frame");
@@ -132,7 +136,7 @@ static std::vector<uint8_t> encode_jxl_gainmap_raster(uint32_t width, uint32_t h
                                                const std::vector<uint16_t>& pixels,
                                                uint32_t channels,
                                                const JxlColorEncoding& color,
-                                               bool use_container,
+                                               bool is_base,
                                                bool lossless, float quality, int effort,
                                                const DecodedImage* metadata_source = nullptr,
                                                const ConversionOptions* metadata_options = nullptr) {
@@ -142,9 +146,9 @@ static std::vector<uint8_t> encode_jxl_gainmap_raster(uint32_t width, uint32_t h
   if (JxlEncoderSetParallelRunner(encoder.get(), JxlResizableParallelRunner, runner.get()) != JXL_ENC_SUCCESS)
     throw std::runtime_error("cannot attach gain-map JPEG XL runner");
   JxlResizableParallelRunnerSetThreads(runner.get(), codec_background_workers());
-  if (use_container && JxlEncoderUseContainer(encoder.get(), JXL_TRUE) != JXL_ENC_SUCCESS)
+  if (is_base && JxlEncoderUseContainer(encoder.get(), JXL_TRUE) != JXL_ENC_SUCCESS)
     throw std::runtime_error("cannot enable gain-map JPEG XL container");
-  const bool add_boxes = use_container && metadata_source && metadata_options &&
+  const bool add_boxes = is_base && metadata_source && metadata_options &&
       ((metadata_options->copy_exif && !metadata_source->exif.empty()) ||
        (metadata_options->copy_xmp && !metadata_source->xmp.empty()));
   if (add_boxes && JxlEncoderUseBoxes(encoder.get()) != JXL_ENC_SUCCESS)
@@ -153,18 +157,11 @@ static std::vector<uint8_t> encode_jxl_gainmap_raster(uint32_t width, uint32_t h
   JxlEncoderInitBasicInfo(&basic);
   basic.xsize = width; basic.ysize = height; basic.bits_per_sample = 16;
   basic.num_color_channels = channels; basic.num_extra_channels = 0;
-  basic.uses_original_profile = JXL_TRUE;
+  basic.uses_original_profile = lossless ? JXL_TRUE : JXL_FALSE;
   if (JxlEncoderSetBasicInfo(encoder.get(), &basic) != JXL_ENC_SUCCESS ||
       JxlEncoderSetColorEncoding(encoder.get(), &color) != JXL_ENC_SUCCESS)
     throw std::runtime_error("cannot configure gain-map JPEG XL raster");
-  auto* frame = JxlEncoderFrameSettingsCreate(encoder.get(), nullptr);
-  if (!frame) throw std::runtime_error("cannot create gain-map JPEG XL frame");
-  if (JxlEncoderFrameSettingsSetOption(frame, JXL_ENC_FRAME_SETTING_EFFORT,
-                                       std::clamp(effort, 1, 10)) != JXL_ENC_SUCCESS) {
-    throw std::runtime_error("cannot set gain-map JPEG XL effort");
-  }
-  if (lossless) JxlEncoderSetFrameLossless(frame, JXL_TRUE);
-  else JxlEncoderSetFrameDistance(frame, std::max(0.01f, 1.0f - quality) * 4.0f);
+  auto* frame = jxl_frame_settings(encoder.get(), effort, lossless, quality);
   const JxlPixelFormat format{channels, JXL_TYPE_UINT16, JXL_NATIVE_ENDIAN, 0};
   if (JxlEncoderAddImageFrame(frame, &format, pixels.data(), pixels.size() * sizeof(uint16_t)) != JXL_ENC_SUCCESS)
     throw std::runtime_error("cannot add gain-map JPEG XL raster");
@@ -194,11 +191,21 @@ static void append_be32(std::vector<uint8_t>& out, uint32_t value) {
   out.push_back(static_cast<uint8_t>(value >> 24)); out.push_back(static_cast<uint8_t>(value >> 16));
   out.push_back(static_cast<uint8_t>(value >> 8)); out.push_back(static_cast<uint8_t>(value));
 }
-static void append_signed_fraction(std::vector<uint8_t>& out, double value, uint32_t denominator) {
-  append_be32(out, static_cast<uint32_t>(static_cast<int32_t>(std::llround(value * denominator))));
-}
-static void append_unsigned_fraction(std::vector<uint8_t>& out, double value, uint32_t denominator) {
-  append_be32(out, static_cast<uint32_t>(std::llround(std::max(0.0, value) * denominator)));
+// libjxl can wrap a level-10 still in a container even without UseContainer.
+// The jhgm payload requires a naked codestream.
+static std::span<const uint8_t> jxl_map_codestream(std::span<const uint8_t> data) {
+  while (data.size() >= 8 && std::memcmp(data.data(), "\xff\x0a", 2) != 0) {
+    const size_t size = be32(data.data());
+    if (size < 8 || size > data.size()) break;
+    if (std::memcmp(data.data() + 4, "jxlc", 4) == 0) {
+      data = data.subspan(8, size - 8);
+      break;
+    }
+    data = data.subspan(size);
+  }
+  if (data.size() < 2 || data[0] != 0xff || data[1] != 0x0a)
+    throw std::runtime_error("missing JPEG XL gain-map codestream");
+  return data;
 }
 
 template<class ReadGain>
@@ -207,7 +214,9 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
     const std::vector<uint16_t>& base,
     const ReadGain& read_gain,
     double maximum_gain,
-    const ConversionOptions& options) {
+    const ConversionOptions& options,
+    double minimum_gain = 0.0, double headroom = 0.0) {
+  const double offset = options.preserve_sdr_base ? 1.0 / 64 : 0.0;
   const uint32_t width = metadata_source.info.width;
   const uint32_t height = metadata_source.info.height;
   const uint32_t scale = static_cast<uint32_t>(std::clamp(options.gainmap_scale, 1, 4));
@@ -235,7 +244,7 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
         }
       }
       for (size_t c = 0; c < channels; ++c) {
-        const double normalized = sums[c] / (double(width) * height * maximum_gain);
+        const double normalized = (sums[c] / (double(width) * height) - minimum_gain) / (maximum_gain - minimum_gain);
         map[target * channels + c] = static_cast<uint16_t>(
             std::lround(std::clamp(normalized, 0.0, 1.0) * 65535.0));
       }
@@ -258,25 +267,30 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
   auto map_bytes = encode_jxl_gainmap_raster(map_width, map_height, map, channels,
                                               map_color, false, options.lossless,
                                               options.gainmap_quality / 100.0f, options.effort);
-  constexpr uint32_t denominator = 1000000u;
+  const auto codestream = jxl_map_codestream(map_bytes);
   std::vector<uint8_t> metadata;
   append_be16(metadata, 0); append_be16(metadata, 0);
-  metadata.push_back(static_cast<uint8_t>(0x40 | 0x08 | (channels == 3 ? 0x80 : 0)));
-  append_be32(metadata, denominator);
-  append_unsigned_fraction(metadata, 0.0, denominator);
-  append_unsigned_fraction(metadata, maximum_gain, denominator);
+  metadata.push_back(static_cast<uint8_t>(0x40 | (channels == 3 ? 0x80 : 0)));
+  // Skia expects an explicit denominator for every ISO 21496-1 rational.
+  const auto fraction = [&](double value) {
+    constexpr uint32_t denominator = 1000000u;
+    append_be32(metadata, static_cast<uint32_t>(std::llround(value * denominator)));
+    append_be32(metadata, denominator);
+  };
+  fraction(0.0);
+  fraction(options.preserve_sdr_base ? headroom : maximum_gain);
   for (uint32_t c = 0; c < channels; ++c) {
-    append_signed_fraction(metadata, 0.0, denominator);
-    append_signed_fraction(metadata, maximum_gain, denominator);
-    append_unsigned_fraction(metadata, 1.0, denominator);
-    append_signed_fraction(metadata, 0.0, denominator);
-    append_signed_fraction(metadata, 0.0, denominator);
+    fraction(minimum_gain);
+    fraction(maximum_gain);
+    fraction(1.0);
+    fraction(offset);
+    fraction(offset);
   }
   std::vector<uint8_t> payload;
   payload.push_back(0); append_be16(payload, static_cast<uint16_t>(metadata.size()));
   payload.insert(payload.end(), metadata.begin(), metadata.end());
   payload.push_back(0); append_be32(payload, 0);
-  payload.insert(payload.end(), map_bytes.begin(), map_bytes.end());
+  payload.insert(payload.end(), codestream.begin(), codestream.end());
   append_be32(base_bytes, static_cast<uint32_t>(payload.size() + 8u));
   base_bytes.insert(base_bytes.end(), {'j','h','g','m'});
   base_bytes.insert(base_bytes.end(), payload.begin(), payload.end());
@@ -285,58 +299,31 @@ static std::vector<uint8_t> pack_gainmap_jxl_bundle(
 
 std::vector<uint8_t> encode_gainmap_jxl(const DecodedImage& decoded,
                                         const ConversionOptions& options) {
-  const auto& lut = pq_nits_lut();
-  const bool to_p3 = options.output_gamut == "p3";
-  const bool to_rec709 = options.output_gamut == "rec709";
   const size_t pixel_count = static_cast<size_t>(decoded.info.width) * decoded.info.height;
+  const GainMapSource source(decoded, options.output_gamut);
+  const auto curve = source.curve(pixel_count, options.reinhard_base);
   std::vector<uint16_t> base(pixel_count * 3u);
-  const auto linear_rgb = [&](size_t idx) {
-    const double r = lut[decoded.rgb[idx]];
-    const double g = lut[decoded.rgb[idx + 1u]];
-    const double b = lut[decoded.rgb[idx + 2u]];
-    const std::array<double, 3> nits = to_p3
-        ? apply_gamut_matrix(kRec2020ToP3, r, g, b)
-        : to_rec709 ? apply_gamut_matrix(kRec2020ToRec709, r, g, b)
-                    : std::array<double, 3>{r, g, b};
-    return std::array<double, 3>{
-        std::clamp(nits[0], 0.0, 10000.0) / 203.0,
-        std::clamp(nits[1], 0.0, 10000.0) / 203.0,
-        std::clamp(nits[2], 0.0, 10000.0) / 203.0};
-  };
-  std::vector<double> local_maximum(default_worker_count());
+  std::vector<double> local_minimum(default_worker_count());
   const size_t gain_workers = parallel_indexed_blocks(
       pixel_count, [&](size_t worker, size_t begin, size_t end) {
-        double maximum = 1.0;
+        double minimum = 1.0;
         for (size_t p = begin; p < end; ++p) {
           const size_t idx = p * 3u;
-          const auto rgb = linear_rgb(idx);
-          for (size_t c = 0; c < 3; ++c) {
-            const double linear = rgb[c];
-            if (linear >= 1.0) {
-              base[idx + c] = 65535u;
-              const double gain = std::log2(linear);
-              maximum = std::max(maximum, gain);
-            } else {
-              const double srgb = linear <= 0.0031308 ? 12.92 * linear
-                  : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
-              base[idx + c] = static_cast<uint16_t>(
-                  std::lround(std::clamp(srgb, 0.0, 1.0) * 65535.0));
-            }
-          }
+          const auto rgb = source.rgb(idx);
+          const double scale = curve.scale(rgb);
+          minimum = std::min(minimum, scale);
+          write_gainmap_base(rgb, scale, base.data() + idx);
         }
-        local_maximum[worker] = maximum;
+        local_minimum[worker] = minimum;
       });
-  double maximum_gain = 1.0;
-  for (size_t worker = 0; worker < gain_workers; ++worker) {
-    maximum_gain = std::max(maximum_gain, local_maximum[worker]);
-  }
-  // Revisit only during resampling instead of retaining a full RGB float gain image.
+  double minimum_scale = 1.0;
+  for (size_t worker = 0; worker < gain_workers; ++worker)
+    minimum_scale = std::min(minimum_scale, local_minimum[worker]);
+  const double maximum_gain = std::max(1.0, -std::log2(minimum_scale));
+  // Undo the common RGB scale before base quantization, without a full gain buffer.
   const auto read_gain = [&](size_t idx) {
-    const auto rgb = linear_rgb(idx);
-    std::array<float, 3> gain{};
-    for (size_t c = 0; c < 3; ++c)
-      if (rgb[c] >= 1.0) gain[c] = static_cast<float>(std::log2(rgb[c]));
-    return gain;
+    const float gain = static_cast<float>(-std::log2(curve.scale(source.rgb(idx))));
+    return std::array<float, 3>{gain, gain, gain};
   };
   return pack_gainmap_jxl_bundle(decoded, base, read_gain, maximum_gain, options);
 }
@@ -364,27 +351,41 @@ std::vector<uint8_t> encode_gainmap_jxl_from_pair(const DecodedImage& metadata_s
   const auto gain_at = [&](size_t i) {
     const double hdr = std::clamp(lut[hdr_pq16[i]], 0.0, 10000.0) / 203.0;
     const double base = srgb_lut[base_srgb16[i]];
+    if (options.preserve_sdr_base)
+      return std::log2((hdr + 1.0/64) / (base + 1.0/64));
     // Suppress quantization noise in the paired SDR/HDR decorations.
     return base >= 1e-6 && hdr > base * (1.0 + 1e-4) ? std::log2(hdr / base) : 0.0;
   };
-  std::vector<double> local_maximum(default_worker_count());
+  struct Range {
+    double minimum = 0, maximum = 1;
+    uint16_t peak = 0;
+  };
+  std::vector<Range> ranges(default_worker_count());
   const size_t gain_workers = parallel_indexed_blocks(
       pixel_count, [&](size_t worker, size_t begin, size_t end) {
-        double maximum = 1.0;
-        for (size_t p = begin; p < end; ++p) {
-          for (size_t c = 0; c < 3; ++c)
-            maximum = std::max(maximum, gain_at(p * 3u + c));
+        Range range;
+        for (size_t i = begin * 3; i < end * 3; ++i) {
+          const double value = gain_at(i);
+          range.maximum = std::max(range.maximum, value);
+          if (options.preserve_sdr_base) {
+            range.minimum = std::min(range.minimum, value);
+            range.peak = std::max(range.peak, hdr_pq16[i]);
+          }
         }
-        local_maximum[worker] = maximum;
+        ranges[worker] = range;
       });
-  double maximum_gain = 1.0;
+  Range total;
   for (size_t worker = 0; worker < gain_workers; ++worker) {
-    maximum_gain = std::max(maximum_gain, local_maximum[worker]);
+    total.maximum = std::max(total.maximum, ranges[worker].maximum);
+    total.minimum = std::min(total.minimum, ranges[worker].minimum);
+    total.peak = std::max(total.peak, ranges[worker].peak);
   }
+  // A near-black base can require a large gain even on a modest display.
+  const double headroom = std::log2(std::max(2.0, lut[total.peak] / 203.0));
   const auto read_gain = [&](size_t idx) {
     return std::array<float, 3>{float(gain_at(idx)), float(gain_at(idx + 1)), float(gain_at(idx + 2))};
   };
-  return pack_gainmap_jxl_bundle(metadata_source, base_srgb16, read_gain, maximum_gain, options);
+  return pack_gainmap_jxl_bundle(metadata_source, base_srgb16, read_gain, total.maximum, options, total.minimum, headroom);
 }
 
 Verification decode_jxl(const std::vector<uint8_t>& data, const std::vector<uint16_t>* expected) {

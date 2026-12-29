@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "input_color.h"
 
 #include <atomic>
@@ -119,6 +120,8 @@ struct SourceInfo {
 
 struct ConversionOptions {
   DecodeOptions decode;
+  bool reinhard_base = false;
+  bool preserve_sdr_base = false;
   std::string mode = "jxl-pq16";
   // Photo-frame output and typography. Empty captions select EXIF-derived text.
   int frame_style = 0;       // outer, inset, bar, overlay
@@ -133,26 +136,25 @@ struct ConversionOptions {
   float image_quality = 1.0f;
   int effort = 7;
   int avif_speed = 6;
+  int heif_speed = 5;
+  std::optional<bool> heif_grid;
+  int bit_depth = 10;
+  int gainmap_bit_depth = 10;
+  std::string chroma;  // Empty selects 420 for gain-map HEIC, 444 otherwise.
   int base_quality = 95;
   int gainmap_quality = 95;
   int gainmap_scale = 1;
   bool multi_channel_gainmap = true;
   // Direct video/NLE outputs default to Rec.2020/PQ. "p3" is optional.
   std::string output_gamut = "rec2020";
-  // JPEG XL and AVIF can additionally carry an ISO gain-map representation.
   std::string output_representation = "direct";
-  // Direct HDR outputs default to PQ.
   std::string output_transfer = "pq";
-  // PNG A/B validation keeps this true for preset A and disables it only for
-  // the explicit cICP-only B artifact.
   bool embed_hdr_icc = true;
   // Optional PNG-only ICC identification/description override. The profile
   // primaries, PQ curves and pixel data remain unchanged.
   std::string png_icc_name_override;
   int png_compression_level = 4;
   int tiff_compression_level = 6;
-  // Direct HDR TIFF defaults to Adobe Deflate without a horizontal predictor.
-  // When false, the same single-strip RGB16 raster is written uncompressed.
   bool exr_float = false;
   bool exr_compressed = true;
   int exr_compression_level = 4;

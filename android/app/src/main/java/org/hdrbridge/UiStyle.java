@@ -8,11 +8,21 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.View;
 import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.EditText;
 import android.widget.TextView;
 
 final class UiStyle {
   private UiStyle() {}
+
+  static LinearLayout choiceCell(LinearLayout row) {
+    LinearLayout cell = new LinearLayout(row.getContext());
+    cell.setOrientation(LinearLayout.VERTICAL);
+    LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(0, -2, 1);
+    if (row.getChildCount() > 0) slot.setMarginStart(dp(row, 8));
+    row.addView(cell, slot);
+    return cell;
+  }
 
   static void applyAppearance(android.app.Activity activity, Context base) {
     int mode = base.getSharedPreferences(UiStrings.PREFERENCES, 0).getInt("appearance", 0);

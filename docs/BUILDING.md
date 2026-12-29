@@ -1,5 +1,13 @@
 # Building HDR Bridge
 
+## Release source
+
+Each Windows and Android release includes `HDRBridge-v<version>-Source.zip` alongside the binaries. It contains the tagged project, build scripts, patches and native dependency sources. GitHub's automatic source archives contain only the project tree.
+
+`sources/manifest.json` lists the native sources used by each build. Before publication, the release workflow checks the bundled archives against the SHA-512 digests or Git revisions recorded by vcpkg and checks the libultrahdr revision used on each platform.
+
+Extract the release archive into a short path. To reuse the included dependency downloads, run `$env:VCPKG_DOWNLOADS = (Resolve-Path .\sources\downloads).Path` in PowerShell before following the platform instructions below. The build scripts fetch the pinned vcpkg and libultrahdr Git revisions; a source snapshot of libultrahdr is included in `sources/libultrahdr.tar.gz`. The build still needs the platform toolchains and network access for build tools.
+
 ## Windows
 
 Requirements: Windows 11 x64, Visual Studio with MSVC x64 and the Windows SDK (`CMakePresets.json` targets `Visual Studio 18 2026`; for earlier versions, configure with `cmake -S . -B build-vs -A x64` and the vcpkg toolchain variables), CMake 3.25+, Git and PowerShell.
@@ -70,7 +78,7 @@ The root `VERSION` supplies the CMake project versions, desktop label and file r
 
 | Component | Purpose |
 | --- | --- |
-| libheif + libde265 | HEIF/HIF parsing and HEVC decode |
+| libheif + libde265 + x265 | HEIF/HIF/HEIC parsing, HEVC decode and Windows/Android HEVC encode |
 | libavif + libaom | AVIF decode and encode |
 | libjxl | JPEG XL |
 | libultrahdr + libjpeg-turbo | Ultra HDR and JPEG |
@@ -85,4 +93,4 @@ The root `VERSION` supplies the CMake project versions, desktop label and file r
 
 ## Runtime resources and licenses
 
-Windows and Android packages include `assets/fonts/` and `assets/frame-logos/`, including original SVG sources and their notices. Package scripts also collect codec, stb and NanoSVG license texts. See [Third-party notices](../THIRD_PARTY_NOTICES.md) for licenses and [Android third-party materials](../android/THIRD_PARTY.md) for static-library source and linking requirements.
+Windows and Android packages include `assets/fonts/` and `assets/frame-logos/`, including original SVG sources and their notices. Package scripts also collect the combined-work notice and third-party license texts. See [Third-party notices](../THIRD_PARTY_NOTICES.md) for licenses and [Android third-party materials](../android/THIRD_PARTY.md) for static-library source and linking requirements.

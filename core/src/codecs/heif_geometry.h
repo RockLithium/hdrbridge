@@ -1,10 +1,25 @@
 #pragma once
 
 #include "image/aperture.h"
+#include "hdrbridge_core.h"
+#include <libheif/heif_tiling.h>
 #include <libheif/heif.h>
 #include <libheif/heif_properties.h>
 
 namespace hdrbridge::detail {
+
+inline void read_heif_tiling(const heif_image_handle* handle, SourceInfo& info) {
+  heif_image_tiling tiling{};
+  tiling.version = 1;
+  const heif_error tile_error = heif_image_handle_get_image_tiling(handle, 1, &tiling);
+  if (tile_error.code == heif_error_Ok) {
+    info.grid_columns = tiling.num_columns;
+    info.grid_rows = tiling.num_rows;
+    info.tile_width = tiling.tile_width;
+    info.tile_height = tiling.tile_height;
+    info.is_grid = tiling.num_columns > 1 || tiling.num_rows > 1;
+  }
+}
 
 inline void heif_storage_size(const heif_context* context, const heif_image_handle* handle,
                               uint32_t& width, uint32_t& height) {

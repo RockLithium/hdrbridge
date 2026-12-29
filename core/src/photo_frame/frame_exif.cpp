@@ -1,7 +1,5 @@
 #include "photo_frame/frame_exif.h"
 
-// Small, bounds-checked TIFF/EXIF reader for frame captions.
-// Reuses the Apache-2.0 HDR Bridge local prototype reader; no upstream Yiyin source.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -264,9 +262,6 @@ inline bool is_model_sep(unsigned char ch) {
     return std::isspace(ch) || ch == '-' || ch == '/';
 }
 
-// Matches a space-delimited lowercase alias at the beginning of `text` (treating
-// whitespace, '.', ',', '_' as separators), returning the end index in `text`
-// or npos if it does not match a full prefix token.
 inline size_t match_alias_tokens(std::string_view text, std::string_view alias) {
     size_t ti = 0;
     for (size_t ai = 0; ai < alias.size(); ++ai) {
@@ -284,8 +279,6 @@ inline size_t match_alias_tokens(std::string_view text, std::string_view alias) 
     return ti;
 }
 
-// Matches `alias` plus an optional trailing legal suffix at the start of `text`,
-// requiring end-of-string or a model separator (space, '-', '/') afterward.
 inline size_t match_prefix_with_boundary(std::string_view text, std::string_view alias) {
     size_t pos = match_alias_tokens(text, alias);
     if (pos == std::string_view::npos) return std::string_view::npos;
@@ -359,8 +352,6 @@ inline bool alias_belongs_to(const std::string& alias_key, const std::string& re
     return false;
 }
 
-// Strips the longest leading vendor prefix matching `resolved_key` or `base_key`,
-// plus one separator (' ', '-', '/'), preserving the remainder verbatim.
 inline bool strip_one_vendor_prefix(std::string& model, const std::string& resolved_key,
                                     const std::string& base_key) {
     size_t best_match_end = std::string_view::npos;
@@ -389,9 +380,6 @@ inline bool strip_one_vendor_prefix(std::string& model, const std::string& resol
 
 }  // namespace detail
 
-// Returns the lowercase key used by the bundled camera logo assets, or an
-// empty string when the make has no logo. Handles common EXIF vendor suffixes
-// and sub-brand/model routing (Lumix, Pentax/Ricoh, iQOO, JK Imaging/Kodak).
 std::string camera_logo_key(const std::string& make, const std::string& model) {
     const std::string base = detail::base_vendor_key(make);
     if (base.empty()) return {};

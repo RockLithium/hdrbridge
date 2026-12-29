@@ -293,15 +293,16 @@ final class UiSmokeRunner {
     custom0.exif = false; custom0.xmp = false;
     Options custom5 = Options.defaults(5);
     custom5.quality = 47; custom5.gamut = "p3"; custom5.transfer = 1; custom5.exif = false; custom5.xmp = false;
-    prefs.edit().putInt("format", 0).putString("options_0", custom0.save().toString())
+    prefs.edit().putInt("format", 5).putString("options_0", custom0.save().toString())
         .putString("options_5", custom5.save().toString()).commit();
-    instrumentation.runOnMainSync(() -> { activity.current = custom0.copy(); activity.renderInline(); });
+    instrumentation.runOnMainSync(() -> { activity.current = custom5.copy(); activity.renderInline(); });
     instrumentation.waitForIdleSync();
     instrumentation.runOnMainSync(activity::resetOutputSettings);
     instrumentation.waitForIdleSync();
     Options defaults0 = Options.defaults(0);
     require("Reset restores Ultra HDR default quality/gamut/scale/channels/EXIF/XMP",
-        activity.current.quality == defaults0.quality && activity.current.gamut.equals(defaults0.gamut)
+        activity.current.format == 0 && activity.current.quality == defaults0.quality
+            && activity.current.gamut.equals(defaults0.gamut)
             && activity.current.scale == defaults0.scale
             && activity.current.channels == defaults0.channels && activity.current.exif && activity.current.xmp);
     for (int format = 0; format < Options.LABELS.length; format++)
@@ -361,7 +362,6 @@ final class UiSmokeRunner {
     });
     require("Inspector dialog exposes source details", dialogDetailsVisible[0]);
     checks.put(new JSONObject().put("inspector", hdr.name).put("assetKind", hdr.info.optString("assetKind")));
-    // Dismiss the real dialog through its positive button.
     final View[] dialogButton = new View[1];
     instrumentation.runOnMainSync(() -> {
       if (activity.details != null) dialogButton[0] = activity.details.getRootView().findViewById(android.R.id.button1);

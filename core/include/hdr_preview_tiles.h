@@ -253,7 +253,6 @@ inline std::vector<Tile> texture_tiles(uint32_t width, uint32_t height, uint32_t
   return tiles;
 }
 
-// Box-filter a linear scRGB RGBA16F image by 2x per axis (25% texel count per level).
 template<class T>
 inline MipLevel downsample_2x_rgba(uint32_t width, uint32_t height,
                                         const T* rgba,
@@ -477,7 +476,6 @@ inline TrilinearSelection select_trilinear_levels(uint32_t base_width, uint32_t 
   return {k0, k0, 0.0f};
 }
 
-// Merge tile boundaries along one axis from level0 and level1 in base-image coordinates.
 inline std::vector<AxisDrawSpan> trilinear_axis_spans(
     uint32_t base_length, uint32_t length0, const std::vector<TileSpan>& spans0,
     uint32_t length1, const std::vector<TileSpan>& spans1, float blend) {

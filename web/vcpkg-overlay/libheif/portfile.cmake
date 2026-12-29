@@ -9,6 +9,7 @@ vcpkg_from_github(
         find-modules.diff
         gdk-pixbuf.patch
         symbol-exports.diff
+        "${CMAKE_CURRENT_LIST_DIR}/../../../ports-overlay/libheif/large-hevc.patch"
         emscripten-grid-join.patch
         emscripten-enable-hevc-filters.patch
 )

@@ -38,15 +38,27 @@ if (-not $Gradle) { $Gradle = Join-Path $androidRoot 'gradlew.bat' }
 $version = (Get-Content -LiteralPath (Join-Path $repo 'VERSION') -First 1).Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'VERSION must contain major.minor.patch.' }
 $nativePrefix = Join-Path $androidRoot 'vcpkg_installed/arm64-android-hdr'
-$aomManifest = Get-Content -LiteralPath (Join-Path $repo 'ports-overlay/aom/vcpkg.json') -Raw | ConvertFrom-Json
-$aomVersion = "$($aomManifest.'version-semver')#$($aomManifest.'port-version')"
-$aomSbom = Join-Path $nativePrefix 'share/aom/vcpkg.spdx.json'
-$installedAomVersion = if (Test-Path -LiteralPath $aomSbom -PathType Leaf) {
-  $installedAom = Get-Content -LiteralPath $aomSbom -Raw | ConvertFrom-Json
-  ($installedAom.packages | Where-Object { $_.name -eq 'aom' }).versionInfo
+function Test-InstalledOverlay([string]$PortPath) {
+  $name = Split-Path -Leaf $PortPath
+  $sbom = Join-Path $nativePrefix "share/$name/vcpkg.spdx.json"
+  if (!(Test-Path -LiteralPath $sbom -PathType Leaf)) { return $false }
+  $installed = @{}
+  foreach ($file in (Get-Content -LiteralPath $sbom -Raw | ConvertFrom-Json).files) {
+    if ($file.SPDXID -like 'SPDXRef-port-file-*') {
+      $installed[$file.fileName] = ($file.checksums | Where-Object algorithm -eq 'SHA256').checksumValue
+    }
+  }
+  foreach ($file in Get-ChildItem -LiteralPath $PortPath -File -Recurse) {
+    $key = './' + $file.FullName.Substring($PortPath.Length + 1).Replace('\', '/')
+    if ($installed[$key] -ne (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash) { return $false }
+    $installed.Remove($key)
+  }
+  return $installed.Count -eq 0
 }
+$staleOverlays = @('ports-overlay/aom', 'ports-overlay/libheif', 'ports-overlay/libavif', 'ports-overlay/x265', 'android/ports-overlay/libjxl') |
+  Where-Object { !(Test-InstalledOverlay (Join-Path $repo $_)) }
 $requiredNativeFiles = @(
-  'lib/libavif.a', 'lib/libexpat.a',
+  'lib/libheif.a', 'lib/libx265.a', 'lib/libavif.a', 'lib/libexpat.a',
   'lib/libwebp.a', 'lib/libwebpdemux.a', 'lib/libsharpyuv.a',
   'include/webp/decode.h', 'include/webp/demux.h', 'share/WebP/WebPConfig.cmake',
   'include/OpenEXR/ImfInputPart.h', 'lib/libgif.a', 'include/gif_lib.h'
@@ -54,7 +66,8 @@ $requiredNativeFiles = @(
 $missingNativeFiles = $requiredNativeFiles | Where-Object {
   -not (Test-Path -LiteralPath (Join-Path $nativePrefix $_) -PathType Leaf)
 }
-if ($RebuildDependencies -or $installedAomVersion -ne $aomVersion -or $missingNativeFiles) {
+if ($RebuildDependencies -or $staleOverlays -or $missingNativeFiles) {
+  if ($staleOverlays) { Write-Host "Changed Android overlays: $($staleOverlays -join ', ')" }
   if ($missingNativeFiles) { Write-Host "Missing Android dependencies: $($missingNativeFiles -join ', ')" }
   $vcpkg = Join-Path $repo '.tools/vcpkg/vcpkg.exe'
   if (-not (Test-Path -LiteralPath $vcpkg)) {
@@ -91,6 +104,9 @@ try {
   $archive = [IO.Compression.ZipFile]::OpenRead($sourceApk)
   try {
     $expectedAssets = @{}
+    $expectedAssets['assets/licenses/GPL-3.0.txt'] = Join-Path $repo 'third_party/licenses/GPL-3.0.txt'
+    $expectedAssets['assets/licenses/HDRBridge-Source.txt'] = Join-Path $androidRoot 'app/src/main/assets/licenses/HDRBridge-Source.txt'
+    $expectedAssets['assets/licenses/THIRD_PARTY_NOTICES.md'] = Join-Path $repo 'THIRD_PARTY_NOTICES.md'
     $expectedAssets['assets/fonts/Roboto-Bold.ttf'] = Join-Path $repo 'assets/fonts/Roboto-Bold.ttf'
     $expectedAssets['assets/fonts/Roboto-LICENSE.txt'] = Join-Path $repo 'assets/fonts/Roboto-LICENSE.txt'
     $expectedAssets['assets/blur.png'] = Join-Path $repo 'assets/frame-preview/blur.png'

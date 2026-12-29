@@ -24,12 +24,13 @@ std::wstring validate_component(std::wstring value, const char* label,
 
 std::wstring extension_for_mode(const std::wstring& mode,
                                 const std::wstring& gainmap_export_format,
-                                const std::filesystem::path& source) {
+                                const std::filesystem::path& source, bool gainmap) {
   if (mode == L"ultrahdr") return L".jpg";
   if (mode == L"png-pq16") return L".png";
   if (mode == L"jxl-pq16") return L".jxl";
   if (mode == L"exr") return L".exr";
   if (mode == L"jxr-scrgb-fp16") return L".jxr";
+  if (mode == L"heif-pq10") return gainmap ? L".heic" : L".hif";
   if (mode == L"avif-pq10") return L".avif";
   if (mode == L"tiff-pq16") return L".tif";
   if (mode == L"gainmap-extract") {
@@ -65,7 +66,7 @@ std::filesystem::path resolve_output_path(const NamingRequest& request,
   const std::wstring extension = request.mode == L"gainmap-extract" &&
       request.gainmap_export_format == L"original" && !request.gainmap_default_export_extension.empty()
       ? request.gainmap_default_export_extension
-      : extension_for_mode(request.mode, request.gainmap_export_format, request.source);
+      : extension_for_mode(request.mode, request.gainmap_export_format, request.source, request.gainmap);
   auto candidate = folder / (base + suffix + extension);
   if (proposed) {
     *proposed = candidate;

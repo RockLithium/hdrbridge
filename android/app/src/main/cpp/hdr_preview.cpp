@@ -1325,7 +1325,6 @@ FrameResult Renderer::render(int w,int h,float scale,float x,float y,float displ
     glUniform1f(u.lodBlend, 0.0f);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    // Inset photo rect matching photo_frame.cpp exactly
     drawScale *= wN;
     drawX = left + fw * oxN;
     drawY = top + fh * oyN;

@@ -22,8 +22,10 @@ Available outputs:
 
 - Ultra HDR JPEG;
 - 16-bit HDR PNG in PQ or HLG;
-- 10-bit 4:4:4 HDR AVIF in PQ or HLG;
+- 10-bit or 12-bit HDR AVIF in PQ or HLG;
 - RGB gain-map AVIF;
+- 10-bit or 12-bit HDR HIF in PQ or HLG;
+- 8-bit, 10-bit or 12-bit RGB gain-map HEIC;
 - 16-bit JPEG XL in PQ or HLG;
 - RGB gain-map JPEG XL;
 - 16-bit PQ HDR TIFF with optional lossless Deflate compression;
@@ -39,7 +41,7 @@ The Inspector reports the encoded source representation, metadata, gain-map comp
 
 Download the Windows x64 installer or portable ZIP from [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases). The [CLI](docs/CLI.md) is `bin\hdrbridge.exe`. Select **Add HDR Bridge CLI to PATH** during installation to use `hdrbridge` in a new terminal. The installer supports in-place upgrades. Both builds are unsigned; Windows may show a SmartScreen or unknown-publisher warning.
 
-Click **HDR Bridge** to open **Settings** for language (English, Spanish, French, Russian, Japanese or Simplified Chinese), appearance, working format, scope resolution, Photo Frame defaults, update checks and third-party licenses. Right-click one or more files in **FILES** and choose **Interpret Image** to override the input color space; images with gain maps and CMYK images are skipped. **Apply** updates the preview, Inspector and queued tasks using those files, and a confirmed source replacement resets the override to Auto.
+Click **HDR Bridge** to open **Settings** for language (English, Spanish, French, Russian, Japanese or Simplified Chinese), appearance, working format, scope resolution, SDR base generation, Photo Frame defaults, update checks and third-party licenses. Use **Reset settings** in the main window to restore all output formats to their defaults after confirmation, or in **Settings** to restore the Settings tabs before saving. Right-click one or more files in **FILES** and choose **Interpret Image** to override the input color space; images with gain maps and CMYK images are skipped. **Apply** updates the preview, Inspector and queued tasks using those files, and a confirmed source replacement resets the override to Auto.
 
 In **PREVIEW**, click **Frame** to toggle the active style. Click its arrow or right-click **Frame** to change the style, background, field visibility or per-image captions.
 
@@ -83,4 +85,4 @@ Conversion is local. Camera originals, private fixtures and generated test outpu
 
 ## License
 
-Project source is licensed under Apache-2.0. Third-party components retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Project source is licensed under Apache-2.0. Windows and Android builds with x265 are distributed under GPLv3 as combined works. Third-party components retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

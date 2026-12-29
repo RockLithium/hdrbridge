@@ -269,12 +269,14 @@ void validate_tiff_hdr_reconstruction(const TiffGainMapData& result) {
 }
 
 TiffGainMapData read_tiff_for_hdr_reconstruction(const std::filesystem::path& path,
-                                                 std::atomic_bool* cancel) {
+                                                 std::atomic_bool* cancel, bool base_only) {
   TiffGainMapData result;
   auto tiff = read_tiff_gainmap_container(path, result);
   validate_tiff_hdr_reconstruction(result);
-  read_tiff_subifd_scanlines(
-      tiff.get(), result.info.gain_map_width, result.info.gain_map_height, result.map, cancel);
+  if (!base_only) {
+    read_tiff_subifd_scanlines(
+        tiff.get(), result.info.gain_map_width, result.info.gain_map_height, result.map, cancel);
+  }
   if (!TIFFSetDirectory(tiff.get(), 0)) {
     throw std::runtime_error("cannot return to Adobe gain-map TIFF base directory");
   }
@@ -349,10 +351,10 @@ SourceInfo inspect_adobe_gainmap_tiff(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_adobe_gainmap_tiff(
-    const std::filesystem::path& path, std::atomic_bool* cancel, bool fp32) {
+    const std::filesystem::path& path, std::atomic_bool* cancel, bool fp32, bool base_only) {
   if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
   const auto decode_start = Clock::now();
-  TiffGainMapData tiff = read_tiff_for_hdr_reconstruction(path, cancel);
+  TiffGainMapData tiff = read_tiff_for_hdr_reconstruction(path, cancel, base_only);
   ReconstructedHdr output;
   output.info = tiff.info;
   output.exif = std::move(tiff.exif);
@@ -388,6 +390,7 @@ ReconstructedHdr reconstruct_adobe_gainmap_tiff(
       for (size_t channel = 0; channel < 3; ++channel) {
         const float encoded_base = tiff.base[pixel * 3u + channel] / 65535.0f;
         const double base_linear = cmsEvalToneCurveFloat(tiff.base_curves[channel], encoded_base);
+        if (base_only) { base_linear_rgb[channel] = base_linear; continue; }
         const double encoded_map = sample_map_bilinear(
             tiff.map, output.info.gain_map_width, output.info.gain_map_height,
             width, height, x, y, channel);

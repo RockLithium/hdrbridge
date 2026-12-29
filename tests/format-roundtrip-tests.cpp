@@ -1,6 +1,8 @@
 #include "test-directory.h"
 #include "hdrbridge_core.h"
 #include "codecs/exr.h"
+#include "color/gainmap_base.h"
+#include "canonical/input.h"
 #include <OpenEXR/ImfOutputFile.h>
 #include <OpenEXR/ImfFrameBuffer.h>
 #include <OpenEXR/ImfChannelList.h>
@@ -233,20 +235,99 @@ void compare_preview(const hdrbridge::PreviewImage& a, const hdrbridge::PreviewI
 }
 int main() {
   try {
+    {
+      using namespace hdrbridge::detail;
+      const GainMapCurve low(109), mid(406);
+      require(low.scale({100, 50, 0}) == 1 && low.scale({0, 0, 0}) == 1,
+              "preserve SDR when the robust peak is below white");
+      require(std::abs(mid.scale({203, 100, 0}) - 0.53125) < 1e-12,
+              "adaptive SDR midtone scale");
+      require(std::abs(mid.scale({406, 0, 0}) - 0.5) < 1e-12 &&
+              mid.scale({812, 203, 10}) == 0.25, "map peak and brighter pixels to SDR white");
+      uint16_t base[3]{};
+      const std::array<double, 3> rgb{812, 406, 203};
+      write_gainmap_base(rgb, mid.scale(rgb), base);
+      require(base[0] == 65535 && base[1] > base[2] && base[1] < 49000,
+              "super-white RGB shares a common scale");
+
+      DecodedImage image;
+      image.rgb = {65535, 0, 0};
+      image.alpha = {0};
+      require(GainMapSource(image, "rec2020").curve(1).scale({100, 0, 0}) == 1,
+              "transparent highlights do not raise the SDR base peak");
+      image.alpha[0] = 32768;
+      const GainMapSource source(image, "rec2020");
+      require(std::abs(source.curve(1, true).scale({203, 0, 0}) -
+                       (1.0 + 0.0203 * 0.0203) / 2) < 1e-12, "fixed Reinhard white point");
+      require(source.curve(1).scale(rgb) == GainMapCurve(5000).scale(rgb) &&
+              source.rgb(0)[0] > 9999, "opacity affects the peak but leaves frame RGB straight");
+    }
     const UniqueTempDir temp("hdrbridge-roundtrip");
     const auto& dir = temp.path;
+    {
+      const auto wide = dir / "wide.png";
+      write_png16(wide, 4097, 129, [](unsigned x, unsigned y, unsigned c) {
+        return 25000u + x * 5 + y * 10 + c * 2000;
+      }, PngFixture{});
+      hdrbridge::ConversionOptions grid;
+      grid.mode = "heif-pq10";
+      grid.output_representation = "gainmap";
+      grid.heif_speed = 9;
+      for (int scale : {1, 2}) {
+        grid.gainmap_scale = scale;
+        const auto out = dir / (scale == 1 ? "both-grids.heic" : "base-grid.heic");
+        const auto result = hdrbridge::convert(wide, out, grid);
+        const auto info = hdrbridge::inspect(out);
+        require(result.verification.passed && info.is_grid && info.grid_columns > 1 &&
+                info.width == 4097 && info.height == 129 && info.gain_map_width == 4096u / scale + 1 &&
+                info.gain_map_height == 128u / scale + 1, "HEIC grid and gain map dimensions");
+      }
+      grid.output_representation = "direct";
+      for (const auto* chroma : {"444", "422"}) {
+        grid.chroma = chroma;
+        const auto out = dir / (grid.chroma + ".hif");
+        const auto result = hdrbridge::convert(wide, out, grid);
+        require(result.verification.passed && hdrbridge::inspect(out).is_grid == (grid.chroma == "422"),
+                "HEIF tiling follows chroma sampling");
+      }
+      const auto panorama = dir / "panorama.png";
+      write_png16(panorama, 16385, 129, [](unsigned x, unsigned y, unsigned c) {
+        return 25000u + x + y * 10 + c * 2000;
+      }, PngFixture{});
+      grid.output_representation = "gainmap";
+      grid.chroma = "420";
+      grid.gainmap_scale = 4;
+      grid.bit_depth = grid.gainmap_bit_depth = 8;
+      const auto reduced = hdrbridge::convert(panorama, dir / "panorama.heic", grid);
+      require(reduced.verification.passed && reduced.verification.gain_map_width == 4097 &&
+              reduced.verification.gain_map_height == 33, "reduced HEIC gain map beyond libavif scale limit");
+      grid.bit_depth = grid.gainmap_bit_depth = 10;
+      grid.chroma.clear();
+      grid.heif_grid = false;
+      for (const bool gain : {false, true}) {
+        grid.output_representation = gain ? "gainmap" : "direct";
+        const auto out = dir / (gain ? "single.heic" : "single.hif");
+        const auto result = hdrbridge::convert(wide, out, grid);
+        const auto info = hdrbridge::inspect(out);
+        require(result.verification.passed && !info.is_grid && info.width == 4097 && info.height == 129,
+                "HEIF without automatic tiling");
+      }
+    }
     exr_alpha_roundtrip(dir);
     precision_regression(dir / "precision.png");
     const auto src = dir / "source.png";
     fixture(src);
     require(hdrbridge::inspect(src).asset_kind == "direct-hdr", "HDR classification");
     const auto reference = hdrbridge::decode_preview(src, width);
-    struct Case { const char* mode; const char* name; const char* transfer; const char* gamut; bool gain; int scale; double rmse; };
+    struct Case { const char* mode; const char* name; const char* transfer; const char* gamut; bool gain; int scale; double rmse; bool lossy = false; };
     const Case cases[]{
       {"png-pq16", "direct.png", "pq", "rec2020", false, 2, 0},
       {"png-pq16", "hlg.png", "hlg", "rec2020", false, 2, .01},
       {"jxl-pq16", "direct.jxl", "pq", "rec2020", false, 2, 0},
       {"jxl-pq16", "hlg.jxl", "hlg", "rec2020", false, 2, .01},
+      {"jxl-pq16", "lossy-pq.jxl", "pq", "rec2020", false, 2, .06, true},
+      {"jxl-pq16", "lossy-hlg.jxl", "hlg", "p3", false, 2, .06, true},
+      {"jxl-pq16", "lossy-gain.jxl", "pq", "p3", true, 1, .08, true},
       {"tiff-pq16", "direct.tiff", "pq", "rec2020", false, 2, 0},
       {"avif-pq10", "direct.avif", "pq", "rec2020", false, 2, .06},
       {"jxr-scrgb-fp16", "direct.jxr", "pq", "rec2020", false, 2, 0},
@@ -260,18 +341,31 @@ int main() {
     for (const auto& c : cases) {
       hdrbridge::ConversionOptions options;
       options.mode = c.mode; options.output_transfer = c.transfer; options.output_gamut = c.gamut;
+      if (c.lossy) options.lossless = false;
       options.output_representation = c.gain ? "gainmap" : "direct";
       options.multi_channel_gainmap = c.gain; options.gainmap_scale = c.scale; options.effort = 3;
       const auto path = dir / c.name;
       const auto result = hdrbridge::convert(src, path, options);
       require(result.success && result.verification.passed, std::string(c.name) + " verification");
       require(result.verification.width == width && result.verification.height == height, std::string(c.name) + " metadata dimensions");
-      if (!c.gain && (std::string(c.mode) == "png-pq16" ||
+      if (!c.gain && !c.lossy && (std::string(c.mode) == "png-pq16" ||
                       std::string(c.mode) == "jxl-pq16" ||
                       std::string(c.mode) == "tiff-pq16" ||
                       std::string(c.mode) == "jxr-scrgb-fp16"))
         require(result.verification.exact_roundtrip, std::string(c.name) + " full pixel roundtrip");
       if (c.gain) {
+        if (path.extension() == ".jxl") {
+          std::ifstream input(path, std::ios::binary);
+          const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+          const auto box = bytes.rfind("jhgm");
+          // RGB: version and flags, then two headrooms and five rationals per channel.
+          constexpr size_t metadata_size = 5 + (2 + 3 * 5) * 8;
+          require(box != std::string::npos && bytes.size() - box >= 14 + metadata_size &&
+                  bytes[box + 5] == 0 && static_cast<uint8_t>(bytes[box + 6]) == metadata_size &&
+                  (bytes[box + 11] & 0x08) == 0 &&
+                  bytes.compare(box + 7 + metadata_size + 5, 2, "\xff\x0a") == 0,
+                  "jhgm needs explicit denominators and a naked gain-map codestream");
+        }
         const auto standalone = hdrbridge::verify(path, c.mode);
         require(standalone.passed && standalone.reconstruction_space.empty(),
                 "standalone gain-map verification cannot measure source error");
@@ -304,6 +398,42 @@ int main() {
       }
       hdrbridge::clear_input_cache();
       compare_preview(reference, hdrbridge::decode_preview(path, width), c.rmse, c.name);
+    }
+    {
+      using namespace hdrbridge;
+      ConversionOptions o;
+      o.mode = "jxl-pq16";
+      o.output_gamut = "rec2020";
+      o.output_representation = "gainmap";
+      o.luma_mode = "mult";
+      o.luma_multiplier = 0.2;
+      o.preserve_sdr_base = true;
+      const auto original = dir / "gain-full.jxl";
+      const auto kept = dir / "retained.jxl";
+      require(convert(original, kept, o).verification.passed, "preserved SDR base");
+      const auto before = detail::decode_input_uncached(original, {}, nullptr, {}, true);
+      const auto after = detail::decode_input_uncached(kept, {}, nullptr, {}, true);
+      require(before.rgb == after.rgb && !after.rgb.empty(), "dimming changed the retained base");
+      o.preserve_sdr_base = false;
+      const auto generated = dir / "generated.jxl";
+      convert(original, generated, o);
+      compare_preview(decode_preview(generated, width), decode_preview(kept, width), .002, "signed gain");
+    }
+    {
+      using namespace hdrbridge;
+      const auto gray = dir / "gray.png";
+      write_png16(gray, width, height, [](unsigned, unsigned, unsigned) { return 34000u; }, PngFixture{});
+      ConversionOptions o;
+      o.output_representation = "gainmap";
+      o.reinhard_base = true;
+      for (const auto mode : {"avif-pq10", "heif-pq10"}) {
+        o.mode = mode;
+        const auto out = dir / (o.mode == "avif-pq10" ? "gray.avif" : "gray.heic");
+        convert(gray, out, o);
+        const auto decoded = detail::decode_input_uncached(out, {}, nullptr, {});
+        require(!decoded.rgb.empty() && std::abs(int(decoded.rgb.front()) - 34000) < 300,
+                o.mode + " lost Reinhard gain below SDR white");
+      }
     }
     // Saturated P3 red leaves very little blue after conversion to Rec.2020.
     fixture(dir / "red.png", false, false, true);

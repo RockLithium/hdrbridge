@@ -24,7 +24,9 @@ final class SettingsPage extends Dialog {
   private final String originalLanguage;
   final Spinner format;
   final Spinner resolution;
-  private final Button apply;
+  private final Spinner baseCurve;
+  private final CheckBox keepBase;
+  private final Button apply, reset;
   private final TextView[] tabs=new TextView[4];
   private final ScrollView[] pages=new ScrollView[4];
   private final FramePicker picker;
@@ -41,7 +43,22 @@ final class SettingsPage extends Dialog {
           new android.graphics.Rect(0,0,tabs[index].getWidth(),tabs[index].getHeight())));
     }
   }
+  void saveDraft(android.os.Bundle state) {
+    state.putLong("settingsFrame",frame.pack());
+    state.putInt("settingsPage",page);
+    state.putInt("settingsResolution", resolution.getSelectedItemPosition());
+    state.putInt("settingsFormat", format.getSelectedItemPosition());
+    state.putString("settingsLanguage", UiStrings.language(host));
+    state.putInt("settingsAppearance", appearance.getSelectedItemPosition());
+    state.putInt("settingsBaseCurve", baseCurve.getSelectedItemPosition());
+    state.putBoolean("settingsKeepBase", keepBase.isChecked());
+  }
   void restore(android.os.Bundle state) {
+    resolution.setSelection(state.getInt("settingsResolution"));
+    format.setSelection(state.getInt("settingsFormat"));
+    appearance.setSelection(state.getInt("settingsAppearance", appearance.getSelectedItemPosition()));
+    baseCurve.setSelection(state.getInt("settingsBaseCurve", baseCurve.getSelectedItemPosition()));
+    keepBase.setChecked(state.getBoolean("settingsKeepBase", keepBase.isChecked()));
     frame.unpack(state.getLong("settingsFrame",frame.pack()));
     picker.build();
     selectPage(state.getInt("settingsPage",0));
@@ -59,10 +76,22 @@ final class SettingsPage extends Dialog {
     root.setFitsSystemWindows(true);
     root.setOrientation(LinearLayout.VERTICAL);
     setContentView(root);
-    panel = root;
+    panel = new LinearLayout(host);
+    panel.setGravity(Gravity.CENTER_VERTICAL);
+    panel.setPadding(dp(20), dp(8), dp(20), 0);
+    root.addView(panel, -1, -2);
     TextView title = label("Settings");
     title.setTextSize(landscape ? 18 : 20);
-    title.setPadding(dp(20), dp(16), dp(20), dp(6));
+    title.setPadding(0, 0, 0, 0);
+    title.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+    reset = action("Reset settings", () -> new AlertDialog.Builder(host)
+        .setTitle(host.t("Reset settings?"))
+        .setMessage(host.t("Restore defaults for all settings tabs."))
+        .setNegativeButton(host.t("Cancel"), null)
+        .setPositiveButton(host.t("Reset"), (dialog, which) -> resetDraft()).show());
+    reset.setLayoutParams(new LinearLayout.LayoutParams(-2, dp(landscape ? 32 : 36)));
+    reset.setPadding(dp(12), 0, dp(12), 0);
+    reset.setTag("settings_reset");
     LinearLayout body=new LinearLayout(host);
     body.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
     root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
@@ -105,6 +134,13 @@ final class SettingsPage extends Dialog {
     format = choice("Working format", new String[]{"Rec.2020 PQ16", "Rec.2020 Linear FP32"}, fp32 ? 1 : 0);
     resolution = choice("Scope resolution", new String[]{"Auto", "Low", "Medium", "High"},
         prefs.getInt("scope_resolution", 0));
+    baseCurve = choice("SDR base", new String[]{"Adaptive", "Reinhard"},
+        prefs.getBoolean("reinhard_base", false) ? 1 : 0);
+    keepBase = new CheckBox(host);
+    host.text(keepBase, "Preserve SDR base");
+    keepBase.setTextColor(host.getColor(R.color.button_text));
+    keepBase.setChecked(prefs.getBoolean("preserve_sdr_base", false));
+    panel.addView(keepBase, -1, dp(44));
     panel=column(2);
     frame.load(prefs);
     picker=new FramePicker(host,frame,true,null,this::refresh);
@@ -130,10 +166,11 @@ final class SettingsPage extends Dialog {
       public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
         if (!isShowing()) return;
         if (parent == language) {
-          host.setLanguage(UiStrings.tagAt(position));
-          picker.build();
-          ((ArrayAdapter<?>) resolution.getAdapter()).notifyDataSetChanged();
-          ((ArrayAdapter<?>) appearance.getAdapter()).notifyDataSetChanged();
+          String tag = UiStrings.tagAt(position);
+          if (!tag.equals(UiStrings.language(host))) {
+            previewLanguage(tag);
+            picker.build();
+          }
         } else if (parent == appearance) {
           host.previewAppearance(position);
         }
@@ -144,6 +181,8 @@ final class SettingsPage extends Dialog {
     appearance.setOnItemSelectedListener(listener);
     format.setOnItemSelectedListener(listener);
     resolution.setOnItemSelectedListener(listener);
+    baseCurve.setOnItemSelectedListener(listener);
+    keepBase.setOnCheckedChangeListener((button, checked) -> refresh());
     refresh();
   }
 
@@ -196,15 +235,43 @@ final class SettingsPage extends Dialog {
     return button;
   }
 
+  private void previewLanguage(String tag) {
+    host.setLanguage(tag);
+    ((ArrayAdapter<?>) baseCurve.getAdapter()).notifyDataSetChanged();
+    ((ArrayAdapter<?>) resolution.getAdapter()).notifyDataSetChanged();
+    ((ArrayAdapter<?>) appearance.getAdapter()).notifyDataSetChanged();
+  }
+
+  private void resetDraft() {
+    if (host.model.running) return;
+    java.util.Locale locale = android.content.res.Resources.getSystem().getConfiguration().getLocales().get(0);
+    String tag = UiStrings.defaultLanguage(locale);
+    language.setSelection(UiStrings.indexOf(tag));
+    format.setSelection(0);
+    resolution.setSelection(0);
+    baseCurve.setSelection(0);
+    keepBase.setChecked(false);
+    frame.unpack(new FramePrefs().pack());
+    // Hidden General controls may defer selection callbacks until the next layout.
+    previewLanguage(tag);
+    picker.build();
+    appearance.setSelection(0);
+    refresh();
+    if (pages[0].getVisibility() == View.GONE) host.previewAppearance(0);
+  }
+
   void refresh() {
+    reset.setEnabled(!host.model.running);
     boolean fp = format.getSelectedItemPosition() == 1;
     format.setEnabled(!host.model.running);
     format.setAlpha(host.model.running ? .5f : 1f);
-    apply.setEnabled(dirty() && (!host.model.running || fp == host.model.fp32));
+    apply.setEnabled(!host.model.running || fp == host.model.fp32);
   }
 
   boolean dirty() {
     return frame.changed(prefs) || !originalLanguage.equals(UiStrings.tagAt(language.getSelectedItemPosition()))
+        || keepBase.isChecked() != prefs.getBoolean("preserve_sdr_base", false)
+        || (baseCurve.getSelectedItemPosition() == 1) != prefs.getBoolean("reinhard_base", false)
         || resolution.getSelectedItemPosition() != prefs.getInt("scope_resolution", 0)
         || appearance.getSelectedItemPosition() != prefs.getInt("appearance", 0)
         || (format.getSelectedItemPosition() == 1) != host.model.fp32;
@@ -224,7 +291,7 @@ final class SettingsPage extends Dialog {
 
   private void finish(boolean save, Runnable after) {
     boolean changed = false;
-    if (save) {
+    if (save && dirty()) {
       boolean fp = format.getSelectedItemPosition() == 1;
       synchronized (host.model) {
         changed = host.model.fp32 != fp;
@@ -235,6 +302,8 @@ final class SettingsPage extends Dialog {
       String lang = UiStrings.tagAt(language.getSelectedItemPosition());
       host.setLanguage(lang);
       prefs.edit().putString(UiStrings.LANGUAGE, lang)
+          .putBoolean("preserve_sdr_base", keepBase.isChecked())
+          .putBoolean("reinhard_base", baseCurve.getSelectedItemPosition() == 1)
           .putInt("scope_resolution", resolution.getSelectedItemPosition())
           .putInt("appearance", appearance.getSelectedItemPosition())
           .putBoolean("linear_fp32", fp).apply();

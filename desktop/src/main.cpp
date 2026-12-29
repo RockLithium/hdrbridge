@@ -160,6 +160,8 @@ enum ControlId {
   ,IDC_LUMA_RESET
   ,IDC_PHOTO_FRAME
   ,IDC_RIGHT_SPLITTER
+  ,IDC_DEPTH
+  ,IDC_CHROMA
 };
 
 enum class QueueStatus { pending, running, success, skipped, failed };
@@ -394,8 +396,8 @@ struct SourceColors {
 };
 
 // IDs 7 and 8 belong to retired frame settings.
-constexpr int kExr = 9;
-constexpr int kFormatOrder[] = {0, 1, 5, 3, 2, 4, kExr, 6};
+constexpr int kExr = 9, kHeif = 10;
+constexpr int kFormatOrder[] = {0, 1, 5, kHeif, 3, 2, 4, kExr, 6};
 constexpr const char* kExrSpaces[]{"rec2020","aces","acescg","p3","prophoto","srgb"};
 constexpr const wchar_t* kExrLabels[]{
     HB_UI("Linear Rec.2020"), L"ACES", L"ACEScg", HB_UI("Linear Display P3"),
@@ -496,6 +498,7 @@ struct AppState {
   HWND representation = nullptr;
   HWND gainmap_resolution = nullptr;
   HWND gainmap_channels = nullptr;
+  HWND depth = nullptr, chroma = nullptr;
   HWND tiff_compression = nullptr;
   HWND gainmap_export_format = nullptr;
   HWND source_folder = nullptr;
@@ -585,9 +588,10 @@ struct AppState {
   HWND settings_window = nullptr;
   bool install_after_settings = false;
   HWND update_owner() const { return settings_window ? settings_window : window; }
-  HWND working_format_control = nullptr;
+  HWND working_format_control = nullptr, reset_settings_control = nullptr;
   DWORD appearance = 0;
   DWORD scope_resolution = 0;
+  DWORD base_settings = 0;
   bool dark = false;
   int right_panel_width = 620;
   int tri_left_width = 500;
@@ -606,6 +610,13 @@ struct AppState {
     int frame_png_compression = 4;
     int frame_avif_quality = 95;
     int transfer = 0;
+    struct Encoding {
+      int depth = 10;
+      std::string chroma = "444";
+    };
+    Encoding direct, gainmap;
+    Encoding& encoding() { return transfer == 2 ? gainmap : direct; }
+    const Encoding& encoding() const { return transfer == 2 ? gainmap : direct; }
     int scale_index = 2;
     int channels = 1;
     int extraction = 0;
@@ -618,14 +629,14 @@ struct AppState {
     std::string frame_format = "jpeg";
     std::wstring suffix;
   };
-  std::array<DesktopFormatOptions, kExr+1> format_options{};
+  std::array<DesktopFormatOptions, kHeif+1> format_options{};
   bool has_main_backup = false;
   int backup_active_format = 0;
   bool backup_use_suffix = true;
   bool backup_use_source_folder = true;
   std::filesystem::path backup_selected_folder;
   int backup_collision = 0;
-  std::array<DesktopFormatOptions, kExr+1> backup_format_options{};
+  std::array<DesktopFormatOptions, kHeif+1> backup_format_options{};
   PreviewWorker preview_worker;
   std::shared_ptr<std::atomic_bool> preview_cancel;
   uint64_t preview_generation = 0;
@@ -1344,7 +1355,7 @@ int saved_index(const wchar_t* name, int fallback, int maximum) {
 
 std::wstring control_text(HWND control);
 
-std::wstring default_suffix_for_format(int format_index, int transfer_index) {
+std::wstring default_suffix_for_format(int format_index, int transfer_index, int depth = 10) {
   switch (format_index) {
     case 0: return L"_ultrahdr";
     case 1: return transfer_index == 1 ? L"_hdr-hlg" : L"_hdr-pq16";
@@ -1352,8 +1363,9 @@ std::wstring default_suffix_for_format(int format_index, int transfer_index) {
     case 3: return transfer_index == 2 ? L"_gainmap" :
         transfer_index == 1 ? L"_hlg16" : L"_pq16";
     case 4: return L"_scrgb-fp16";
+    case kHeif:
     case 5: return transfer_index == 2 ? L"_gainmap" :
-        transfer_index == 1 ? L"_direct-hlg10" : L"_direct-pq10";
+        (transfer_index == 1 ? L"_direct-hlg" : L"_direct-pq") + std::to_wstring(depth);
     case kExr: return L"_linear";
     case 6: return L"_gainmap";
     default: return L"_ultrahdr";
@@ -1362,9 +1374,10 @@ std::wstring default_suffix_for_format(int format_index, int transfer_index) {
 
 AppState::DesktopFormatOptions default_format_options(int format) {
   AppState::DesktopFormatOptions opt;
-  constexpr int kDefaultQuality[] = {95, 4, 6, 90, 95, 95, 95, 0, 0, 4};
-  const int idx = std::clamp(format, 0, kExr);
+  constexpr int kDefaultQuality[] = {95, 4, 6, 95, 95, 95, 95, 0, 0, 4, 90};
+  const int idx = std::clamp(format, 0, kHeif);
   opt.quality = kDefaultQuality[idx];
+  if (idx == kHeif) opt.gainmap.chroma = "420";
   opt.frame_png_compression = 4;
   opt.frame_avif_quality = 95;
   opt.transfer = 0;
@@ -1378,16 +1391,16 @@ AppState::DesktopFormatOptions default_format_options(int format) {
   opt.direct_gamut = "rec2020";
   opt.gainmap_gamut = "p3";
   opt.frame_format = "jpeg";
-  opt.suffix = default_suffix_for_format(idx, opt.transfer);
+  opt.suffix = default_suffix_for_format(idx, opt.transfer, opt.direct.depth);
   return opt;
 }
 
 bool is_gainmap_options(int format, const AppState::DesktopFormatOptions& opt) {
-  return format == 0 || ((format == 3 || format == 5) && opt.transfer == 2);
+  return format == 0 || ((format == 3 || format == 5 || format == kHeif) && opt.transfer == 2);
 }
 
-bool has_selectable_gamut(int format, const AppState::DesktopFormatOptions& /*opt*/) {
-  return format == kExr || format == 1 || format == 2 || format == 3 || format == 5;
+bool has_selectable_gamut(int format, const AppState::DesktopFormatOptions&) {
+  return format == kExr || format == 1 || format == 2 || format == 3 || format == 5 || format == kHeif;
 }
 
 std::string active_gamut_for(int format, const AppState::DesktopFormatOptions& opt) {
@@ -1406,12 +1419,12 @@ bool is_effective_lossless(int format, const AppState::DesktopFormatOptions& opt
   return format == kExr || format == 1 || format == 2 || ((format == 3 || format == 4) && opt.lossless);
 }
 
-bool is_compression_slider(int format, const AppState::DesktopFormatOptions& /*opt*/) {
+bool is_compression_slider(int format, const AppState::DesktopFormatOptions&) {
   return format == kExr || format == 1 || format == 2;
 }
 
 LRESULT CALLBACK quality_slider_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
-                                         UINT_PTR id, DWORD_PTR /*data*/) {
+                                         UINT_PTR id, DWORD_PTR) {
   if (msg == WM_NCDESTROY) {
     RemoveWindowSubclass(hwnd, quality_slider_subclass, id);
   } else if (msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN || msg == WM_MOUSEWHEEL) {
@@ -1446,18 +1459,18 @@ LRESULT CALLBACK quality_slider_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
   return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-int& active_encoding_value(int /*format*/, AppState::DesktopFormatOptions& opt) {
+int& active_encoding_value(int, AppState::DesktopFormatOptions& opt) {
   return opt.quality;
 }
 
-int active_encoding_value(int /*format*/, const AppState::DesktopFormatOptions& opt) {
+int active_encoding_value(int, const AppState::DesktopFormatOptions& opt) {
   return opt.quality;
 }
 
 void carry_custom_suffix(int previous_format, const AppState::DesktopFormatOptions& previous,
                          int target_format, AppState::DesktopFormatOptions& target) {
   if (previous_format != target_format &&
-      previous.suffix != default_suffix_for_format(previous_format, previous.transfer)) {
+      previous.suffix != default_suffix_for_format(previous_format, previous.transfer, previous.direct.depth)) {
     target.suffix = previous.suffix;
   }
 }
@@ -1500,19 +1513,29 @@ void load_conversion_settings(AppState* state) {
         if (parsed.is_object()) {
           loaded_v3 = true;
           const int raw_format = json_int(parsed, "activeFormat", 0);
-          state->active_format = ((raw_format >= 0 && raw_format <= 6) || raw_format == kExr) ? raw_format : 0;
+          state->active_format = ((raw_format >= 0 && raw_format <= 6) || raw_format == kExr || raw_format == kHeif) ? raw_format : 0;
           state->use_suffix_enabled = json_bool(parsed, "useSuffix", true);
           const auto formats_it = parsed.find("formats");
           if (formats_it != parsed.end() && formats_it->is_array()) {
             const auto& formats = *formats_it;
-            for (size_t i = 0; i < formats.size() && i <= kExr; ++i) {
+            for (size_t i = 0; i < formats.size() && i <= kHeif; ++i) {
               if (!formats[i].is_object()) continue;
               const auto& entry = formats[i];
               auto& opt = state->format_options[i];
-              const int max_transfer = (i == 3 || i == 5) ? 2 : ((i == 1 || i == kExr) ? 1 : 0);
+              const int max_transfer = (i == 3 || i == 5 || i == kHeif) ? 2 : ((i == 1 || i == kExr) ? 1 : 0);
               opt.transfer = std::clamp(json_int(entry, "transfer", opt.transfer), 0, max_transfer);
               opt.quality = std::clamp(json_int(entry, "quality", opt.quality), 1,
                                        (i == 1 || i == 2 || i == kExr) ? 9 : 100);
+              if (i == 5 || i == kHeif) {
+                auto load = [&](auto& enc, const char* depth, const char* chroma, bool allow8) {
+                  const int bits = json_int(entry, depth, 10);
+                  enc.depth = bits == 12 || (allow8 && bits == 8) ? bits : 10;
+                  if (entry.contains(chroma) && (entry[chroma] == "444" || entry[chroma] == "422" || entry[chroma] == "420"))
+                    enc.chroma = entry[chroma].get<std::string>();
+                };
+                load(opt.direct, "directDepth", "directChroma", false);
+                load(opt.gainmap, "gainmapDepth", "gainmapChroma", i == kHeif);
+              }
               opt.scale_index = std::clamp(json_int(entry, "scaleIndex", opt.scale_index), 0, 2);
               opt.channels = std::clamp(json_int(entry, "channels", opt.channels), 0, 1);
               opt.extraction = std::clamp(json_int(entry, "extraction", opt.extraction), 0, 3);
@@ -1528,7 +1551,7 @@ void load_conversion_settings(AppState* state) {
               if (suffix_it != entry.end() && suffix_it->is_string()) {
                 opt.suffix = widen(suffix_it->get<std::string>());
               } else {
-                opt.suffix = default_suffix_for_format(static_cast<int>(i), opt.transfer);
+                opt.suffix = default_suffix_for_format(static_cast<int>(i), opt.transfer, opt.direct.depth);
               }
             }
           }
@@ -1562,7 +1585,7 @@ void load_conversion_settings(AppState* state) {
     const bool tiff_compressed = saved_index(L"TiffCompressed", 1, 1) != 0;
     const int gm_export = saved_index(L"GainMapExportFormat", 0, 3);
     constexpr size_t legacy_index_for_new[] = {0, 1, 5, 2, 3, 4, 6};
-    std::array<int, 9> legacy_enc{95, 4, 6, 90, 95, 95, 95, 95, 4};
+    std::array<int, 9> legacy_enc{95, 4, 6, 95, 95, 95, 95, 95, 4};
     for (size_t index = 0; index < legacy_enc.size(); ++index) {
       const size_t stored_index = legacy_order && index < 7 ? legacy_index_for_new[index] : index;
       const std::wstring name = L"EncodingValue" + std::to_wstring(stored_index);
@@ -1583,14 +1606,14 @@ void load_conversion_settings(AppState* state) {
       opt.extraction = gm_export;
       if (i == 3 || i == 4) opt.lossless = lossless;
       if (i == saved_format) {
-        const int max_transfer = (i == 3 || i == 5) ? 2 : (i == 1 ? 1 : 0);
+        const int max_transfer = (i == 3 || i == 5 || i == kHeif) ? 2 : (i == 1 ? 1 : 0);
         opt.transfer = std::clamp(legacy_transfer, 0, max_transfer);
         if (legacy_gamut_cicp == 12 || legacy_gamut_cicp == 9) {
           if (is_gainmap_options(i, opt)) opt.gainmap_gamut = legacy_gamut_cicp == 12 ? "p3" : "rec2020";
           else opt.direct_gamut = legacy_gamut_cicp == 12 ? "p3" : "rec2020";
         }
       }
-      opt.suffix = default_suffix_for_format(i, opt.transfer);
+      opt.suffix = default_suffix_for_format(i, opt.transfer, opt.direct.depth);
     }
   }
   select_format(state->format, state->active_format);
@@ -1636,7 +1659,7 @@ void save_layout(AppState* state) {
   auto saved_options = state->has_main_backup ? state->backup_format_options : state->format_options;
   const int format_index = state->has_main_backup
       ? state->backup_active_format
-      : std::clamp(selected_format(state->format), 0, kExr);
+      : std::clamp(selected_format(state->format), 0, kHeif);
   const bool use_suffix_to_save = state->has_main_backup
       ? state->backup_use_suffix
       : (SendMessageW(state->use_suffix, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -1657,13 +1680,15 @@ void save_layout(AppState* state) {
   payload["activeFormat"] = format_index;
   payload["useSuffix"] = use_suffix_to_save;
   nlohmann::json formats = nlohmann::json::array();
-  for (size_t i = 0; i <= kExr; ++i) {
+  for (size_t i = 0; i <= kHeif; ++i) {
     const auto& opt = saved_options[i];
     formats.push_back({
         {"quality", opt.quality},
         {"framePngCompression", opt.frame_png_compression},
         {"frameAvifQuality", opt.frame_avif_quality},
         {"transfer", opt.transfer},
+        {"directDepth", opt.direct.depth}, {"directChroma", opt.direct.chroma},
+        {"gainmapDepth", opt.gainmap.depth}, {"gainmapChroma", opt.gainmap.chroma},
         {"scaleIndex", opt.scale_index},
         {"channels", opt.channels},
         {"extraction", opt.extraction},
@@ -2374,6 +2399,7 @@ std::wstring mode_for_index(int index) {
     case 3: return L"jxl-pq16";
     case 4: return L"jxr-scrgb-fp16";
     case 5: return L"avif-pq10";
+    case kHeif: return L"heif-pq10";
     case kExr: return L"exr";
     case 6: return L"gainmap-extract";
     default: return L"ultrahdr";
@@ -2385,6 +2411,7 @@ int index_for_mode(const std::wstring& mode) {
   if (mode == L"tiff-pq16") return 2;
   if (mode == L"jxl-pq16") return 3;
   if (mode == L"jxr-scrgb-fp16") return 4;
+  if (mode == L"heif-pq10") return kHeif;
   if (mode == L"avif-pq10") return 5;
   if (mode == L"exr") return kExr;
   if (mode == L"gainmap-extract") return 6;
@@ -2396,6 +2423,7 @@ std::wstring format_label_for_mode(const std::wstring& mode) {
   if (mode == L"png-pq16") return L"HDR PNG";
   if (mode == L"jxl-pq16") return L"JPEG XL";
   if (mode == L"jxr-scrgb-fp16") return L"JPEG XR FP16";
+  if (mode == L"heif-pq10") return L"HDR HEIF";
   if (mode == L"avif-pq10") return L"HDR AVIF";
   if (mode == L"exr") return L"OpenEXR";
   if (mode == L"tiff-pq16") return L"HDR TIFF";
@@ -2417,7 +2445,7 @@ std::wstring task_summary(const ConversionTask& task) {
   else if (task.status == QueueStatus::failed) marker = HB_UI("Failed");
   std::wstring output_label = format_label_for_mode(task.options.mode);
   if (task.options.conversion.output_representation == "gainmap" &&
-      (task.options.mode == L"jxl-pq16" || task.options.mode == L"avif-pq10")) {
+      (task.options.mode == L"jxl-pq16" || task.options.mode == L"avif-pq10" || task.options.mode == L"heif-pq10")) {
     output_label += HB_UI(" (Gain Map)");
   }
   if (task.options.conversion.photo_frame) {
@@ -2439,41 +2467,6 @@ std::wstring task_summary(const ConversionTask& task) {
 
 void sync_task_list(AppState* state) {
   state->tasks_view.set_count(state->conversion_tasks.size());
-}
-
-std::wstring suffix_for_mode(const std::wstring& mode, bool hlg = false,
-                             bool gainmap = false) {
-  if (mode == L"jxr-scrgb-fp16") return L"_scrgb-fp16.jxr";
-  if (mode == L"ultrahdr") return L"_ultrahdr.jpg";
-  if (mode == L"png-pq16") return hlg ? L"_hdr-hlg.png" : L"_hdr-pq16.png";
-  if (mode == L"exr") return L"_linear.exr";
-  if (mode == L"tiff-pq16") return L"_hdr-pq16.tif";
-  if (mode == L"avif-pq10") return gainmap ? L"_gainmap.avif" :
-      hlg ? L"_direct-hlg10.avif" : L"_direct-pq10.avif";
-  if (mode == L"gainmap-extract") return L"_gainmap";
-  return gainmap ? L"_gainmap.jxl" : hlg ? L"_hlg16.jxl" : L"_pq16.jxl";
-}
-
-std::wstring default_suffix_for_ui(int format_index, int transfer_index) {
-  const auto mode = mode_for_index(format_index);
-  if (mode == L"gainmap-extract") return L"_gainmap";
-  const bool repr_output = format_index == 3 || format_index == 5;
-  const bool repr_gainmap = repr_output && transfer_index == 2;
-  const bool transfer_output = (format_index == 1 || repr_output) && !repr_gainmap;
-  const bool hlg = transfer_index == 1 && transfer_output;
-  const auto complete = suffix_for_mode(mode, hlg, repr_gainmap);
-  const auto extension = hdrbridge::desktop::extension_for_mode(mode);
-  return complete.substr(0, complete.size() - extension.size());
-}
-
-bool is_known_default_suffix(const std::wstring& suffix) {
-  static constexpr const wchar_t* kDefaults[] = {
-      L"_linear", L"_ultrahdr", L"_hdr-pq16", L"_hdr-hlg", L"_pq16", L"_hlg16",
-      L"_gainmap", L"_scrgb-fp16", L"_direct-pq10", L"_direct-hlg10", L"_frame"};
-  for (const wchar_t* candidate : kDefaults) {
-    if (suffix == candidate) return true;
-  }
-  return false;
 }
 
 std::wstring control_text(HWND control) {
@@ -2532,6 +2525,7 @@ void update_output_preview(AppState* state) {
         ? control_text(state->name_suffix) : L"";
     const int format_index = selected_format(state->format);
     request.mode = mode_for_index(format_index);
+    request.gainmap = SendMessageW(state->transfer, CB_GETCURSEL, 0, 0) == 2;
     const int gainmap_format = static_cast<int>(SendMessageW(
         state->gainmap_export_format, CB_GETCURSEL, 0, 0));
     request.gainmap_export_format = gainmap_format == 1 ? L"png" :
@@ -2593,7 +2587,7 @@ void sync_frame(AppState* s) {
 TaskOptions capture_task_options(AppState* state) {
   TaskOptions captured;
   const int index = std::clamp(
-      selected_format(state->format), 0, kExr);
+      selected_format(state->format), 0, kHeif);
   const auto& opt = state->format_options[static_cast<size_t>(index)];
   captured.mode = mode_for_index(index);
   auto& options = captured.conversion;
@@ -2626,12 +2620,16 @@ TaskOptions capture_task_options(AppState* state) {
   }
   constexpr int scales[] = {4, 2, 1};
   options.gainmap_scale = scales[std::clamp(opt.scale_index, 0, 2)];
-  const bool non_jpeg_gainmap = (index == 3 || index == 5) && opt.transfer == 2;
+  const bool non_jpeg_gainmap = (index == 3 || index == 5 || index == kHeif) && opt.transfer == 2;
+  if (index == 5 || index == kHeif) {
+    options.bit_depth = options.gainmap_bit_depth = opt.encoding().depth;
+    options.chroma = opt.encoding().chroma;
+  }
   options.multi_channel_gainmap = non_jpeg_gainmap || opt.channels == 1;
   options.output_gamut = active_gamut_for(index, opt);
   options.output_representation = non_jpeg_gainmap ? "gainmap" : "direct";
   options.output_transfer =
-      (index == 1 || index == 3 || index == 5) &&
+      (index == 1 || index == 3 || index == 5 || index == kHeif) &&
       opt.transfer == 1 ? "hlg" : "pq";
   options.overwrite = SendMessageW(state->collision, CB_GETCURSEL, 0, 0) == 1;
   options.gainmap_export_format = opt.extraction == 1 ? "png" :
@@ -2667,6 +2665,7 @@ std::filesystem::path task_output_path(const std::filesystem::path& source,
   request.base_name = options.base_name.empty() ? source.stem().wstring() : options.base_name;
   request.suffix = options.use_suffix ? options.suffix : L"";
   request.mode = options.mode;
+  request.gainmap = options.conversion.output_representation == "gainmap";
   request.gainmap_export_format = widen(options.conversion.gainmap_export_format);
   request.collision = options.collision;
   return hdrbridge::desktop::resolve_output_path(request, proposed);
@@ -2854,9 +2853,9 @@ void add_or_update_task(AppState* state) {
   }
 }
 
-void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
+void update_mode_ui(AppState* state, bool) {
   const int index = std::clamp(
-      selected_format(state->format), 0, kExr);
+      selected_format(state->format), 0, kHeif);
   state->active_format = index;
   auto& opt = state->format_options[static_cast<size_t>(index)];
 
@@ -2864,7 +2863,7 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   if (index == 2 || index == kExr) {
     ui::send(state->tiff_compression, CB_RESETCONTENT, 0, 0);
     ui::send(state->tiff_compression, CB_ADDSTRING, 0,
-             reinterpret_cast<LPARAM>(index == kExr ? L"Deflate" : HB_UI("Compression: Deflate — default")));
+             reinterpret_cast<LPARAM>(index == kExr ? L"Deflate" : HB_UI("Compression: Deflate")));
     ui::send(state->tiff_compression, CB_ADDSTRING, 0,
              reinterpret_cast<LPARAM>(index == kExr ? HB_UI("Uncompressed") : HB_UI("Compression: Uncompressed")));
     SendMessageW(state->tiff_compression, CB_SETCURSEL, opt.compressed ? 0 : 1, 0);
@@ -2885,10 +2884,10 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   EnableWindow(state->copy_xmp, meta_allowed);
   update_luma_summary(state);
 
-  const bool representation_output = index == 3 || index == 5;
+  const bool representation_output = index == 3 || index == 5 || index == kHeif;
   const int transfer_index = std::clamp(opt.transfer, 0, representation_output ? 2 : 1);
   ui::send(state->transfer, CB_RESETCONTENT, 0, 0);
-  ui::send(state->transfer, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(index == kExr ? L"FP16" : HB_UI("PQ / ST2084 — default")));
+  ui::send(state->transfer, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(index == kExr ? L"FP16" : HB_UI("PQ / ST2084")));
   ui::send(state->transfer, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(index == kExr ? L"FP32" : L"HLG"));
   if (representation_output) {
     ui::send(state->transfer, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Gain Map")));
@@ -2900,14 +2899,26 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   const bool gainmap_output = ultrahdr_output ||
       (representation_output && representation_index == 1);
   const bool transfer_output =
-      (index == 1 || index == 3 || index == 5) && !gainmap_output;
+      (index == 1 || index == 3 || index == 5 || index == kHeif) && !gainmap_output;
   ShowWindow(state->transfer, (index == kExr || transfer_output || representation_output) ? SW_SHOW : SW_HIDE);
   ShowWindow(state->representation, SW_HIDE);
   ShowWindow(state->lossless, SW_SHOW);
   ShowWindow(state->quality, SW_SHOW);
   ShowWindow(state->quality_value, SW_SHOW);
   ShowWindow(state->gainmap_resolution, gainmap_output ? SW_SHOW : SW_HIDE);
-  ShowWindow(state->gainmap_channels, gainmap_output ? SW_SHOW : SW_HIDE);
+  ShowWindow(state->gainmap_channels, ultrahdr_output ? SW_SHOW : SW_HIDE);
+  if (index == 5 || index == kHeif) {
+    ui::send(state->depth, CB_RESETCONTENT, 0, 0);
+    for (int bits : {8, 10, 12}) {
+      if (bits == 8 && !(index == kHeif && gainmap_output)) continue;
+      const auto label = std::to_wstring(bits) + L"-bit";
+      const auto item = ui::send(state->depth, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+      SendMessageW(state->depth, CB_SETITEMDATA, item, bits);
+      if (opt.encoding().depth == bits) SendMessageW(state->depth, CB_SETCURSEL, item, 0);
+    }
+    const auto& sampling = opt.encoding().chroma;
+    SendMessageW(state->chroma, CB_SETCURSEL, sampling == "420" ? 2 : sampling == "422" ? 1 : 0, 0);
+  }
   ShowWindow(state->tiff_compression, (index == 2 || index == kExr) ? SW_SHOW : SW_HIDE);
   ShowWindow(state->gainmap_export_format, index == 6 ? SW_SHOW : SW_HIDE);
   const bool selectable_gamut = has_selectable_gamut(index, opt);
@@ -2923,10 +2934,10 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
   } else if (ultrahdr_output) {
     add_gamut(L"Display P3", 12);
   } else if (gainmap_output) {
-    add_gamut(HB_UI("Display P3 — default"), 12);
+    add_gamut(HB_UI("Display P3"), 12);
     add_gamut(L"Rec.2020", 9);
   } else {
-    add_gamut(HB_UI("Rec.2020 — default"), 9);
+    add_gamut(HB_UI("Rec.2020"), 9);
     add_gamut(L"Display P3", 12);
   }
   const int desired_gamut = index == kExr
@@ -2967,7 +2978,7 @@ void update_mode_ui(AppState* state, bool /*restore_saved_gamut*/) {
                    (std::to_wstring(value) + (compression ? L"" : L"%")).c_str());
     state->last_encoding_format = index;
   }
-  const bool lossy = index == 0 || index == 5 || !lossless_checked;
+  const bool lossy = index == 0 || index == 5 || index == kHeif || !lossless_checked;
   const bool compression_level_enabled = (index != 2 && index != kExr) || opt.compressed;
   const bool gainmap_jpeg = index == 6 && opt.extraction == 3;
   EnableWindow(state->quality, ((lossy || compression) && index != 6 || gainmap_jpeg) &&
@@ -3037,7 +3048,7 @@ void layout(AppState* s, int width, int height) {
                      s->queue_label, s->open, s->remove, s->clear, s->queue,
                      s->source_path, s->files_splitter, s->inspector_label, s->inspector,
                      s->output_label, s->format, s->representation, s->gamut, s->transfer,
-                     s->gainmap_resolution, s->gainmap_channels, s->tiff_compression,
+                     s->gainmap_resolution, s->gainmap_channels, s->depth, s->chroma, s->tiff_compression,
                      s->gainmap_export_format,
                      s->lossless, s->copy_exif, s->copy_xmp, s->photo_frame_check,
                      s->quality, s->quality_value, s->source_folder, s->choose_folder,
@@ -3090,12 +3101,12 @@ void layout(AppState* s, int width, int height) {
   const bool show_right = !tri || (!s->right_collapsed && (!single || !s->prefer_left));
 
   const int format_index = selected_format(s->format);
-  const auto& opt = s->format_options[static_cast<size_t>(std::clamp(format_index, 0, kExr))];
-  const bool rep_out = format_index == 3 || format_index == 5;
+  const auto& opt = s->format_options[static_cast<size_t>(std::clamp(format_index, 0, kHeif))];
+  const bool rep_out = format_index == 3 || format_index == 5 || format_index == kHeif;
   const int tr_idx = std::clamp(opt.transfer, 0, rep_out ? 2 : 1);
   const bool uhdr_out = format_index == 0;
   const bool gm_out = uhdr_out || (rep_out && tr_idx == 2);
-  const bool tr_out = (format_index == 1 || format_index == 3 || format_index == 5) && !gm_out;
+  const bool tr_out = (format_index == 1 || format_index == 3 || format_index == 5 || format_index == kHeif) && !gm_out;
   const bool sel_gamut = has_selectable_gamut(format_index, opt);
   const int exp_top = content_top;
   // DeferWindowPos needs the closed combo height plus its drop-down list.
@@ -3107,16 +3118,13 @@ void layout(AppState* s, int width, int height) {
   constexpr int row_gap = 4;
   const int format_y = exp_top + first_control_y;
   const int color_row_y = format_y + combo_height(s->format) + row_gap;
-  const int parameter_row_y = color_row_y +
-      combo_height(format_index == 6 ? s->gainmap_export_format : s->gamut) + row_gap;
-  const bool non_jpeg_gainmap = rep_out && gm_out;
-  const int parameter_height = gm_out
-      ? std::max(combo_height(s->gainmap_resolution), combo_height(s->gainmap_channels))
-      : combo_height(format_index == 2 ? s->tiff_compression : s->transfer);
-  const int after_parameters = parameter_row_y + parameter_height + row_gap;
-  const int transfer_row_y = non_jpeg_gainmap ? after_parameters : parameter_row_y;
-  const int options_y = non_jpeg_gainmap
-      ? transfer_row_y + combo_height(s->transfer) + row_gap : after_parameters;
+  const bool encoded = format_index == 5 || format_index == kHeif;
+  const int step = combo_height(s->format) + row_gap;
+  const int parameter_row_y = color_row_y + step;
+  const int map_y = parameter_row_y + (encoded ? step : 0);
+  const int options_y = gm_out ? map_y + step :
+      format_index == 4 ? color_row_y :
+      encoded || format_index == kExr ? parameter_row_y + step : parameter_row_y;
   constexpr int name_height = 30;
   const int name_y = options_y + 62 + 32 + row_gap;
   const int collision_y = name_y + name_height + row_gap;
@@ -3232,7 +3240,7 @@ void layout(AppState* s, int width, int height) {
 
   if (!show_right) {
     for (HWND ctl : {s->output_label, s->format, s->representation, s->gamut, s->transfer,
-                     s->gainmap_resolution, s->gainmap_channels, s->tiff_compression,
+                     s->gainmap_resolution, s->gainmap_channels, s->depth, s->chroma, s->tiff_compression,
                      s->gainmap_export_format,
                      s->lossless, s->copy_exif, s->copy_xmp, s->photo_frame_check,
                      s->quality, s->quality_value, s->source_folder, s->choose_folder,
@@ -3253,7 +3261,9 @@ void layout(AppState* s, int width, int height) {
     ShowWindow(s->representation, SW_HIDE);
     ShowWindow(s->transfer, (format_index == kExr || tr_out || rep_out) ? SW_SHOW : SW_HIDE);
     ShowWindow(s->gainmap_resolution, gm_out ? SW_SHOW : SW_HIDE);
-    ShowWindow(s->gainmap_channels, gm_out ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->gainmap_channels, uhdr_out ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->depth, encoded ? SW_SHOW : SW_HIDE);
+    ShowWindow(s->chroma, encoded ? SW_SHOW : SW_HIDE);
     ShowWindow(s->tiff_compression, (format_index == 2 || format_index == kExr) ? SW_SHOW : SW_HIDE);
     ShowWindow(s->gainmap_export_format, format_index == 6 ? SW_SHOW : SW_HIDE);
     ShowWindow(s->gamut, (uhdr_out || sel_gamut) ? SW_SHOW : SW_HIDE);
@@ -3261,14 +3271,18 @@ void layout(AppState* s, int width, int height) {
     defer_move(s->output_label, right_x, exp_top + 3, right_width, section_height);
     defer_move(s->format, right_x, format_y, right_width, combo_full_height(s->format));
     defer_move(s->representation, right_x, color_row_y, right_width, combo_full_height(s->representation));
-    const int gainmap_option_gap = 8;
-    const int gainmap_option_width = (right_width - gainmap_option_gap) / 2;
-    defer_move(s->gamut, right_x, color_row_y, right_width, combo_full_height(s->gamut));
-    defer_move(s->transfer, right_x, transfer_row_y, format_index == kExr ? gainmap_option_width : right_width, combo_full_height(s->transfer));
-    defer_move(s->gainmap_resolution, right_x, parameter_row_y, gainmap_option_width, combo_full_height(s->gainmap_resolution));
-    defer_move(s->gainmap_channels, right_x + gainmap_option_width + gainmap_option_gap,
-               parameter_row_y, right_width - gainmap_option_width - gainmap_option_gap, combo_full_height(s->gainmap_channels));
-    defer_move(s->tiff_compression, format_index == kExr ? right_x + gainmap_option_width + gainmap_option_gap : right_x, parameter_row_y, format_index == kExr ? gainmap_option_width : right_width, combo_full_height(s->tiff_compression));
+    const int half = (right_width - 8) / 2;
+    const int second = right_x + half + 8;
+    const int remaining = right_width - half - 8;
+    defer_move(s->gamut, right_x, color_row_y, uhdr_out || format_index == kExr ? right_width : half, combo_full_height(s->gamut));
+    defer_move(s->transfer, format_index == kExr ? right_x : second, format_index == kExr ? parameter_row_y : color_row_y,
+               format_index == kExr ? half : remaining, combo_full_height(s->transfer));
+    defer_move(s->depth, right_x, parameter_row_y, half, combo_full_height(s->depth));
+    defer_move(s->chroma, second, parameter_row_y, remaining, combo_full_height(s->chroma));
+    defer_move(s->gainmap_resolution, right_x, map_y, uhdr_out ? half : right_width, combo_full_height(s->gainmap_resolution));
+    defer_move(s->gainmap_channels, second, map_y, remaining, combo_full_height(s->gainmap_channels));
+    defer_move(s->tiff_compression, second, format_index == kExr ? parameter_row_y : color_row_y,
+               remaining, combo_full_height(s->tiff_compression));
     defer_move(s->gainmap_export_format, right_x, color_row_y, right_width, combo_full_height(s->gainmap_export_format));
     const int option_gap = 6;
     const int option_width = (right_width - option_gap * 3) / 4;
@@ -3678,6 +3692,7 @@ void clear_sources(AppState* state) {
 
 void set_running(AppState* state, bool running) {
   state->running = running;
+  if (state->reset_settings_control) EnableWindow(state->reset_settings_control, !running);
   if (state->working_format_control) EnableWindow(state->working_format_control, !running);
   EnableWindow(state->open, !running);
   EnableWindow(state->format, !running);
@@ -3685,7 +3700,9 @@ void set_running(AppState* state, bool running) {
   EnableWindow(state->transfer, !running);
   EnableWindow(state->representation, !running);
   EnableWindow(state->gainmap_resolution, !running);
-  EnableWindow(state->gainmap_channels, !running);
+  EnableWindow(state->gainmap_channels, !running && state->active_format == 0);
+  EnableWindow(state->depth, !running);
+  EnableWindow(state->chroma, !running);
   EnableWindow(state->gainmap_export_format, !running);
   EnableWindow(state->source_folder, !running);
   EnableWindow(state->choose_folder, !running);
@@ -3731,7 +3748,7 @@ void start_task_queue(AppState* state,
     return;
   }
   const HWND window = state->window;
-  std::thread([state, window, tasks, runnable, colors = state->colors]() mutable {
+  std::thread([state, window, tasks, runnable, colors = state->colors, base = state->base_settings]() mutable {
     try {
       std::vector<hdrbridge::ConversionResult> results;
       size_t succeeded = 0, skipped = 0, failed = 0;
@@ -3751,6 +3768,8 @@ void start_task_queue(AppState* state,
           auto conversion = tasks[index].options.conversion;
           auto decode = colors.get(source, inspected->stamp);
           decode.working = state->task_format.load();
+          conversion.reinhard_base = (base & 1) != 0;
+          conversion.preserve_sdr_base = (base & 2) != 0;
           if (conversion.mode != "gainmap-extract") conversion.decode = decode;
           try {
             inspected->info = hdrbridge::inspect(source, decode);
@@ -4131,6 +4150,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->frame_defaults.read();
     owned->edit_workbench->create(window);
     owned->edit_workbench->on_frame_menu=[raw=owned.get()](HWND anchor){ open_frame_popup(raw,anchor); };
+    owned->base_settings = read_layout_value(L"BaseSettings").value_or(0) & 3;
     owned->scope_resolution = std::min<DWORD>(3, read_layout_value(L"ScopeResolution").value_or(0));
     owned->edit_workbench->set_scope_resolution(owned->scope_resolution);
     {
@@ -4215,7 +4235,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     constexpr DWORD kComboStyle = CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL;
     owned->format = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_FORMAT);
     const wchar_t* format_labels[] = {L"Ultra HDR JPEG", L"HDR PNG", L"HDR TIFF", L"JPEG XL",
-                                      L"JPEG XR FP16", L"HDR AVIF", HB_UI("Extract Gain Map"), L"", L"", L"OpenEXR"};
+                                      L"JPEG XR FP16", L"HDR AVIF", HB_UI("Extract Gain Map"), L"", L"", L"OpenEXR", L"HDR HEIF"};
     for (int id : kFormatOrder)
       ui::send(owned->format, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format_labels[id]));
     select_format(owned->format, 0);
@@ -4228,11 +4248,15 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->gainmap_resolution = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_GAINMAP_RESOLUTION);
     ui::send(owned->gainmap_resolution, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Gain map: 1/4")));
     ui::send(owned->gainmap_resolution, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Gain map: 1/2")));
-    ui::send(owned->gainmap_resolution, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Gain map: Full resolution — default")));
+    ui::send(owned->gainmap_resolution, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Gain map: Full resolution")));
     SendMessageW(owned->gainmap_resolution, CB_SETCURSEL, 2, 0);
+    owned->depth = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_DEPTH);
+    owned->chroma = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_CHROMA);
+    for (auto label : {L"4:4:4", L"4:2:2", L"4:2:0"})
+      ui::send(owned->chroma, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
     owned->gainmap_channels = add_control(window, WC_COMBOBOXW, L"", kComboStyle, IDC_GAINMAP_CHANNELS);
     ui::send(owned->gainmap_channels, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Channels: Mono")));
-    ui::send(owned->gainmap_channels, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Channels: RGB — default")));
+    ui::send(owned->gainmap_channels, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(HB_UI("Channels: RGB")));
     SendMessageW(owned->gainmap_channels, CB_SETCURSEL, 1, 0);
     owned->tiff_compression = add_control(window, WC_COMBOBOXW, L"",
                                           kComboStyle,
@@ -4241,7 +4265,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     owned->gainmap_export_format = add_control(
         window, WC_COMBOBOXW, L"", kComboStyle,
         IDC_GAINMAP_EXPORT_FORMAT);
-    for (const wchar_t* item : {HB_UI("Format: Original — default"),
+    for (const wchar_t* item : {HB_UI("Format: Original"),
                                 HB_UI("Format: PNG"),
                                 HB_UI("Format: TIFF"),
                                 HB_UI("Format: JPEG")}) {
@@ -4335,7 +4359,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     }
     for (HWND combo : {owned->format, owned->gamut, owned->transfer,
                        owned->representation, owned->gainmap_resolution,
-                       owned->gainmap_channels,
+                       owned->gainmap_channels, owned->depth, owned->chroma,
                        owned->tiff_compression, owned->gainmap_export_format,
                        owned->collision}) {
       SetWindowSubclass(combo, combo_mixed_subclass, 1, static_data);
@@ -4919,7 +4943,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     case WM_HSCROLL:
       if (reinterpret_cast<HWND>(lparam) == state->quality) {
         const int format_index = std::clamp(
-            selected_format(state->format), 0, kExr);
+            selected_format(state->format), 0, kHeif);
         auto& opt = state->format_options[static_cast<size_t>(format_index)];
         const bool compression = is_compression_slider(format_index, opt);
         const int value = std::clamp(
@@ -5100,7 +5124,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             refresh_current_source(state, true);
             const std::wstring task_source_text = task.source.wstring();
             ui::send(state->source_path, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(task_source_text.c_str()));
-            const int format_index = std::clamp(index_for_mode(task.options.mode), 0, kExr);
+            const int format_index = std::clamp(index_for_mode(task.options.mode), 0, kHeif);
             state->active_format = format_index;
             auto& opt = state->format_options[static_cast<size_t>(format_index)];
             const int quality = format_index == 1
@@ -5125,6 +5149,10 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                              gm_format == "jpeg" ? 3 : 0;
             opt.transfer = format_index == kExr ? int(task.options.conversion.exr_float) : task.options.conversion.output_representation == "gainmap" ? 2 :
                            task.options.conversion.output_transfer == "hlg" ? 1 : 0;
+            if (format_index == 5 || format_index == kHeif) {
+              opt.encoding().depth = task.options.conversion.bit_depth;
+              opt.encoding().chroma = task.options.conversion.chroma;
+            }
             if (format_index == kExr || task.options.conversion.output_gamut == "p3" ||
                 task.options.conversion.output_gamut == "rec2020") {
               set_active_gamut(format_index, opt, task.options.conversion.output_gamut);
@@ -5175,16 +5203,21 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
           save_layout(state);
           break;
         }
-        case IDC_RESET_SETTINGS:
+        case IDC_RESET_SETTINGS: {
+          hdrbridge::desktop::InputDialog prompt;
+          prompt.state = state;
+          prompt.prompt_type = hdrbridge::desktop::InputDialog::Prompt::reset_output;
+          if (!prompt.show(window)) break;
           reset_conversion_settings(state);
           save_layout(state);
           break;
+        }
         case IDC_FORMAT:
           if (HIWORD(wparam) == CBN_SELCHANGE) {
             const int prev_format = state->active_format;
             const int next_format = std::clamp(
-                selected_format(state->format), 0, kExr);
-            if (prev_format >= 0 && prev_format <= kExr && prev_format != next_format) {
+                selected_format(state->format), 0, kHeif);
+            if (prev_format >= 0 && prev_format <= kHeif && prev_format != next_format) {
               state->format_options[static_cast<size_t>(prev_format)].suffix =
                   control_text(state->name_suffix);
               carry_custom_suffix(
@@ -5197,18 +5230,41 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             update_mode_ui(state);
           }
           break;
+        case IDC_CHROMA:
+        case IDC_DEPTH:
+          if (HIWORD(wparam) == CBN_SELCHANGE) {
+            auto& opt = state->format_options[state->active_format];
+            if (LOWORD(wparam) == IDC_CHROMA) {
+              const auto sel = SendMessageW(state->chroma, CB_GETCURSEL, 0, 0);
+              if (sel < 0) break;
+              opt.encoding().chroma = sel == 2 ? "420" : sel == 1 ? "422" : "444";
+            } else {
+              const auto sel = SendMessageW(state->depth, CB_GETCURSEL, 0, 0);
+              if (sel < 0) break;
+              const auto depth = SendMessageW(state->depth, CB_GETITEMDATA, sel, 0);
+              if (depth == CB_ERR) break;
+              const bool automatic = control_text(state->name_suffix) ==
+                  default_suffix_for_format(state->active_format, opt.transfer, opt.direct.depth);
+              opt.encoding().depth = static_cast<int>(depth);
+              if (automatic) {
+                opt.suffix = default_suffix_for_format(state->active_format, opt.transfer, opt.direct.depth);
+                update_mode_ui(state);
+              }
+            }
+          }
+          break;
         case IDC_TRANSFER:
           if (HIWORD(wparam) == CBN_SELCHANGE) {
             auto& opt = state->format_options[static_cast<size_t>(state->active_format)];
             const auto old_default =
-                default_suffix_for_format(state->active_format, opt.transfer);
+                default_suffix_for_format(state->active_format, opt.transfer, opt.direct.depth);
             const int max_transfer =
-                (state->active_format == 3 || state->active_format == 5) ? 2 : 1;
+                (state->active_format == 3 || state->active_format == 5 || state->active_format == kHeif) ? 2 : 1;
             opt.transfer = std::clamp(
                 static_cast<int>(SendMessageW(state->transfer, CB_GETCURSEL, 0, 0)),
                 0, max_transfer);
             if (control_text(state->name_suffix) == old_default) {
-              opt.suffix = default_suffix_for_format(state->active_format, opt.transfer);
+              opt.suffix = default_suffix_for_format(state->active_format, opt.transfer, opt.direct.depth);
             }
             update_mode_ui(state);
           }
@@ -5468,7 +5524,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (v.hdr_capacity_max > 0)
           reconstruction << HB_UI("GAIN MAP  capacity ") << v.hdr_capacity_max << HB_UI("×  •  linear RMSE ");
         else
-          reconstruction << HB_UI("AVIF  ") << ui::mark_known(widen(v.reconstruction_space)) << L" RMSE ";
+          reconstruction << (result.mode == "heif-pq10" ? L"HIF  " : L"AVIF  ") << ui::mark_known(widen(v.reconstruction_space)) << L" RMSE ";
         if (v.reconstruction_space.empty()) reconstruction << L"N/A";
         else reconstruction << v.reconstruction_rmse << HB_UI("  •  max abs error ") << v.reconstruction_max_abs_error;
         append_log(state, reconstruction.str());
@@ -5651,7 +5707,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
       }
       for (HWND combo : {state->format, state->gamut, state->transfer,
                          state->representation, state->gainmap_resolution,
-                         state->gainmap_channels,
+                         state->gainmap_channels, state->depth, state->chroma,
                          state->tiff_compression, state->gainmap_export_format,
                          state->collision}) {
         RemoveWindowSubclass(combo, combo_mixed_subclass, 1);

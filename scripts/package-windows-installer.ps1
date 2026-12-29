@@ -19,7 +19,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $source "hdrbridge.exe"))) {
     throw "Prepared portable directory does not contain hdrbridge.exe: $source"
 }
 
-foreach ($file in 'bin\hdrbridge.exe', 'hdrbridge-console.dll') {
+foreach ($file in 'bin\hdrbridge.exe', 'hdrbridge-console.dll', 'licenses\GPL-3.0.txt', 'licenses\HDRBridge-Source.txt') {
     if (-not (Test-Path -LiteralPath (Join-Path $source $file))) {
         throw "Prepared portable directory does not contain $file"
     }
@@ -38,42 +38,15 @@ if (-not $IsccPath -or -not (Test-Path -LiteralPath $IsccPath)) {
 }
 
 $script = Join-Path $repo "installer\hdrbridge.iss"
-$agreement = Join-Path $output "HDRBridge-v$Version-Installer-Agreement.txt"
-$paragraphs = [System.Collections.Generic.List[string]]::new()
-$current = [System.Collections.Generic.List[string]]::new()
-foreach ($line in Get-Content -LiteralPath (Join-Path $repo "LICENSE")) {
-    $trimmed = $line.Trim()
-    if (-not $trimmed) {
-        if ($current.Count) {
-            $paragraphs.Add(($current -join " "))
-            $current.Clear()
-        }
-    } else {
-        $current.Add($trimmed)
-    }
-}
-if ($current.Count) { $paragraphs.Add(($current -join " ")) }
-[System.IO.File]::WriteAllText(
-    $agreement,
-    (($paragraphs -join [Environment]::NewLine) + [Environment]::NewLine),
-    [System.Text.UTF8Encoding]::new($false))
-
-try {
-    & $IsccPath `
-        "/DAppVersion=$Version" `
-        "/DSourceDir=$source" `
-        "/DOutputDir=$output" `
-        "/DRepoRoot=$repo" `
-        "/DLicenseFile=$agreement" `
-        "/DSetupBaseName=$OutputBaseName" `
-        $script
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
-    }
-} finally {
-    if (Test-Path -LiteralPath $agreement) {
-        [System.IO.File]::Delete($agreement)
-    }
+& $IsccPath `
+    "/DAppVersion=$Version" `
+    "/DSourceDir=$source" `
+    "/DOutputDir=$output" `
+    "/DRepoRoot=$repo" `
+    "/DSetupBaseName=$OutputBaseName" `
+    $script
+if ($LASTEXITCODE -ne 0) {
+    throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
 }
 
 $installer = Join-Path $output "$OutputBaseName.exe"

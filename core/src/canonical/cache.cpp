@@ -38,7 +38,7 @@ std::shared_ptr<const DecodedImage> decode_input(
     const std::filesystem::path& path,
     const ProgressCallback& progress,
     std::atomic_bool* cancel,
-    TimingDiagnostics& timings, DecodeOptions options) {
+    TimingDiagnostics& timings, DecodeOptions options, SourceRevision* input_revision) {
   auto& cache_state = canonical_cache_state();
   check_cancel(cancel);
   std::lock_guard decode_lock(cache_state.decode_mutex);
@@ -47,6 +47,7 @@ std::shared_ptr<const DecodedImage> decode_input(
   const uintmax_t size = std::filesystem::file_size(absolute);
   const auto write_time = std::filesystem::last_write_time(absolute);
   const auto revision = source_revision(absolute);
+  if (input_revision) *input_revision = revision;
   uint64_t cache_generation;
   std::shared_ptr<const DecodedImage> cached;
   {

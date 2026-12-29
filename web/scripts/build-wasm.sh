@@ -26,8 +26,12 @@ fi
 git -C "${vcpkg_root}" fetch --quiet origin "${vcpkg_ref}"
 git -C "${vcpkg_root}" checkout --quiet "${vcpkg_ref}"
 "${vcpkg_root}/bootstrap-vcpkg.sh" -disableMetrics
-aom_version=$(python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); print(p["version-semver"] + "#" + str(p.get("port-version", 0)))' "${aom_overlay}/vcpkg.json")
-heif_version=$(python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); print(p["version"] + "#" + str(p.get("port-version", 0)))' "${web_root}/vcpkg-overlay/libheif/vcpkg.json")
+overlay_version() {
+  python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); print((p.get("version-semver") or p["version"]) + "#" + str(p.get("port-version", 0)))' "$1/vcpkg.json"
+}
+aom_version=$(overlay_version "${aom_overlay}")
+avif_version=$(overlay_version "${web_root}/vcpkg-overlay/libavif")
+heif_version=$(overlay_version "${web_root}/vcpkg-overlay/libheif")
 
 for variant in scalar threaded; do
   triplet=wasm32-emscripten
@@ -36,7 +40,7 @@ for variant in scalar threaded; do
   prefix="${install_root}/${triplet}"
   build_root="${cache_root}/build/hdrbridge-${variant}"
 # Classic vcpkg installs do not replace an already installed overlay version.
-for pkg_spec in "aom:${triplet}|${aom_version}" "libheif:${triplet}|${heif_version}"; do
+for pkg_spec in "aom:${triplet}|${aom_version}" "libavif:${triplet}|${avif_version}" "libheif:${triplet}|${heif_version}"; do
   pkg="${pkg_spec%%|*}"
   expected_ver="${pkg_spec#*|}"
   installed_ver=$("${vcpkg_root}/vcpkg" list "${pkg}" --classic "--x-install-root=${install_root}" --x-json |

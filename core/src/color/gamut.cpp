@@ -114,7 +114,7 @@ std::array<double, 9> bradford_adapt(double sx, double sy, double dx, double dy)
 }
 
 bool valid_xy(const std::array<double, 8>& xy) {
-  if (xy == std::array<double, 8>{}) return false;  // no custom primaries
+  if (xy == std::array<double, 8>{}) return false;
   if (!std::all_of(xy.begin(), xy.end(), [](double v) { return std::isfinite(v); }) ||
       xy[1] <= 1e-6)
     throw std::runtime_error("invalid chromaticity or white point");

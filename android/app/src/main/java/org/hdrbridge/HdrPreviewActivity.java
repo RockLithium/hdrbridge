@@ -1671,40 +1671,67 @@ public final class HdrPreviewActivity extends Activity {
       formTop.addView(fmt);
 
       boolean gm = exportDraft.gainmap();
-      if (f == 1 || f == 3 || f == 5) {
-        String[] choices = (f == 3 || f == 5) ? new String[]{"PQ / ST2084", "HLG", "Gain Map"}
-                                              : new String[]{"PQ / ST2084", "HLG"};
-        formTop.addView(darkLabel(UiStrings.get(this, "Transfer / representation")));
-        Spinner tr = new ChoiceSpinner(this, choices, Math.min(exportDraft.transfer, choices.length - 1));
-        tr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-          @Override public void onNothingSelected(AdapterView<?> p) {}
-          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.transfer) return;
-            exportDraft.applyTransfer(pos);
-            renderForm[0].run();
-          }
-        });
-        formTop.addView(tr);
-      }
-
-      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == Options.EXR) {
+      boolean hasTransfer = f == 1 || f == 3 || f == 5 || f == Options.HEIF;
+      LinearLayout colorRow = new LinearLayout(this);
+      if (hasTransfer) formTop.addView(colorRow, -1, -2);
+      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == Options.HEIF || f == Options.EXR) {
         String[] labels = f == Options.EXR ? Options.EXR_LABELS : f == 0 ? new String[]{"Display P3"}
             : gm ? new String[]{"Display P3", "Rec.2020"} : new String[]{"Rec.2020", "Display P3"};
         String[] codes = f == Options.EXR ? Options.EXR_CODES : f == 0 ? new String[]{"p3"}
             : gm ? new String[]{"p3", "rec2020"} : new String[]{"rec2020", "p3"};
-        formTop.addView(darkLabel(UiStrings.get(this, "Color gamut")));
+        LinearLayout gamutCell = hasTransfer ? UiStyle.choiceCell(colorRow) : formTop;
+        gamutCell.addView(darkLabel(UiStrings.get(this, "Color gamut")));
         int sel = 0;
         for (int i = 0; i < codes.length; i++) if (codes[i].equals(exportDraft.gamut)) sel = i;
         Spinner gam = new ChoiceSpinner(this, labels, sel);
         gam.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
           @Override public void onNothingSelected(AdapterView<?> p) {}
           @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            if (p.getParent() == formTop) exportDraft.setGamut(codes[pos]);
+            if (hasTransfer ? colorRow.getParent() == formTop : p.getParent() == formTop) exportDraft.setGamut(codes[pos]);
           }
         });
-        formTop.addView(gam);
+        gamutCell.addView(gam, -1, -2);
       }
 
+      if (hasTransfer) {
+        String[] choices = (f == 3 || f == 5 || f == Options.HEIF) ? new String[]{"PQ / ST2084", "HLG", "Gain Map"}
+                                              : new String[]{"PQ / ST2084", "HLG"};
+        LinearLayout transferCell = UiStyle.choiceCell(colorRow);
+        transferCell.addView(darkLabel(UiStrings.get(this, "HDR representation")));
+        Spinner tr = new ChoiceSpinner(this, choices, Math.min(exportDraft.transfer, choices.length - 1));
+        tr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+          @Override public void onNothingSelected(AdapterView<?> p) {}
+          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+            if (colorRow.getParent() != formTop || rebuilding[0] || pos == exportDraft.transfer) return;
+            exportDraft.applyTransfer(pos);
+            renderForm[0].run();
+          }
+        });
+        transferCell.addView(tr, -1, -2);
+      }
+
+      if (exportDraft.hasEncoding()) {
+        LinearLayout columns = new LinearLayout(this);
+        formTop.addView(columns);
+        for (boolean depth : new boolean[]{true, false}) {
+          LinearLayout cell = UiStyle.choiceCell(columns);
+          cell.addView(darkLabel(UiStrings.get(this, depth ? "Bit depth" : "Chroma sampling")));
+          Spinner choice = new ChoiceSpinner(this, depth ? exportDraft.depths() : Options.CHROMA,
+              depth ? exportDraft.depthIndex() : exportDraft.chromaIndex());
+          cell.addView(choice, -1, -2);
+          choice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onNothingSelected(AdapterView<?> p) {}
+            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+              if (columns.getParent() != formTop || rebuilding[0]) return;
+              if (!depth) exportDraft.setChroma(pos);
+              else if (pos != exportDraft.depthIndex()) {
+                exportDraft.setDepth(pos);
+                renderForm[0].run();
+              }
+            }
+          });
+        }
+      }
       if (gm) {
         formTop.addView(darkLabel(UiStrings.get(this, "Gain map resolution")));
         int scIdx = exportDraft.scale == 4 ? 0 : exportDraft.scale == 1 ? 2 : 1;

@@ -636,7 +636,6 @@ void test_tiff_gainmap_extract_decoupling() {
          FIELD_CUSTOM, TRUE, TRUE, const_cast<char*>("GainMapMetadata")}};
     TIFFMergeFieldInfo(tiff, kFields, 1);
 
-    // Base directory (no ICC profile, 16x12 RGB16)
     TIFFSetField(tiff, TIFFTAG_IMAGEWIDTH, 16u);
     TIFFSetField(tiff, TIFFTAG_IMAGELENGTH, 12u);
     TIFFSetField(tiff, TIFFTAG_BITSPERSAMPLE, uint16_t(16));
@@ -654,7 +653,6 @@ void test_tiff_gainmap_extract_decoupling() {
     }
     require(TIFFWriteDirectory(tiff) == 1, "finalize TIFF base IFD");
 
-    // Gain Map SubIFD (8x6 RGB16, useBaseColorSpace=false)
     std::vector<uint8_t> tiff_meta(4, 0);  // 4-byte container_version = 0
     tiff_meta.push_back(0); tiff_meta.push_back(0);  // min_version
     tiff_meta.push_back(0); tiff_meta.push_back(0);  // writer_version
@@ -1007,8 +1005,6 @@ void test_apple_jpeg_missing_icc_keeps_unspecified_signaling() {
   in.seekg(0);
   in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
 
-  // Strip base APP2 ICC_PROFILE segment (if any) and append Apple XMP inside the
-  // secondary gain-map JPEG's APP1 segment, keeping MPF offsets updated.
   size_t mpf_offset = std::string::npos;
   size_t gain_soi = std::string::npos;
   for (size_t i = 2; i + 4 <= bytes.size(); ++i) {
@@ -1050,7 +1046,6 @@ void test_apple_jpeg_missing_icc_keeps_unspecified_signaling() {
   append_jpeg_segment(patched, 0xe1u, gain_xmp);
   patched.insert(patched.end(), bytes.begin() + static_cast<ptrdiff_t>(gain_soi + 2u), bytes.end());
   const uint32_t added = static_cast<uint32_t>(4u + gain_xmp.size());
-  // Update MPF TIFF image-size fields for the grown gain-map JPEG (little or big endian).
   const size_t tiff_base = mpf_offset + 4u;
   const bool big_endian = bytes[tiff_base] == 'M' && bytes[tiff_base + 1u] == 'M';
   auto read32 = [&](const std::vector<uint8_t>& buf, size_t off) -> uint32_t {

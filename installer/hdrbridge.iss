@@ -10,9 +10,6 @@
 #ifndef RepoRoot
   #error RepoRoot must point to the repository root
 #endif
-#ifndef LicenseFile
-  #error LicenseFile must point to the reflowed installer agreement
-#endif
 #ifndef SetupBaseName
   #define SetupBaseName "HDRBridge-v" + AppVersion + "-Windows-x64-Setup"
 #endif
@@ -55,7 +52,7 @@ VersionInfoDescription=HDR Bridge Windows x64 Installer
 VersionInfoProductName=HDR Bridge
 VersionInfoProductVersion={#AppVersion}
 VersionInfoTextVersion={#AppVersion}
-LicenseFile={#LicenseFile}
+InfoBeforeFile={#SourceDir}\licenses\HDRBridge-Source.txt
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -88,6 +85,7 @@ Type: files; Name: "{app}\docs\CONVERSION_FIDELITY.md"
 Type: dirifempty; Name: "{app}\docs"
 Type: files; Name: "{app}\assets\frame-logos\LICENSE-yiyin.txt"
 Type: files; Name: "{app}\assets\frame-logos\songdian-w.svg"
+Type: files; Name: "{app}\LICENSE.txt"
 
 [INI]
 Filename: "{app}\installed.dat"; Section: "Install"; Key: "CurrentUser"; String: "0"; Check: IsAdminInstallMode

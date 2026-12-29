@@ -7,12 +7,12 @@ import org.json.*;
 final class Options {
   static final String PREFERENCES = "android_options_v3";
   // 7 and 8 are retired Photo Frame settings.
-  static final int EXR = 9;
+  static final int EXR = 9, HEIF = 10;
   static final String[] EXR_CODES = {"rec2020","aces","acescg","p3","prophoto","srgb"};
   static final String[] EXR_LABELS = {"Linear Rec.2020", "ACES", "ACEScg",
       "Linear Display P3", "Linear ProPhoto RGB", "Linear sRGB"};
-  static boolean validFormat(int id) { return (id >= 0 && id <= 6) || id == EXR; }
-  private static final int[] DISPLAY_ORDER = {0, 1, 5, 3, 2, 4, EXR, 6};
+  static boolean validFormat(int id) { return (id >= 0 && id <= 6) || id == EXR || id == HEIF; }
+  private static final int[] DISPLAY_ORDER = {0, 1, 5, HEIF, 3, 2, 4, EXR, 6};
   static int formatId(int row) { return DISPLAY_ORDER[row]; }
   static int formatRow(int id) {
     for (int i = 0; i < DISPLAY_ORDER.length; ++i) if (DISPLAY_ORDER[i] == id) return i;
@@ -25,9 +25,34 @@ final class Options {
   }
 
   static final String[] MODES = {"ultrahdr", "png-pq16", "tiff-pq16", "jxl-pq16", "jxr-scrgb-fp16",
-      "avif-pq10", "gainmap-extract", "", "", "exr"};
+      "avif-pq10", "gainmap-extract", "", "", "exr", "heif-pq10"};
   static final String[] LABELS = {"Ultra HDR JPEG", "HDR PNG", "HDR TIFF", "JPEG XL",
-      "JPEG XR FP16", "HDR AVIF", "Extract Gain Map", "", "", "OpenEXR"};
+      "JPEG XR FP16", "HDR AVIF", "Extract Gain Map", "", "", "OpenEXR", "HDR HEIF"};
+  static final String[] CHROMA = {"4:4:4", "4:2:2", "4:2:0"};
+  int directDepth = 10, mapDepth = 10, directChroma, mapChroma;
+  boolean hasEncoding() { return format == 5 || format == HEIF; }
+  boolean allows8() { return format == HEIF && gainmap(); }
+  String[] depths() {
+    return allows8() ? new String[]{"8-bit","10-bit","12-bit"} : new String[]{"10-bit","12-bit"};
+  }
+  int depth() { return gainmap() ? mapDepth : directDepth; }
+  int depthIndex() { return (depth() - (allows8() ? 8 : 10)) / 2; }
+  int chromaIndex() { return gainmap() ? mapChroma : directChroma; }
+  void setChroma(int index) {
+    if (gainmap()) mapChroma = index;
+    else directChroma = index;
+  }
+  String automaticSuffix() {
+    if (hasEncoding() && !gainmap()) return (transfer == 1 ? "_direct-hlg" : "_direct-pq") + directDepth;
+    return defaultSuffix(format, transfer);
+  }
+  void setDepth(int index) {
+    boolean automatic = automaticSuffix().equals(suffix);
+    int bits = (allows8() ? 8 : 10) + index * 2;
+    if (gainmap()) mapDepth = bits;
+    else directDepth = bits;
+    if (automatic) suffix = automaticSuffix();
+  }
   int format, quality, transfer, scale, channels, extraction;
   boolean lossless, compressed, exif, xmp, useSuffix;
   FramePrefs frame = new FramePrefs();
@@ -42,7 +67,8 @@ final class Options {
     int safeF = validFormat(f) ? f : 0;
     Options o = new Options();
     o.format = safeF;
-    o.quality = new int[] {95, 4, 6, 90, 100, 95, 95, 0, 0, 4}[safeF];
+    o.quality = new int[] {95, 4, 6, 95, 100, 95, 95, 0, 0, 4, 90}[safeF];
+    o.mapChroma = safeF == HEIF ? 2 : 0;
     o.lossless = safeF == 1 || safeF == 2 || safeF == 3 || safeF == 4 || safeF == EXR;
     o.compressed = true;
     o.exif = o.xmp = true;
@@ -68,6 +94,7 @@ final class Options {
       case 4:
         return "_scrgb-fp16";
       case EXR: return "_linear";
+      case HEIF:
       case 5:
         return tr == 2 ? "_gainmap" : tr == 1 ? "_direct-hlg10" : "_direct-pq10";
       default:
@@ -101,20 +128,20 @@ final class Options {
   void applyTransfer(int nextTransfer) {
     if (gainmap()) gainmapGamut = effectiveGamut();
     else directGamut = effectiveGamut();
-    String oldDefault = defaultSuffix(format, transfer);
+    String oldDefault = automaticSuffix();
     transfer = nextTransfer;
     gamut = gainmap() ? gainmapGamut : directGamut;
     if (suffix.equals(oldDefault)) {
-      suffix = defaultSuffix(format, nextTransfer);
+      suffix = automaticSuffix();
     }
   }
   void carryCustomSuffixFrom(Options previous) {
-    if (previous != null && !previous.suffix.equals(defaultSuffix(previous.format, previous.transfer))) {
+    if (previous != null && !previous.suffix.equals(previous.automaticSuffix())) {
       suffix = previous.suffix;
     }
   }
   boolean gainmap() {
-    return format == 0 || ((format == 3 || format == 5) && transfer == 2);
+    return format == 0 || ((format == 3 || format == 5 || format == HEIF) && transfer == 2);
   }
   private String effectiveGamut() {
     if (format == EXR && java.util.Arrays.asList(EXR_CODES).contains(gamut)) return gamut;
@@ -125,6 +152,11 @@ final class Options {
   JSONObject json() throws JSONException {
     JSONObject j = new JSONObject();
     j.put("mode", MODES[format]);
+    if (hasEncoding()) {
+      j.put("bit_depth", depth());
+      j.put("gainmap_bit_depth", depth());
+      j.put("chroma", CHROMA[chromaIndex()].replace(":", ""));
+    }
     j.put("lossless", compressionFormat() || ((format == 3 || format == 4) && lossless));
     j.put("image_quality", quality / 100.0);
     j.put("base_quality", quality);
@@ -142,8 +174,8 @@ final class Options {
     j.put("gainmap_scale", scale);
     j.put("multi_channel_gainmap", format == 0 ? channels == 1 : gainmap());
     j.put("output_gamut", effectiveGamut());
-    boolean supportsHlg = format == 1 || format == 3 || format == 5;
-    boolean supportsGainmapRep = format == 3 || format == 5;
+    boolean supportsHlg = format == 1 || format == 3 || format == 5 || format == HEIF;
+    boolean supportsGainmapRep = format == 3 || format == 5 || format == HEIF;
     j.put("output_transfer", (supportsHlg && transfer == 1) ? "hlg" : "pq");
     j.put("output_representation", (supportsGainmapRep && transfer == 2) ? "gainmap" : "direct");
     j.put("gainmap_export_format", new String[] {"original", "png", "tiff", "jpeg"}[extraction]);
@@ -169,6 +201,10 @@ final class Options {
     j.put("lumaMultiplier", lumaMultiplier);
     j.put("lumaMidtoneFollow", lumaMidtoneFollow);
     j.put("lumaColorBoost", lumaColorBoost);
+    j.put("directDepth", directDepth);
+    j.put("mapDepth", mapDepth);
+    j.put("directChroma", directChroma);
+    j.put("mapChroma", mapChroma);
     j.put("directGamut", directGamut);
     j.put("gainmapGamut", gainmapGamut);
     j.put("transferIndex", transfer);
@@ -200,6 +236,11 @@ final class Options {
     }
     o.quality = j.optInt("quality", o.quality);
     o.transfer = j.optInt("transferIndex", 0);
+    o.directDepth = j.optInt("directDepth", 10) == 12 ? 12 : 10;
+    int bits = j.optInt("mapDepth", 10);
+    o.mapDepth = bits == 12 || (bits == 8 && rawFormat == HEIF) ? bits : 10;
+    o.directChroma = Math.max(0, Math.min(2, j.optInt("directChroma", o.directChroma)));
+    o.mapChroma = Math.max(0, Math.min(2, j.optInt("mapChroma", o.mapChroma)));
     o.scale = j.optInt("scaleIndex", o.scale);
     o.channels = j.optInt("channelsIndex", o.channels);
     o.extraction = j.optInt("extractionIndex", 0);
@@ -217,7 +258,7 @@ final class Options {
     o.directGamut = "p3".equals(j.optString("directGamut", fallbackDirect)) ? "p3" : "rec2020";
     o.gainmapGamut = "rec2020".equals(j.optString("gainmapGamut", fallbackGainmap)) ? "rec2020" : "p3";
     o.useSuffix = j.optBoolean("useSuffix", true);
-    o.suffix = j.optString("suffix", o.suffix);
+    o.suffix = j.optString("suffix", o.automaticSuffix());
     return o;
   }
   static Options load(SharedPreferences p, int f) {
@@ -243,7 +284,7 @@ final class Options {
   String filename(String source, String gainMapExtension) {
     int d = source.lastIndexOf('.');
     String base = d > 0 ? source.substring(0, d) : source;
-    String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png", "", "", ".exr"}[format];
+    String ext = new String[] {".jpg", ".png", ".tif", ".jxl", ".jxr", ".avif", ".png", "", "", ".exr", gainmap() ? ".heic" : ".hif"}[format];
     if (format == 6) {
       if (extraction == 1)
         ext = ".png";

@@ -4,7 +4,7 @@ Compression controls affect encoding size and quality. Gamut and transfer settin
 
 ## Ultra HDR JPEG
 
-An SDR JPEG base plus ISO gain map. The target peak is estimated automatically from the reconstructed source. Gain-map resolution is 1/4, 1/2 or full (default); channels are mono or true per-channel RGB (default). The quality slider controls both JPEG encoders and defaults to 95. Ordinary JPEG readers display the SDR base. Ultra HDR is not a lossless HDR master format.
+An SDR JPEG base plus ISO gain map. The target peak is estimated automatically from the final HDR image before encoding. Gain-map resolution is 1/4, 1/2 or full (default). Channels are mono or true per-channel RGB (default). The quality slider controls both JPEG encoders and defaults to 95. Ordinary JPEG readers display the SDR base. Ultra HDR is not a lossless HDR master format.
 
 ## HDR PNG
 
@@ -12,11 +12,19 @@ RGB16 (or RGBA16 with alpha) with Rec.2020/PQ by default, optional Display P3/PQ
 
 ## HDR AVIF
 
-10-bit 4:4:4 PQ or HLG using AV1, with Rec.2020 by default and optional Display P3. PQ is the default. This is a compact lossy HDR output. ISO gain-map AVIF is an alternate representation with Display P3 (default) or Rec.2020 SDR bases. It uses a true RGB gain map only and defaults to full resolution.
+10-bit or 12-bit PQ or HLG using AV1, with Rec.2020 by default and optional Display P3; PQ is the default. ISO gain-map AVIF is an alternate representation with Display P3 (default) or Rec.2020 SDR bases and a full-resolution RGB gain map by default. Both representations default to 10-bit 4:4:4 at quality 95. On Windows and Android, 10-bit or 12-bit depth and 4:4:4, 4:2:2 or 4:2:0 chroma sampling are selectable and remembered separately for direct HDR and gain maps (shared between base and map).
+
+## HDR HEIF
+
+Available on Windows and Android. Direct HIF uses HEVC in PQ (default) or HLG with Rec.2020 (default) or Display P3, defaulting to 10-bit 4:4:4. Gain-map HEIC pairs an SDR base with a full-resolution RGB gain map and an ISO `tmap` item, defaulting to Display P3 and 10-bit 4:2:0.
+
+HEIF quality defaults to 90. Bit depth (10-bit or 12-bit, plus 8-bit for gain-map HEIC) and chroma sampling (4:4:4, 4:2:2 or 4:2:0) apply to both layers and are remembered separately for direct HDR and gain maps. For both AVIF and HEIF, the [CLI](CLI.md) supports independent 8-bit, 10-bit or 12-bit depths for the SDR base and gain map, plus encoder speed controls. HEIF also offers tiling controls.
+
+At 4:2:2 and 4:2:0, HEIF automatically tiles any layer with either dimension above 4096 pixels; at 4:4:4, it keeps a single image unless the layer exceeds the x265 single-image limit (about 142.6 MP after padding; see [CLI](CLI.md#output-formats)). Because some viewers reject 4:4:4 grids or oversized single images, try 4:2:2 or 4:2:0 if a large 4:4:4 file fails to open. Support for 12-bit HEIF and very large full-resolution gain maps also varies.
 
 ## JPEG XL
 
-RGB16 PQ or HLG. Both transfers support Rec.2020 and Display P3. Native structured color encoding is used. Lossless mode is verified against the RGB16 encoder input, while quality modes permit lossy JXL compression. ISO gain-map output is also available with Display P3 (default) or Rec.2020 SDR bases. Gain-map JPEG XL uses a true RGB map only and defaults to full resolution; mono output is intentionally unavailable.
+RGB16 PQ or HLG. Both transfers support Rec.2020 and Display P3. Native structured color encoding is used. Lossless mode is verified against the RGB16 encoder input. Lossy compression defaults to quality 95 for both direct HDR and gain maps. ISO gain-map output is also available with Display P3 (default) or Rec.2020 SDR bases. Gain-map JPEG XL uses a true RGB map only and defaults to full resolution; mono output is intentionally unavailable.
 
 ## Direct HDR TIFF
 
@@ -36,7 +44,7 @@ Exports the embedded gain-map image without reconstructing the HDR master. Origi
 
 ## Frame (Photo Frame)
 
-Available on all standard image outputs (disabled for Gain Map extraction) on Windows and Android. For gain-map outputs (Ultra HDR JPEG, gain-map AVIF/JXL), the unframed SDR/HDR pair is framed with shared geometry and the gain map is recomputed from the framed pair.
+Available on all standard image outputs (disabled for Gain Map extraction) on Windows and Android. For gain-map outputs (Ultra HDR JPEG, gain-map AVIF/HEIC/JXL), the unframed SDR/HDR pair is framed with shared geometry and the gain map is recomputed from the framed pair.
 
 Four layouts are available: **Outer** (default, captions below the photo) and **Inset** (captions inside the photo), both with a blurred (default), white or charcoal background; **Bar** (a single bottom strip with a white (default), charcoal, light blur or dark blur background); and **Overlay** (captions over the bottom of the photo without expanding the canvas). Each style remembers its background (where applicable) and whether to show the camera and shooting parameters. Default Frame preferences are shared between **Settings** and the preview without affecting queued tasks or custom captions.
 
@@ -50,4 +58,4 @@ Windows and Android support optional luminance mapping (target peak nits or mult
 
 ## Naming and output safety
 
-The format controls the extension. Windows and Android store output parameters independently per format and preserve direct (`PQ`/`HLG`) and gain-map color gamuts separately across toggles; default suffixes update automatically when switching output formats or transfer/gain-map options, while manually edited suffixes are preserved across option changes. On Windows, output defaults beside the source with an optional persistent custom folder, editable base name/suffix, auto-numbering or explicit overwrite; Android writes to a user-selected document folder with auto-numbering, and Web downloads the converted file. Local file outputs write and verify a temporary file before committing the final path. Auto-numbering is resolved immediately before each queued task starts, so duplicate queue entries and reruns cannot collide with outputs produced earlier in the same or a previous run. The source file itself is never a valid overwrite target.
+The format (and representation for HEIF) controls the extension. Windows and Android store output parameters independently per format and preserve direct (`PQ`/`HLG`) and gain-map color gamuts separately across toggles; default suffixes update automatically when switching output formats, transfer/gain-map or bit-depth options where applicable, while manually edited suffixes are preserved across option changes. On Windows, output defaults beside the source with an optional persistent custom folder, editable base name/suffix, auto-numbering or explicit overwrite; Android writes to a user-selected document folder with auto-numbering, and Web downloads the converted file. Local file outputs write and verify a temporary file before committing the final path. Auto-numbering is resolved immediately before each queued task starts, so duplicate queue entries and reruns cannot collide with outputs produced earlier in the same or a previous run. The source file itself is never a valid overwrite target.

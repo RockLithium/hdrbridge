@@ -62,8 +62,6 @@ void convert_cmyk_input(DecodedImage& image, const FloatSamples& cmyk_ink_01,
 bool icc_rgb_to_rec2020_and_luma(std::span<const uint8_t> icc,
                                  std::array<double, 9>& out_matrix,
                                  std::array<double, 3>& out_luma_weights);
-// Convert PQ/HLG image with an RGB ICC profile (including Adobe RGB, ProPhoto, custom primaries)
-// to canonical Rec.2020/PQ RGB16.
 bool convert_hdr_with_icc_to_rec2020_pq(DecodedImage& image, std::span<const uint8_t> icc,
                                         uint16_t transfer, const FloatSamples& floating_rgb = {});
 

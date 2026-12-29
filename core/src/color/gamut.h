@@ -49,7 +49,6 @@ std::array<double, 3> luminance_weights_for_xy(const std::array<double, 8>& xy);
 // Luminance weights for a standard CICP primaries code (defaults to BT.2020 if unknown).
 std::array<double, 3> luminance_weights_for_primaries(uint16_t primaries);
 
-// Bradford chromatic adaptation 3x3 matrix from source xy white to destination xy white.
 std::array<double, 9> bradford_adaptation_matrix(double sx, double sy, double dx, double dy);
 
 // Linear RGB -> Rec.2020 3x3 matrix with Bradford adaptation to D65 when white != D65.

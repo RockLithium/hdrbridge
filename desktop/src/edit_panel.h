@@ -1028,7 +1028,6 @@ class EditWorkbench {
           float a = saturate(c0.a);
           float3 mapped = map_sc(a > 0.0 ? c0.rgb / a : float3(0, 0, 0));
           if (lod.z > 0.5) {
-            // Blend the rounded photo over the blurred background and shadow.
             float2 puv = inp.uv * rect.xy + rect.zw;
             float ia = max(map1.w, 0.1);
             float2 metric = float2(ia, 1.0);
@@ -1048,7 +1047,6 @@ class EditWorkbench {
           float4 s = tex0.Sample(smp0, uv);
           return composite_hist(inp.uv, s.a > 0.0 ? map_sc(s.rgb / s.a) * saturate(s.a) : float3(0,0,0));
         }
-        // Draw the background and shadow before the tiled photo and captions.
         float3 bg = tex_bg.Sample(smp0, float2(uv.x,fprm.x==0 ? (uv.y-(uv.y>=fbox.w ? 1-fbox.w : 0))/fbox.w : uv.y)).rgb;
         float2 bmin = fbox.xy;
         float2 bmax = fbox.xy + fbox.zw;

@@ -28,7 +28,8 @@ These PowerShell examples run from the installation or portable folder.
 | --- | --- | --- | --- |
 | `jpeg` | `.jpg`, `.jpeg` | Ultra HDR JPEG | `ultrahdr` |
 | `png` | `.png` | RGB16 PQ or HLG | `png-pq16` |
-| `avif` | `.avif` | 10-bit PQ or HLG, or RGB gain map | `avif-pq10` |
+| `avif` | `.avif` | PQ or HLG, or RGB gain map | `avif-pq10` |
+| `heif` | `.hif`, `.heif`, `.heic` | PQ or HLG (`.hif`, `.heif`), or RGB gain map (`.heic`) | `heif-pq10` |
 | `jxl` | `.jxl` | RGB16 PQ or HLG, or RGB gain map | `jxl-pq16` |
 | `tiff` | `.tif`, `.tiff` | RGB16 PQ | `tiff-pq16` |
 | `jxr` | `.jxr` | FP16 linear scRGB | `jxr-scrgb-fp16` |
@@ -36,16 +37,21 @@ These PowerShell examples run from the installation or portable folder.
 
 Existing scripts can keep using `--mode=<legacy mode>`. The JSON result retains the legacy mode identifier. Specify the transfer and representation separately. Scripts that previously relied on implicit JPEG XL output should use `--format=jxl` or a `.jxl` filename.
 
-- `--representation=direct|gainmap` selects the AVIF or JPEG XL representation. Both default to direct HDR.
-- `--transfer=pq|hlg` applies only to direct PNG, AVIF, JPEG XL and TIFF output. PQ is the default and the only option for TIFF.
+- `--representation=direct|gainmap` selects the AVIF, HEIF or JPEG XL representation. HEIF defaults to a gain map for `.heic` and direct HDR otherwise. An explicit representation overrides this choice. AVIF and JPEG XL default to direct HDR.
+- `--transfer=pq|hlg` applies only to direct PNG, AVIF, HEIF, JPEG XL and TIFF output. PQ is the default and the only option for TIFF.
 - `--gamut=rec2020|p3` selects Rec.2020 or Display P3 where supported. Direct PQ/HLG defaults to Rec.2020. Gain-map output defaults to P3. JPEG XR uses scRGB.
-- `--quality=1..100` applies to JPEG, AVIF, lossy JPEG XL and lossy JPEG XR. It defaults to 90 for JPEG XL and 95 otherwise. For JPEG XL and JPEG XR, specify `--lossy` to enable quality control. JPEG XL supports `--effort=1..10` and AVIF supports `--avif-speed=0..9`.
-- `--gainmap-scale=1|2|4` sets full, half or quarter resolution per dimension. Ultra HDR supports `--single-channel-gainmap` or the default `--rgb-gainmap`. AVIF and JPEG XL use RGB maps. Use `--base-quality=0..100` and `--gainmap-quality=0..100` for separate Ultra HDR JPEG quality settings. For gain-map AVIF or lossy gain-map JPEG XL, use `--quality` for the base and `--gainmap-quality` for the map.
+- `--quality=1..100` applies to JPEG, AVIF, HEIF, lossy JPEG XL and lossy JPEG XR. It defaults to 90 for HEIF and 95 otherwise. For JPEG XL and JPEG XR, specify `--lossy` to enable quality control. JPEG XL supports `--effort=1..10`, AVIF supports `--avif-speed=0..9` (default 6), and HEIF supports `--heif-speed=0..9` (default 5, fast; 0–9 map to placebo, veryslow, slower, slow, medium, fast, faster, veryfast, superfast and ultrafast).
+- `--bit-depth=10|12` (or `8|10|12` for gain-map output, default 10), `--gainmap-bit-depth=8|10|12` (default: base depth) and `--chroma=420|422|444` apply to AVIF and HEIF. Chroma applies to both layers and defaults to 444, except 420 for gain-map HEIC.
+- `--heif-grid` and `--no-heif-grid` control HEIF grid tiling (evaluated separately for the base and gain map). Without either flag, 4:2:0 and 4:2:2 tile layers when either dimension exceeds 4096 pixels, while 4:4:4 tiles only above the x265 single-image limit of 142,606,336 pixels (after padding each dimension to an even size of at least 64). `--heif-grid` applies the 4096-pixel threshold to 4:4:4 as well; `--no-heif-grid` disables tiling for all layers and fails above that limit.
+- `--sdr-base=adaptive|reinhard` selects the tone curve for generated SDR bases (default `adaptive`). Add `--preserve-sdr-base` to keep the original SDR appearance for SDR and SDR-base gain-map inputs. Both options apply only to gain-map outputs.
+- `--gainmap-scale=1|2|4` sets full, half or quarter resolution per dimension. Ultra HDR supports `--single-channel-gainmap` or the default `--rgb-gainmap`. AVIF, HEIF and JPEG XL use RGB maps. For lossy gain-map outputs, `--quality` sets both layer qualities; use `--gainmap-quality=0..100` to override the map quality and, for Ultra HDR JPEG, `--base-quality=0..100` to override the base quality.
 - PNG accepts `--png-compression=1..9` and `--no-icc`. Only PQ PNG with an embedded ICC profile accepts `--png-icc-name=<description>`. TIFF accepts either `--tiff-compression=1..9` or `--tiff-uncompressed`.
 - OpenEXR accepts `--gamut=rec2020|aces|acescg|p3|prophoto|srgb`, `--exr-precision=fp16|fp32` and either `--exr-compression=1..9` or `--exr-uncompressed`. Defaults are linear Rec.2020, FP16 and ZIP level 4.
 
 ```powershell
 .\bin\hdrbridge.exe convert screenshot.jxr hdr.avif --representation=gainmap --gainmap-scale=2
+.\bin\hdrbridge.exe convert screenshot.jxr hdr.hif
+.\bin\hdrbridge.exe convert screenshot.jxr adaptive.heic --gainmap-scale=2
 .\bin\hdrbridge.exe verify hdr.avif avif --representation=gainmap --gainmap-scale=2
 .\bin\hdrbridge.exe convert hdr.avif map.png --format=gainmap-extract --gainmap-format=png
 ```
@@ -81,7 +87,7 @@ Use `--no-exif` and `--no-xmp` independently to disable copying source metadata 
 
 ## Verification and scripting
 
-`verify <output> <format>` reopens an HDR output and checks its representation. It has no source pixels for a fidelity comparison. Optional checks include `--representation=direct|gainmap`, `--gainmap-scale=1|2|4` for Ultra HDR and gain-map AVIF/JXL, and `--icc` or `--no-icc` for PNG.
+`verify <output> <format>` reopens an HDR output and checks its representation. It has no source pixels for a fidelity comparison. Optional checks include `--representation=direct|gainmap`, `--gainmap-scale=1|2|4` for Ultra HDR and gain-map AVIF/HEIC/JXL, and `--icc` or `--no-icc` for PNG.
 
 Commands write one UTF-8 JSON document to stdout. Progress and error messages go to stderr. Help and version output are plain text. Exit code 0 indicates success, 1 an operation or verification failure, and 2 an invalid argument or unsupported combination of options. Repeating an option is an error even if the values match. Check the exit code before using results. Exceptions return `success: false`, an `error` message and a `category` of `usage` or `operation`. A completed verification reports `passed`.
 

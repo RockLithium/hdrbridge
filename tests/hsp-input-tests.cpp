@@ -232,7 +232,6 @@ std::vector<uint8_t> make_synthetic_hsp(const SyntheticHspOptions& opts) {
     }
   };
 
-  // Emit ExifIFD
   std::vector<TagSpec> exif_ifd;
   exif_ifd.push_back({0x829a, 5, 1, {10, 0, 0, 0, 0, 1, 0, 0}});
   if (opts.include_makernote) {
@@ -243,7 +242,6 @@ std::vector<uint8_t> make_synthetic_hsp(const SyntheticHspOptions& opts) {
   ifd0[exif_ptr_idx].inline_val = static_cast<uint32_t>(exif_pos);
   write_ifd(exif_pos, exif_ifd);
 
-  // Emit GPSIFD
   if (opts.include_gps) {
     std::vector<TagSpec> gps_ifd;
     gps_ifd.push_back({0x0001, 2, 2, {'N', 0}});
@@ -263,7 +261,7 @@ std::vector<uint8_t> make_synthetic_hsp(const SyntheticHspOptions& opts) {
   append_nal({0x40, 0x01, 0x0c, 0x01, 0xff, 0xff}, true);  // VPS
   append_nal(make_sps_nal(opts.chroma_format_idc, opts.coded_w, opts.coded_h, 0,
                           opts.crop_right, 0, opts.crop_bottom, opts.primaries,
-                          opts.transfer, opts.matrix, opts.full_range), false);  // SPS
+                          opts.transfer, opts.matrix, opts.full_range), false);
   append_nal({0x44, 0x01, 0xc0, 0x72}, false);              // PPS
   append_nal({0x28, 0x01, 0xaa, 0xbb, 0xcc}, false);        // IDR_N_LP slice
 

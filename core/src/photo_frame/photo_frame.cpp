@@ -1,3 +1,4 @@
+#include "color/gainmap_base.h"
 #include "finite_float.h"
 #include "photo_frame/caption_glyph.h"
 #include <unordered_map>
@@ -9,7 +10,6 @@
 #include "codecs/avif.h"
 #include "codecs/png.h"
 #include "codecs/ultrahdr.h"
-#include "codecs/uhdr_helpers.h"
 #include "color/gamut.h"
 #include "color/pq.h"
 #include "color/luminance_mapping.h"
@@ -496,7 +496,6 @@ static FramePair frame_compose_hdr(const DecodedImage& source,
     throw std::runtime_error("invalid HDR frame source");
 
   const auto layout = compute_frame_layout(w, h, font_bytes, caption1, caption2, logo, options);
-  // Exact 3-line Reinhard tone-map matching libultrahdr (linear Rec.2020 in 203-nit units).
   const auto& pq_lut = pq_nits_lut();
   const auto nits = [&](size_t i) -> double {
     return fp32 ? static_cast<double>(source.linear[i]) : pq_lut[source.rgb[i]];
@@ -657,15 +656,24 @@ GainMapFramePair compose_gainmap_photo_frame_pair(
   const auto layout = compute_frame_layout(w, h, font_bytes, c1, c2, logo, options);
   if (options.mode == "ultrahdr" && (layout.ow > 65500 || layout.oh > 65500))
     throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
-  // Decode the unframed SDR base (already produced by the target format's normal
-  // Gain Map export path) to linear light in sdr_gamut (203-nit units).
   const auto sdr_linear = [&](size_t i) {
     return frame::Pixel{decode_srgb16(unframed_sdr_srgb16[i * 3u]),
                         decode_srgb16(unframed_sdr_srgb16[i * 3u + 1u]),
                         decode_srgb16(unframed_sdr_srgb16[i * 3u + 2u])};
   };
+  // Keep the shared decoration tied to the adjusted image even when the
+  // foreground uses the original SDR base.
+  const bool regenerate = options.preserve_sdr_base && layout.bg != 1 && layout.bg != 2;
+  const GainMapSource adjusted(canonical_hdr, sdr_gamut);
+  const auto curve = regenerate ? adjusted.curve(src_count, options.reinhard_base) : GainMapCurve(0);
   const auto flattened_sdr = [&](size_t i) {
-    const auto q = sdr_linear(i);
+    auto q = sdr_linear(i);
+    if (regenerate) {
+      const auto rgb = adjusted.rgb(i * 3);
+      uint16_t encoded[3];
+      write_gainmap_base(rgb, curve.scale(rgb), encoded);
+      q = frame::Pixel{decode_srgb16(encoded[0]),decode_srgb16(encoded[1]),decode_srgb16(encoded[2])};
+    }
     const float a = canonical_hdr.alpha.empty() ? 1.f : canonical_hdr.alpha[i] / 65535.f;
     return frame::Pixel{q.r * a, q.g * a, q.b * a};
   };

@@ -1,12 +1,12 @@
 # Android native dependencies
 
-The dependency manifest is `android/vcpkg.json`; it pins the vcpkg baseline. `android/ports-overlay/libjxl` supplies the JPEG XL port, `ports-overlay/aom` supplies the shared libaom overlay, and `android/triplets/arm64-android-hdr.cmake` defines the target.
+The dependency manifest is `android/vcpkg.json`; it pins the vcpkg baseline. `android/ports-overlay/libjxl` supplies the JPEG XL port, `ports-overlay/{aom,libavif,libheif,x265}` supply the shared codec overlays, and `android/triplets/arm64-android-hdr.cmake` defines the target.
 
 The triplet builds static, position-independent libraries for Android API 26 and arm64-v8a using the NDK shared C++ runtime. The dependency build scripts target a Windows host.
 
 | Component | Role |
 | --- | --- |
-| libheif + libde265 | HEIF/HIF parsing and HEVC decode |
+| libheif + libde265 + x265 | HEIF/HIF/HEIC parsing, HEVC decode and HEVC encode |
 | libavif + libaom | AVIF decode and encode |
 | libjxl | JPEG XL |
 | libultrahdr + libjpeg-turbo | Ultra HDR and JPEG |
@@ -19,7 +19,7 @@ The triplet builds static, position-independent libraries for Android API 26 and
 | OpenEXR + Imath + libdeflate + OpenJPH | OpenEXR |
 | nlohmann/json | JNI data exchange |
 
-libheif enables libde265 and AOM; x265 is disabled. Ultra HDR is built by the application CMake configuration from its pinned revision and repository patch.
+libheif enables libde265, AOM and x265 (static 8-bit, 10-bit and 12-bit build). Ultra HDR is built by the application CMake configuration from its pinned revision and repository patch.
 
 From the repository root:
 

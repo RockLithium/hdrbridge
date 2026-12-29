@@ -1416,7 +1416,7 @@ SourceInfo inspect_jpeg_asset(const std::filesystem::path& path) {
 hdrbridge::detail::DecodedImage decode_jpeg_asset(
     const std::filesystem::path& path,
     const hdrbridge::ProgressCallback& progress,
-    std::atomic_bool* cancel, hdrbridge::DecodeOptions options) {
+    std::atomic_bool* cancel, hdrbridge::DecodeOptions options, bool base_only) {
   using hdrbridge::detail::Clock;
   using hdrbridge::detail::elapsed_ms;
   using hdrbridge::detail::check_cancel;
@@ -1425,7 +1425,7 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
   check_cancel(cancel);
   const auto decode_start = Clock::now();
   const auto bytes = read_file(path);
-  auto session = try_open_gainmap_jpeg_bytes(bytes, /*configure_linear_fp16=*/true);
+  auto session = base_only ? std::nullopt : try_open_gainmap_jpeg_bytes(bytes, /*configure_linear_fp16=*/true);
   if (!session) {
     jpeg::Probe probe;
     hdrbridge::detail::SdrColorEncoding sdr_color;

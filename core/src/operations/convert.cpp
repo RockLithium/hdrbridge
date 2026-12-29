@@ -1,4 +1,6 @@
 #include "canonical/cache.h"
+#include "canonical/input.h"
+#include "color/gainmap_base.h"
 #include "codecs/avif.h"
 #include "codecs/jxl.h"
 #include "codecs/jxr.h"
@@ -69,9 +71,18 @@ ConversionResult convert(const std::filesystem::path& input,
                          std::atomic_bool* cancel) {
   const auto total_start = Clock::now();
   TimingDiagnostics timings;
+  const bool hevc = options.mode == "heif-pq10";
   if (options.mode == "gainmap-extract") {
     if (options.decode != DecodeOptions{}) throw std::runtime_error("Gain-map extraction uses the original input");
     return convert_gainmap_extract(input, output, options, progress, cancel);
+  }
+  if (hevc || options.mode == "avif-pq10") {
+    const bool map = options.output_representation == "gainmap";
+    const auto valid_depth = [](int n) { return n == 8 || n == 10 || n == 12; };
+    if (!valid_depth(options.bit_depth) || (!map && options.bit_depth == 8) ||
+        (map && !valid_depth(options.gainmap_bit_depth))) throw std::runtime_error("Invalid HEIF sample depth");
+    if (!options.chroma.empty() && options.chroma != "420" && options.chroma != "422" && options.chroma != "444")
+      throw std::runtime_error("Invalid HEIF chroma sampling");
   }
   require_distinct_output(input, output);
   if (std::filesystem::exists(output) && !options.overwrite) throw std::runtime_error("output exists; overwrite not enabled");
@@ -85,26 +96,26 @@ ConversionResult convert(const std::filesystem::path& input,
   if (options.output_transfer != "pq" && options.output_transfer != "hlg") {
     throw std::runtime_error("output transfer must be pq or hlg");
   }
-  if (options.diagnostic_icc_only && options.output_transfer != "pq") {
-    throw std::runtime_error("ICC-only regression fixtures are limited to PQ");
+  if (options.diagnostic_icc_only && (options.output_transfer != "pq" || options.output_representation != "direct")) {
+    throw std::runtime_error("ICC-only regression fixtures are limited to direct PQ");
   }
-  if (options.diagnostic_icc_only && options.mode != "png-pq16" &&
+  if (options.diagnostic_icc_only && !hevc && options.mode != "png-pq16" &&
       options.mode != "jxl-pq16" && options.mode != "avif-pq10") {
-    throw std::runtime_error("diagnostic ICC-only fixture is supported for PNG, JPEG XL, and AVIF");
+    throw std::runtime_error("diagnostic ICC-only fixture is supported for PNG, JPEG XL, AVIF and HEIF");
   }
   if (options.output_representation != "direct" &&
       options.output_representation != "gainmap") {
     throw std::runtime_error("output representation must be direct or gainmap");
   }
   if (options.output_representation == "gainmap" &&
-      options.mode != "jxl-pq16" && options.mode != "avif-pq10" &&
+      options.mode != "jxl-pq16" && options.mode != "avif-pq10" && options.mode != "heif-pq10" &&
       options.mode != "ultrahdr") {
-    throw std::runtime_error("gain-map output is supported only for JPEG, JPEG XL, and AVIF");
+    throw std::runtime_error("gain-map output is supported only for JPEG, JPEG XL, AVIF and HEIF");
   }
   if (options.output_representation == "gainmap" &&
-      (options.mode == "jxl-pq16" || options.mode == "avif-pq10") &&
+      (options.mode == "jxl-pq16" || options.mode == "avif-pq10" || hevc) &&
       !options.multi_channel_gainmap) {
-    throw std::runtime_error("JPEG XL and AVIF gain-map output requires an RGB gain map");
+    throw std::runtime_error("JPEG XL, HEIF and AVIF gain-map output requires an RGB gain map");
   }
   if (!output.parent_path().empty()) std::filesystem::create_directories(output.parent_path());
   OutputTransaction transaction(output);
@@ -117,10 +128,10 @@ ConversionResult convert(const std::filesystem::path& input,
     const auto frame_font = options.photo_frame
         ? std::filesystem::path(std::u8string(options.frame_font_path.begin(), options.frame_font_path.end()))
         : std::filesystem::path{};
-    const auto input_revision = options.photo_frame ? source_revision(input) : SourceRevision{};
     const auto font_revision = options.photo_frame ? source_revision(frame_font) : SourceRevision{};
 #endif
-    auto decoded_pointer = decode_input(input, progress, cancel, timings, options.decode);
+    SourceRevision input_revision;
+    auto decoded_pointer = decode_input(input, progress, cancel, timings, options.decode, &input_revision);
     const bool source_is_sdr =
         decoded_pointer->is_sdr();
 #if !defined(_WIN32) && !defined(__ANDROID__)
@@ -161,8 +172,43 @@ ConversionResult convert(const std::filesystem::path& input,
     const bool is_gainmap_output =
         options.mode == "ultrahdr" ||
         (options.output_representation == "gainmap" &&
-         (options.mode == "avif-pq10" || options.mode == "jxl-pq16"));
+         (options.mode == "avif-pq10" || hevc || options.mode == "jxl-pq16"));
     const bool is_gainmap_frame = applying_photo_frame && is_gainmap_output;
+    std::vector<uint16_t> retained;
+    if (is_gainmap_output && options.preserve_sdr_base &&
+        (source_is_sdr || (decoded_pointer->info.gain_map_present &&
+                           decoded_pointer->info.base_hdr_headroom <= decoded_pointer->info.alternate_hdr_headroom))) {
+      // Capture the SDR appearance before modifying the working image. A second
+      // decode for gain maps avoids retaining another full plane in the cache.
+      std::optional<DecodedImage> base;
+      if (!source_is_sdr) {
+        base = decode_input_uncached(input, {}, cancel, {}, true);
+        if (input_revision.valid && input_revision != source_revision(input))
+          throw std::runtime_error("Input changed while reading the SDR base");
+      }
+      const auto& src = base ? *base : *decoded_pointer;
+      if (src.info.width != decoded_pointer->info.width || src.info.height != decoded_pointer->info.height ||
+          !src.has_pixels()) throw std::runtime_error("SDR base dimensions differ from HDR input");
+      const auto gamut = options.mode == "ultrahdr" ? "p3" : options.output_gamut;
+      const auto& lut = pq_nits_lut();
+      const size_t count = size_t(src.info.width) * src.info.height;
+      const bool resize_base = options.mode == "ultrahdr" && std::max(src.info.width, src.info.height) > 65500u;
+      retained.resize(count * 3);
+      parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
+        for (size_t p = begin; p < end; ++p) {
+          const size_t i = 3 * p;
+          auto value = [&](size_t k) { return src.linear.empty() ? lut[src.rgb[k]] : double(src.linear[k]); };
+          auto rgb = gainmap_target_nits(value(i), value(i+1), value(i+2), gamut == "p3", gamut == "rec709");
+          const double opacity = need_alpha_composite && !src.alpha.empty() ? src.alpha[p] / 65535.0 : 1.0;
+          if (resize_base) {
+            for (size_t c = 0; c < 3; ++c)
+              retained[i+c] = uint16_t(std::lround(forward_pq(std::min(203.0, rgb[c]*opacity))*65535));
+          } else {
+            write_gainmap_base(rgb, opacity, retained.data() + i);
+          }
+        }
+      });
+    }
     if (need_alpha_composite || need_luma) {
       working_copy = take_working_image(decoded_pointer);
     }
@@ -191,6 +237,7 @@ ConversionResult convert(const std::filesystem::path& input,
       working_copy->rgb = std::move(pixels);
     }
     ConversionOptions effective_options = options;
+    effective_options.preserve_sdr_base = !retained.empty();
 #if defined(_WIN32) || defined(__ANDROID__)
     if (options.photo_frame) {
       effective_options.copy_exif = false;
@@ -202,9 +249,9 @@ ConversionResult convert(const std::filesystem::path& input,
       }
     }
     auto compose_simple_frame = [&](const DecodedImage& source) {
-      std::vector<uint16_t> sdr, converted;
+      std::vector<uint16_t> sdr = std::move(retained), converted;
       const bool canonical = options.output_gamut == "rec2020";
-      build_simple_gainmap_pair(source, options.output_gamut, sdr, canonical ? nullptr : &converted);
+      build_simple_gainmap_pair(source, options.output_gamut, sdr, canonical ? nullptr : &converted, options.reinhard_base);
       return compose_gainmap_photo_frame_pair(
           source, canonical ? source.rgb : converted, sdr, options.output_gamut,
           options.output_gamut, effective_options, progress, cancel);
@@ -224,6 +271,10 @@ ConversionResult convert(const std::filesystem::path& input,
 #endif
     const DecodedImage& decoded = working_copy ? *working_copy : *decoded_pointer;
     const HdrStats stats = measure_hdr(decoded);
+    std::vector<uint16_t> alternate;
+    if (!retained.empty() && !is_gainmap_frame && options.mode != "ultrahdr" && options.output_gamut != "rec2020")
+      build_simple_gainmap_pair(decoded, options.output_gamut, retained, &alternate, options.reinhard_base);
+    const auto& target = alternate.empty() ? decoded.rgb : alternate;
     std::vector<uint8_t> bytes;
     Verification verification;
 #if defined(_WIN32) || defined(__ANDROID__)
@@ -263,7 +314,10 @@ ConversionResult convert(const std::filesystem::path& input,
         {
           report(progress, 48, "Encoding SDR base and ISO 21496-1 jhgm JPEG XL gain map");
           const auto encode_start = Clock::now();
-          bytes = encode_gainmap_jxl(decoded, effective_options);
+          bytes = retained.empty() ? encode_gainmap_jxl(decoded, effective_options)
+              : encode_gainmap_jxl_from_pair(decoded, retained, target, effective_options);
+          std::vector<uint16_t>().swap(retained);
+          std::vector<uint16_t>().swap(alternate);
           timings.encode_ms = elapsed_ms(encode_start);
           timings.gain_map_ms += timings.encode_ms;
           write_file(temp, bytes);
@@ -276,7 +330,7 @@ ConversionResult convert(const std::filesystem::path& input,
       } else {
       report(progress, 48, options.output_transfer == "hlg"
           ? "Encoding JPEG XL BT.2100 HLG master"
-          : "Encoding JPEG XL lossless PQ master");
+          : "Encoding JPEG XL PQ master");
       const auto color_start = Clock::now();
       auto converted = output_pixels(decoded, options);
       timings.color_conversion_ms += elapsed_ms(color_start);
@@ -286,7 +340,8 @@ ConversionResult convert(const std::filesystem::path& input,
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
       write_file(temp, bytes);
-      report(progress, 88, "Verifying JPEG XL decode and RGB16 equality");
+      report(progress, 88, options.lossless ? "Verifying JPEG XL decode and RGB16 equality"
+                                            : "Verifying JPEG XL decode and color profile");
       const auto verification_start = Clock::now();
       verification = decode_jxl(bytes, options.lossless ? &pixels : nullptr);
       timings.verification_ms = elapsed_ms(verification_start);
@@ -342,6 +397,20 @@ ConversionResult convert(const std::filesystem::path& input,
         throw std::runtime_error("framed Ultra HDR JPEG exceeds the 65500-pixel JPEG codec limit");
       if (decoded.info.width > 65500u || decoded.info.height > 65500u) {
         report(progress, 50, "Resampling linear HDR to the JPEG 65500-pixel codec limit");
+        if (!retained.empty()) {
+          DecodedImage base;
+          base.info = decoded.info;
+          base.rgb = std::move(retained);
+          auto scaled = resize_linear_hdr_to_fit(base, 65500u);
+          retained = std::move(scaled.rgb);
+          const auto& lut = pq_nits_lut();
+          parallel_pixel_blocks(retained.size()/3, [&](size_t begin, size_t end) {
+            for (size_t p=begin; p<end; ++p) {
+              auto* rgb = retained.data()+3*p;
+              write_gainmap_base({lut[rgb[0]],lut[rgb[1]],lut[rgb[2]]},1,rgb);
+            }
+          });
+        }
         resized = resize_linear_hdr_to_fit(decoded, 65500u);
         uhdr_source = &*resized;
         uhdr_stats = measure_hdr(*uhdr_source);
@@ -351,11 +420,10 @@ ConversionResult convert(const std::filesystem::path& input,
         report(progress, 46, "Generating unframed Ultra HDR SDR base and composing paired Photo Frame");
         auto framed = [&] {
           std::vector<uint16_t> converted;
-          if (options.output_gamut == "p3")
-            converted = convert_rec2020_pq_to_p3_pq(*uhdr_source);
-          const auto& hdr = options.output_gamut == "p3" ? converted : uhdr_source->rgb;
-          const auto sdr = build_ultrahdr_sdr_base_srgb16(
-              hdr, uhdr_source->info.width, uhdr_source->info.height, options.output_gamut);
+          auto sdr = std::move(retained);
+          const bool p3 = options.output_gamut == "p3";
+          build_simple_gainmap_pair(*uhdr_source, "p3", sdr, p3 ? &converted : nullptr, options.reinhard_base);
+          const auto& hdr = p3 ? converted : uhdr_source->rgb;
           return compose_gainmap_photo_frame_pair(
               *uhdr_source, hdr, sdr, options.output_gamut, "p3", effective_options, progress, cancel);
         }();
@@ -366,7 +434,7 @@ ConversionResult convert(const std::filesystem::path& input,
         report(progress, 62, "Encoding framed Ultra HDR SDR base and recomputed ISO 21496-1 gain map");
         const auto gain_map_start = Clock::now();
         bytes = encode_ultrahdr_with_base(
-            framed.hdr, std::move(framed.converted_hdr), std::move(framed.sdr_rgb), "p3", effective_options, uhdr_stats);
+            framed.hdr, std::move(framed.converted_hdr), std::move(framed.sdr_rgb), effective_options, uhdr_stats);
         const double gain_map_encode_ms = elapsed_ms(gain_map_start);
         timings.gain_map_ms += gain_map_encode_ms;
         timings.encode_ms = gain_map_encode_ms;
@@ -382,7 +450,7 @@ ConversionResult convert(const std::filesystem::path& input,
       {
         report(progress, 48, "Encoding faithful SDR base and ISO 21496-1 gain map with measured capacity");
         const auto gain_map_start = Clock::now();
-        bytes = encode_ultrahdr(*uhdr_source, effective_options, uhdr_stats);
+        bytes = encode_ultrahdr(*uhdr_source, effective_options, uhdr_stats, std::move(retained));
         const double gain_map_encode_ms = elapsed_ms(gain_map_start);
         timings.gain_map_ms += gain_map_encode_ms;
         timings.encode_ms = gain_map_encode_ms;
@@ -439,13 +507,13 @@ ConversionResult convert(const std::filesystem::path& input,
       verification = decode_tiff(temp, &pixels);
       timings.verification_ms = elapsed_ms(verification_start);
       attach_hdr_stats(verification, stats);
-    } else if (options.mode == "avif-pq10") {
+    } else if (options.mode == "avif-pq10" || hevc) {
       if (options.output_representation == "gainmap") {
 #if defined(_WIN32) || defined(__ANDROID__)
         if (is_gainmap_frame) {
-          report(progress, 48, "Building unframed SDR/HDR pair and composing paired Photo Frame for AVIF");
+          report(progress, 48, "Building unframed SDR/HDR pair and composing paired Photo Frame");
           auto framed = compose_simple_frame(decoded);
-          report(progress, 62, "Encoding framed SDR base and recomputed ISO 21496-1 gain map AVIF");
+          report(progress, 62, "Encoding framed SDR base and recomputed ISO 21496-1 gain map");
           const auto encode_start = Clock::now();
           encode_gainmap_avif_from_pair(temp, framed.hdr.info.width, framed.hdr.info.height,
                                         framed.sdr_rgb, framed.target_hdr(), framed.hdr, effective_options);
@@ -453,7 +521,7 @@ ConversionResult convert(const std::filesystem::path& input,
           timings.encode_ms = elapsed_ms(encode_start);
           timings.gain_map_ms += timings.encode_ms;
           check_cancel(cancel);
-          report(progress, 88, "Verifying framed AVIF gain-map item graph and HDR reconstruction");
+          report(progress, 88, "Verifying framed HEIF/AVIF gain-map item graph and HDR reconstruction");
           const auto verification_start = Clock::now();
           verification = verify_gainmap_avif(temp, framed.hdr, effective_options, cancel);
           timings.verification_ms = elapsed_ms(verification_start);
@@ -462,21 +530,30 @@ ConversionResult convert(const std::filesystem::path& input,
         } else
 #endif
         {
-          report(progress, 52, "Encoding SDR base and ISO 21496-1 gain map AVIF");
+          report(progress, 52, hevc ? "Encoding SDR base and ISO 21496-1 gain map HEIC"
+                                    : "Encoding SDR base and ISO 21496-1 gain map AVIF");
           const auto encode_start = Clock::now();
-          encode_gainmap_avif(temp, decoded, effective_options);
+          if (retained.empty()) encode_gainmap_avif(temp, decoded, effective_options);
+          else encode_gainmap_avif_from_pair(temp, decoded.info.width, decoded.info.height,
+                                            retained, target, decoded, effective_options);
+          std::vector<uint16_t>().swap(retained);
+          std::vector<uint16_t>().swap(alternate);
           timings.encode_ms = elapsed_ms(encode_start);
           timings.gain_map_ms += timings.encode_ms;
           check_cancel(cancel);
-          report(progress, 88, "Verifying AVIF gain-map item graph and HDR reconstruction");
+          report(progress, 88, hevc ? "Verifying HEIC gain-map item graph and HDR reconstruction"
+                                    : "Verifying AVIF gain-map item graph and HDR reconstruction");
           const auto verification_start = Clock::now();
           verification = verify_gainmap_avif(temp, decoded, effective_options, cancel);
           timings.verification_ms = elapsed_ms(verification_start);
         }
       } else {
-      report(progress, 52, options.output_transfer == "hlg"
-          ? "Encoding direct 10-bit 4:4:4 BT.2100 HLG AVIF"
-          : "Encoding direct 10-bit 4:4:4 PQ AVIF");
+      report(progress, 52, hevc
+          ? (options.output_transfer == "hlg" ? "Encoding direct BT.2100 HLG HIF"
+                                              : "Encoding direct PQ HIF")
+          : options.output_transfer == "hlg"
+          ? "Encoding direct BT.2100 HLG AVIF"
+          : "Encoding direct PQ AVIF");
       const auto color_start = Clock::now();
       auto converted = output_pixels(decoded, options);
       timings.color_conversion_ms += elapsed_ms(color_start);
@@ -485,9 +562,10 @@ ConversionResult convert(const std::filesystem::path& input,
       encode_avif(temp, decoded, effective_options, pixels);
       timings.encode_ms = elapsed_ms(encode_start);
       check_cancel(cancel);
-      report(progress, 88, "Verifying AV1 10-bit 4:4:4 and HDR CICP signaling");
+      report(progress, 88, hevc ? "Verifying HEVC and HDR CICP signaling"
+                                : "Verifying AV1 and HDR CICP signaling");
       const auto verification_start = Clock::now();
-      verification = decode_avif(temp, &pixels, options.diagnostic_icc_only);
+      verification = decode_avif(temp, &pixels, options.diagnostic_icc_only, hevc, &options);
       timings.verification_ms = elapsed_ms(verification_start);
       attach_hdr_stats(verification, stats);
       }
@@ -534,8 +612,8 @@ ConversionResult convert(const std::filesystem::path& input,
     result.timings = timings;
     check_cancel(cancel);
 #if defined(_WIN32) || defined(__ANDROID__)
-    if ((input_revision.valid && input_revision != source_revision(input)) ||
-        (font_revision.valid && font_revision != source_revision(frame_font))) {
+    if (options.photo_frame && ((input_revision.valid && input_revision != source_revision(input)) ||
+                                (font_revision.valid && font_revision != source_revision(frame_font)))) {
       throw std::runtime_error("Photo Frame input or font changed during conversion");
     }
 #endif

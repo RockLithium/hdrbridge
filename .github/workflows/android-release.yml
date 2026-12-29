@@ -138,6 +138,15 @@ jobs:
             }
           }
 
+      - name: Package corresponding source for Windows and Android
+        if: github.event_name != 'workflow_dispatch' && steps.credentials.outputs.available == 'true'
+        shell: pwsh
+        run: |
+          python scripts/release-sources.py collect android/vcpkg_installed/arm64-android-hdr .tools/libultrahdr android/android-sources.json
+          if ($LASTEXITCODE) { throw 'Android source manifest generation failed.' }
+          $env:ANDROID_NDK_HOME = Join-Path $env:ANDROID_HOME 'ndk/30.0.16248370'
+          .\scripts\package-source.ps1 -Output "android/dist/HDRBridge-$env:RELEASE_TAG-Source.zip"
+
       - name: Prepare Android release assets
         if: steps.credentials.outputs.available == 'true'
         shell: pwsh
@@ -166,5 +175,7 @@ jobs:
           name: android-release
           path: |
             android/dist/HDRBridge-${{ env.RELEASE_TAG }}-Android-arm64.apk
+            android/dist/HDRBridge-${{ env.RELEASE_TAG }}-Source.zip
+            android/android-sources.json
             android/dist/SHA256SUMS-Android.txt
             android/signing/release-cert-sha256.txt

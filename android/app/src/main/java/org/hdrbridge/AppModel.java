@@ -290,13 +290,16 @@ final class AppModel {
       changed();
       throw e;
     }
+    android.content.SharedPreferences settings = context.getSharedPreferences(UiStrings.PREFERENCES, 0);
+    boolean preserve = settings.getBoolean("preserve_sdr_base", false);
+    boolean reinhard = settings.getBoolean("reinhard_base", false);
     executor.execute(() -> {
       try {
         for (Task t : batch) {
           if (cancelled)
             break;
           if (t.status.equals("Ready"))
-            convert(t);
+            convert(t, preserve, reinhard);
         }
       } finally {
         running = false;
@@ -315,7 +318,7 @@ final class AppModel {
     NativeBridge.cancel();
     changed();
   }
-  void convert(Task t) {
+  private void convert(Task t, boolean preserve, boolean reinhard) {
     t.status = "Running";
     t.progress = 0;
     t.detail = "Inspecting";
@@ -353,6 +356,8 @@ final class AppModel {
       workspace = ConversionWorkspace.create(context.getCacheDir(), extension);
       output = workspace.output();
       JSONObject nativeOptions = t.options.json();
+      nativeOptions.put("preserve_sdr_base", preserve);
+      nativeOptions.put("reinhard_base", reinhard);
       if (t.options.format != 6) nativeOptions.put("decode", decode);
       if (t.options.photoFrame && t.options.format != 6) {
         File font = new File(context.getFilesDir(), "Roboto-Bold.ttf");
@@ -532,6 +537,7 @@ final class AppModel {
       return "image/png";
     if (s.endsWith(".tif") || s.endsWith(".tiff"))
       return "image/tiff";
+    if (s.endsWith(".heic") || s.endsWith(".hif")) return "image/heic";
     if (s.endsWith(".avif"))
       return "image/avif";
     if (s.endsWith(".jxl"))

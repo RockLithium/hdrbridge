@@ -554,7 +554,6 @@ DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::Deco
     decoded.info.resolved_signaling_source = decoded.info.color_signal_kind = "Native";
   }
 #if defined(_WIN32) || defined(__ANDROID__)
-  // Extended HDR primaries: valid RGB/Gray ICC or cHRM with explicit HDR transfer.
   std::array<double, 8> custom_hdr_xy{};
   std::vector<uint8_t> hdr_icc_bytes;
   if (decoded.info.asset_kind != "direct-hdr" && !sdr_cicp) {

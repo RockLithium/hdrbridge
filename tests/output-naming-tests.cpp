@@ -22,6 +22,8 @@ int main() {
   if (hdrbridge::desktop::extension_for_mode(L"ultrahdr") != L".jpg" ||
       hdrbridge::desktop::extension_for_mode(L"png-pq16") != L".png" ||
       hdrbridge::desktop::extension_for_mode(L"jxr-scrgb-fp16") != L".jxr" ||
+      hdrbridge::desktop::extension_for_mode(L"heif-pq10") != L".hif" ||
+      hdrbridge::desktop::extension_for_mode(L"heif-pq10", L"", {}, true) != L".heic" ||
       hdrbridge::desktop::extension_for_mode(L"avif-pq10") != L".avif" ||
       hdrbridge::desktop::extension_for_mode(L"tiff-pq16") != L".tif" ||
       hdrbridge::desktop::extension_for_mode(L"gainmap-extract", L"original", L"map.JFIF") != L".jpg" ||

@@ -2,12 +2,15 @@
 
 Windows packages contain dependency licenses under `licenses/`; Android APKs contain them under `assets/licenses/`. The Web build publishes this notice alongside its WASM modules. Library revisions and build inputs are recorded in the manifests, overlays and build scripts.
 
+The repository includes build scripts and patches adapted from Microsoft vcpkg under the [MIT license](third_party/licenses/vcpkg.txt).
+
 Primary dependencies:
 
 | Component | Role | License / distribution note |
 |---|---|---|
-| libheif | HEIF/HIF/AVIF parsing, decode and AVIF encode orchestration | LGPL; Windows DLL, Android static library and Web WASM builds |
+| libheif | HEIF/HIF/AVIF parsing, decoding and encoding | LGPL; Windows DLL, Android static library and Web WASM builds |
 | libavif / libyuv | ISO gain-map AVIF parsing/reconstruction and high-bit-depth pixel conversion | BSD-style permissive licenses; exact installed texts bundled |
+| x265 | HEVC encoding for HIF and HEIC | GPL-2.0-or-later per the repository overlay port; Windows DLL and Android static library |
 | libde265 | HEVC decode | LGPL; Windows DLL, Android static library and Web WASM builds |
 | libaom | AV1 encode/decode backend for direct PQ AVIF | BSD-style permissive licenses and patent file; exact installed text bundled |
 | libpng / zlib | HDR PNG and DEFLATE/CRC support | libpng and zlib permissive licenses |
@@ -34,4 +37,4 @@ Primary dependencies:
 
 ## Linking
 
-Windows ships libheif and libde265 as replaceable DLLs. Android and Web link these libraries statically; Android source and relinking requirements are described in [Android third-party materials](android/THIRD_PARTY.md), and the Web modules can be rebuilt from the pinned sources and scripts in [web/](web/README.md). x265 is not included.
+Windows ships libheif and libde265 as replaceable DLLs. Android and Web link these libraries statically; Android source and relinking requirements are described in [Android third-party materials](android/THIRD_PARTY.md), and the Web modules can be rebuilt from the pinned sources and scripts in [web/](web/README.md). The Web build excludes x265. Windows and Android builds with x265 are distributed under GPLv3 as combined works. The HDR Bridge source remains available under Apache-2.0.

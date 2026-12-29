@@ -10,14 +10,14 @@
 namespace hdrbridge::detail {
 
 inline Verification verify_rgb_gainmap(const gainmap::ReconstructedHdr& reconstructed,
-                                       const DecodedImage* decoded, int scale, bool avif) {
+                                       const DecodedImage* decoded, int scale, bool avif, bool hevc = false) {
   const auto& info = reconstructed.info;
   const auto& pixels = reconstructed.rec2020_pq_rgb;
   Verification verification;
   verification.width = info.width;
   verification.height = info.height;
   verification.bit_depth = info.base_bit_depth;
-  verification.pixel_format = avif ? "AV1 base + ISO gain map" : "JPEG XL SDR base + jhgm gain map";
+  verification.pixel_format = hevc ? "HEVC base + ISO gain map" : avif ? "AV1 base + ISO gain map" : "JPEG XL SDR base + jhgm gain map";
   verification.color_encoding = "ISO 21496-1 gain-map HDR";
   verification.gain_map_width = info.gain_map_width;
   verification.gain_map_height = info.gain_map_height;
@@ -31,10 +31,10 @@ inline Verification verify_rgb_gainmap(const gainmap::ReconstructedHdr& reconstr
   const bool geometry = scale ? ((scale == 1 || scale == 2 || scale == 4) && matches(scale))
                               : matches(1) || matches(2) || matches(4);
   verification.passed = pixel_count && pixels.size() % 3 == 0 && uint64_t(info.width) * info.height == pixel_count &&
-      geometry && info.gain_map_channels == 3 &&
+      geometry && (!hevc || info.gain_map_family == "iso-heif-tmap") && info.gain_map_channels == 3 &&
       (!decoded || (info.width == decoded->info.width && info.height == decoded->info.height &&
                     decoded->rgb.size() == pixels.size()));
-  verification.checks.push_back(avif ? "AVIF tmap relationship and gain-map metadata parsed"
+  verification.checks.push_back(hevc ? "HEIC tmap links an HEVC base and an HEVC gain map" : avif ? "AVIF tmap relationship and gain-map metadata parsed"
                                      : "JPEG XL jhgm bundle and ISO metadata parsed");
   verification.checks.push_back(verification.passed ? "RGB gain-map geometry and reconstruction checked"
                                                     : "gain-map geometry, channels or reconstruction mismatch");

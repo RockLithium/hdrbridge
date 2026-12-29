@@ -67,8 +67,10 @@ hdrbridge::ConversionOptions options_from_json(const std::string& input) {
   hdrbridge::ConversionOptions o;
   o.decode = decode_options(j.value("decode", 0));
 #define OPTION(name) read(j, #name, o.name)
+  OPTION(bit_depth); OPTION(gainmap_bit_depth); OPTION(chroma);
   OPTION(mode); OPTION(lossless); OPTION(image_quality); OPTION(effort);
   OPTION(base_quality); OPTION(gainmap_quality); OPTION(gainmap_scale);
+  OPTION(preserve_sdr_base); OPTION(reinhard_base);
   OPTION(multi_channel_gainmap); OPTION(output_gamut);
   OPTION(output_representation); OPTION(output_transfer); OPTION(embed_hdr_icc);
   OPTION(png_icc_name_override); OPTION(png_compression_level);

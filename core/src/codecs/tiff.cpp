@@ -726,7 +726,6 @@ static SourceInfo inspect_opened_tiff(TIFF* tiff, const std::filesystem::path& p
                           (info.is_float ? " float" : " integer");
     }
     if (info.asset_kind == "non-HDR") {
-      // Extended HDR primaries from valid RGB/Gray ICC with PQ/HLG transfer.
       std::array<double, 9> test_m{};
       std::array<double, 3> test_w{};
       if (has_icc && parsed_icc.valid && !parsed_icc.is_cmyk && hdr_transfer(parsed_icc.transfer) &&

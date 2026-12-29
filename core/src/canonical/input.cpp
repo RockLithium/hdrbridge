@@ -178,7 +178,7 @@ std::string sniff_input_format(const std::filesystem::path& path) {
 
 DecodedImage decode_input_uncached(const std::filesystem::path& path,
                                    const ProgressCallback& progress,
-                                   std::atomic_bool* cancel, DecodeOptions options) {
+                                   std::atomic_bool* cancel, DecodeOptions options, bool base_only) {
   const auto decode_start = Clock::now();
   const std::string fmt = sniff_input_format(path);
   const bool fp32 = options.working == WorkingFormat::linear_fp32;
@@ -188,7 +188,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   if (has_avif_tmap(path, fmt)) {
     require_auto_color();
     report(progress, 6, "Parsing AVIF base/gain-map/tmap item graph and ISO metadata");
-    auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel);
+    auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel, base_only);
     DecodedImage decoded;
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
@@ -213,7 +213,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   if (fmt == "tiff" && tiff_has_gain_map_subifd(path)) {
     require_auto_color();
     report(progress, 6, "Parsing TIFF base/gain-map SubIFD and ISO metadata");
-    auto reconstructed = gainmap::reconstruct_adobe_gainmap_tiff(path, cancel, fp32);
+    auto reconstructed = gainmap::reconstruct_adobe_gainmap_tiff(path, cancel, fp32, base_only);
     DecodedImage decoded;
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
@@ -233,7 +233,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
       report(progress, 6, gainmap.is_apple
           ? "Parsing Apple HEIC base/auxiliary/tmap item graph and metadata"
           : "Parsing HEIF/HEIC base/gain-map/tmap item graph and ISO metadata");
-      auto reconstructed = gainmap::reconstruct_heif_gainmap(path, cancel, fp32);
+      auto reconstructed = gainmap::reconstruct_heif_gainmap(path, cancel, fp32, false, base_only);
       DecodedImage decoded;
       decoded.info = std::move(reconstructed.info);
       decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
@@ -265,7 +265,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   if (fmt == "jxl" && gainmap::is_iso_gainmap_jxl(path)) {
     require_auto_color();
     report(progress, 6, "Parsing JPEG XL jhgm base, gain-map codestream, and ISO metadata");
-    auto reconstructed = gainmap::reconstruct_iso_gainmap_jxl(path, cancel, fp32);
+    auto reconstructed = gainmap::reconstruct_iso_gainmap_jxl(path, cancel, fp32, base_only);
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
     decoded.linear = std::move(reconstructed.linear);
@@ -284,7 +284,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   else if (fmt == "jxr") decoded = decode_jxr_input(path, options);
   else if (fmt == "png") decoded = decode_png_input(path, options);
   else if (fmt == "tiff") decoded = decode_tiff_input(path, options);
-  else if (fmt == "jpeg") decoded = gainmap::decode_jpeg_asset(path, progress, cancel, options);
+  else if (fmt == "jpeg") decoded = gainmap::decode_jpeg_asset(path, progress, cancel, options, base_only);
   else throw std::runtime_error("unsupported input format: " + fmt);
   check_cancel(cancel);
   if (decoded.timings.decode_ms == 0.0) decoded.timings.decode_ms = elapsed_ms(decode_start);

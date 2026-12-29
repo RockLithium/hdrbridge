@@ -131,13 +131,11 @@ struct FramePicker {
     RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);
   }
   void apply() {
-    if(settings) SendMessageW(GetParent(w),WM_COMMAND,9901,0);
-    else {
-      if(s->editing_task<0) prefs->save();
-      sync_frame(s);
-      s->edit_workbench->set_frame_preview(s->photo_frame_enabled);
-      update_mode_ui(s,false);
-    }
+    if(settings) return;
+    if(s->editing_task<0) prefs->save();
+    sync_frame(s);
+    s->edit_workbench->set_frame_preview(s->photo_frame_enabled);
+    update_mode_ui(s,false);
   }
   void change_text() {
     KillTimer(w,1);

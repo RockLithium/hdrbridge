@@ -43,10 +43,11 @@ $crt = Get-ChildItem -LiteralPath $crtRoot -Directory | Sort-Object Name -Descen
 if (-not $crt) { throw "Visual C++ x64 runtime payload not found" }
 Get-ChildItem -LiteralPath $crt -Filter "*.dll" | Copy-Item -Destination $Destination
 
-Copy-Item -LiteralPath (Join-Path $repo "LICENSE") -Destination (Join-Path $Destination "LICENSE.txt")
+Copy-Item -LiteralPath (Join-Path $repo "LICENSE") -Destination (Join-Path $Destination "licenses\HDRBridge-LICENSE.txt")
 Copy-Item -LiteralPath (Join-Path $repo "THIRD_PARTY_NOTICES.md") -Destination $Destination
+& "$PSScriptRoot/package-license.ps1" -Directory (Join-Path $Destination 'licenses') -Version $Version
 
-foreach ($package in "libheif", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "openexr", "imath", "libdeflate", "openjph", "giflib", "libwebp", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
+foreach ($package in "libheif", "x265", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "openexr", "imath", "libdeflate", "openjph", "giflib", "libwebp", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
     $copyright = Join-Path $repo "vcpkg_installed\x64-windows\share\$package\copyright"
     if (Test-Path -LiteralPath $copyright) {
         Copy-Item -LiteralPath $copyright -Destination (Join-Path $Destination "licenses\$package.txt")
@@ -77,14 +78,14 @@ base name, suffix, auto-numbering and explicit overwrite are available.
 
 The Source Inspector reports encoded source, metadata and gain-map details.
 Preview uses an embedded Windows FP16 scRGB HDR swap-chain canvas with live
-luminance, scopes, tone-curve, color sampler and Frame preview. It is off by
+luminance, scopes, tone curve, color sampler and Frame preview. It is off by
 default and performs no preview decode until opened.
 
 Primary outputs:
 - Ultra HDR JPEG
 - RGB16 PQ/HLG PNG
-- 10-bit 4:4:4 PQ/HLG AVIF
-- RGB gain-map AVIF
+- 10-bit or 12-bit PQ/HLG AVIF or HEIF (.hif)
+- RGB gain-map AVIF (10/12-bit) or HEIF (.heic, 8/10/12-bit)
 - RGB16 PQ/HLG JPEG XL
 - RGB gain-map JPEG XL
 - RGB16 PQ TIFF
@@ -92,11 +93,19 @@ Primary outputs:
 - FP16 or FP32 linear OpenEXR
 - Embedded Gain Map extraction (original, PNG, TIFF or JPEG)
 
+AVIF and HEIF support 4:4:4, 4:2:2 and 4:2:0. Both default to 10-bit
+4:4:4 except gain-map HEIC, which defaults to 10-bit 4:2:0.
+
 Optional Photo Frame (Outer, Inset, Bar or Overlay) and luminance adjustment
 (target peak/multiplier, midtone follow, color boost) apply to standard outputs.
 
 For command-line inspection, conversion and verification, run .\bin\hdrbridge.exe --help.
 See CLI.md for usage and examples.
+
+HDR Bridge source is Apache-2.0 (licenses/HDRBridge-LICENSE.txt). This build
+with x265 is distributed under GPLv3; see licenses/GPL-3.0.txt,
+licenses/HDRBridge-Source.txt and THIRD_PARTY_NOTICES.md for the terms,
+third-party licenses and corresponding source.
 
 The application is unsigned. Windows may show a SmartScreen or unknown-
 publisher warning.

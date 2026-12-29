@@ -48,7 +48,6 @@ double schlick_bias(double u, double b);
 double map_luminance_nits(double y_nits, double ref_peak_nits, double target_peak_nits,
                           double midtone_follow, double& out_delta_pq);
 
-// Resolves the authoritative target peak in nits for a given source reference peak.
 double resolve_target_peak_nits(const LuminanceParams& params, double ref_peak_nits, bool fp32 = false);
 
 // Interleaved signed Rec.2020, one unit per nit.

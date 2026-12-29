@@ -20,7 +20,6 @@ struct HevcVuiInfo {
 // Lightweight header-only check: true if path is a TIFF container with Panasonic HSP compression 51176.
 bool is_panasonic_hsp_file(const std::filesystem::path& path);
 
-// Reuse the validated HEVC SPS VUI parser for HEIF/HIF hvcC boxes.
 bool try_parse_hevc_sps_vui(const uint8_t* nal, size_t size, HevcVuiInfo& out);
 
 SourceInfo inspect_hsp_input(const std::filesystem::path& path);

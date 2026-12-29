@@ -12,17 +12,18 @@ struct InputDialog {
   bool settings = false;
   FramePreferences frame;
   HWND picker=nullptr;
-  int page=0;
+  int page=0, page_top=0;
   void select_page(HWND w,int i) {
     page=i;
     for(int id:{heading,language,appearanceLabel,appearance}) ShowWindow(GetDlgItem(w,id),i==0?SW_SHOWNA:SW_HIDE);
-    for(int id:{formatLabel,format,resolutionLabel,resolution}) ShowWindow(GetDlgItem(w,id),i==1?SW_SHOWNA:SW_HIDE);
+    for(int id:{formatLabel,format,resolutionLabel,resolution,baseLabel,baseCurve,keepBase}) ShowWindow(GetDlgItem(w,id),i==1?SW_SHOWNA:SW_HIDE);
     for(int id:{version,updates,github,licenses}) ShowWindow(GetDlgItem(w,id),i==3?SW_SHOWNA:SW_HIDE);
     ShowWindow(picker,i==2?SW_SHOWNA:SW_HIDE);
     for(int k=0;k<4;k++) InvalidateRect(GetDlgItem(w,9800+k),nullptr,FALSE);
     InvalidateRect(w,nullptr,TRUE);
   }
-  bool confirmation = false;
+  enum class Prompt { none, save, reset_output, reset_settings };
+  Prompt prompt_type = Prompt::none;
   WorkingFormat working = WorkingFormat::pq16;
 
   static constexpr const wchar_t* gamuts[] = {
@@ -46,7 +47,7 @@ struct InputDialog {
   }
 
  private:
-  enum { preset = 101, gamut, curve, separate, heading, language, format, appearance, appearanceLabel, formatLabel, resolutionLabel, resolution, hint, version, updates, github, licenses, discard };
+  enum { preset = 101, gamut, curve, separate, heading, language, format, appearance, appearanceLabel, formatLabel, resolutionLabel, resolution, hint, version, updates, github, licenses, discard, reset, baseLabel, baseCurve, keepBase };
   static int selected(HWND w, int id) {
     return static_cast<int>(SendDlgItemMessageW(w, id, CB_GETCURSEL, 0, 0));
   }
@@ -119,17 +120,26 @@ struct InputDialog {
 
   i18n::Language original_language = i18n::language;
   DWORD original_appearance = 0;
+  DWORD base_settings(HWND w) const {
+    return (selected(w, baseCurve) == 1 ? 1u : 0u) |
+           (IsDlgButtonChecked(w, keepBase) == BST_CHECKED ? 2u : 0u);
+  }
   bool dirty(HWND w) const {
+    if (base_settings(w) != state->base_settings) return true;
     return frame!=state->frame_defaults || i18n::language != original_language || state->appearance != original_appearance ||
            selected(w, format) != static_cast<int>(working) ||
            selected(w, resolution) != static_cast<int>(state->scope_resolution);
   }
 
   void finish(HWND w, int action) {
-    if (!action && dirty(w)) {
+    if (!dirty(w)) {
+      EndDialog(w, action == IDOK ? IDOK : IDCANCEL);
+      return;
+    }
+    if (!action) {
       InputDialog prompt;
       prompt.state = state;
-      prompt.confirmation = true;
+      prompt.prompt_type = Prompt::save;
       action = static_cast<int>(prompt.run(w));
       if (action != IDOK && action != IDNO) {
         if (state->install_after_settings) log_update_ready(state);
@@ -142,6 +152,9 @@ struct InputDialog {
       frame.save();
       if(state->editing_task<0) sync_frame(state);
       working = static_cast<WorkingFormat>(selected(w, format));
+      const DWORD base = base_settings(w);
+      state->base_settings = base;
+      RegSetKeyValueW(HKEY_CURRENT_USER, kLayoutRegistryPath, L"BaseSettings", REG_DWORD, &base, sizeof(base));
       state->scope_resolution = selected(w, resolution);
       state->edit_workbench->set_scope_resolution(state->scope_resolution);
       RegSetKeyValueW(HKEY_CURRENT_USER, kLayoutRegistryPath, L"ScopeResolution", REG_DWORD,
@@ -159,22 +172,26 @@ struct InputDialog {
     EndDialog(w, action == IDOK ? IDOK : IDCANCEL);
   }
 
-  void refresh_save(HWND w) {
-    EnableWindow(GetDlgItem(w, IDOK), dirty(w));
-  }
-
   void labels(HWND w) {
     SetWindowTextW(w, i18n::tr(L"Settings"));
     int tab=9800;
     for(auto title:{L"General",L"Processing",L"Photo Frame",L"About"})
       SetDlgItemTextW(w,tab++,i18n::tr(title));
     if(picker) DestroyWindow(picker);
-    picker=FramePicker::create(state,&frame,w,true,MulDiv(166,GetDpiForWindow(w),96),MulDiv(16,GetDpiForWindow(w),96));
+    picker=FramePicker::create(state,&frame,w,true,MulDiv(166,GetDpiForWindow(w),96),page_top);
     select_page(w,page);
+    SetDlgItemTextW(w, reset, i18n::tr(L"Reset settings"));
     SetDlgItemTextW(w, heading, i18n::tr(L"Language"));
     SetDlgItemTextW(w, appearanceLabel, i18n::tr(L"Appearance"));
     SetDlgItemTextW(w, formatLabel, i18n::tr(L"Working format"));
     SetDlgItemTextW(w, resolutionLabel, i18n::tr(L"Scope resolution"));
+    SetDlgItemTextW(w, baseLabel, i18n::tr(L"SDR base"));
+    SetDlgItemTextW(w, keepBase, i18n::tr(L"Preserve SDR base"));
+    const int curveIndex = selected(w, baseCurve);
+    SendDlgItemMessageW(w, baseCurve, CB_RESETCONTENT, 0, 0);
+    for (auto* item : {i18n::tr(L"Adaptive"), L"Reinhard"})
+      SendDlgItemMessageW(w, baseCurve, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+    select(w, baseCurve, curveIndex < 0 ? int(state->base_settings & 1) : curveIndex);
     const int current = selected(w, resolution);
     SendDlgItemMessageW(w, resolution, CB_RESETCONTENT, 0, 0);
     for (auto* item : {i18n::tr(L"Auto"), i18n::tr(L"Low"), i18n::tr(L"Medium"), i18n::tr(L"High")})
@@ -188,19 +205,23 @@ struct InputDialog {
     for (auto* item : {i18n::tr(L"System"), i18n::tr(L"Light"), i18n::tr(L"Dark")})
       SendDlgItemMessageW(w, appearance, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
     select(w, appearance, state->appearance);
-    refresh_save(w);
   }
 
   void init(HWND w) {
-    const auto title = (settings || confirmation) ? i18n::tr(L"Settings") : i18n::tr(L"Interpret Image");
+    const bool confirmation = prompt_type != Prompt::none;
+    const bool reset_output = prompt_type == Prompt::reset_output;
+    const bool reset_settings = prompt_type == Prompt::reset_settings;
+    const auto title = reset_output ? i18n::tr(L"Reset output settings?") :
+                       reset_settings ? i18n::tr(L"Reset settings?") :
+                       (settings || confirmation) ? i18n::tr(L"Settings") : i18n::tr(L"Interpret Image");
     SetWindowTextW(w, title);
     const auto px = [w](int x) { return MulDiv(x, GetDpiForWindow(w), 96); };
     RECT combo_bounds{};
     GetWindowRect(state->format, &combo_bounds);
     const int row = combo_bounds.bottom - combo_bounds.top;
     const int step = row + px(6);
-    const int about_y = px(16);
-    const int close_y = px(268);
+    page_top = px(16) + step;
+    const int close_y = px(268) + step;
     const int check_y = px(36) + row + px(4);
     const int apply_y = check_y + px(54);
     RECT r{0, 0, px(confirmation ? 358 : settings ? 590 : 442), confirmation ? px(80) + 30 : settings ? close_y + 30 + px(20) : apply_y + 30 + px(16)};
@@ -226,6 +247,16 @@ struct InputDialog {
       SendDlgItemMessageW(w, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
     };
     if (confirmation) {
+      if (reset_output || reset_settings) {
+        control(heading, L"STATIC", reset_output ? i18n::tr(L"Restore defaults for all output formats.")
+                                                 : i18n::tr(L"Restore defaults for all settings tabs."),
+                SS_LEFT, 18, px(10), 322, px(48));
+        control(IDCANCEL, L"BUTTON", i18n::tr(L"Cancel"), BS_DEFPUSHBUTTON | WS_TABSTOP, 92, px(60), 120, 30);
+        control(reset, L"BUTTON", i18n::tr(L"Reset"), WS_TABSTOP, 220, px(60), 120, 30);
+        SendMessageW(w, DM_SETDEFID, IDCANCEL, 0);
+        theme(w);
+        return;
+      }
       control(heading, L"STATIC", i18n::tr(L"Save changes to settings?"),
               SS_CENTERIMAGE, 18, px(14), 322, px(32));
       control(IDCANCEL, L"BUTTON", i18n::tr(L"Cancel"), WS_TABSTOP, 54, px(60), 90, 30);
@@ -234,9 +265,12 @@ struct InputDialog {
       SendMessageW(w, DM_SETDEFID, IDOK, 0);
     } else if (settings) {
       frame=state->frame_defaults;
+      control(reset, L"BUTTON", L"", WS_TABSTOP, 280, px(10), 144, 30);
+      state->reset_settings_control = GetDlgItem(w, reset);
+      EnableWindow(state->reset_settings_control, !state->running);
       for(int i=0;i<4;i++) control(9800+i,L"BUTTON",L"",WS_TABSTOP|BS_OWNERDRAW,10,px(16)+i*step,142,row);
       auto setting = [&](int label, int field, int index) {
-        const int y = px(16) + step * index;
+        const int y = page_top + step * index;
         control(label, L"STATIC", L"", SS_CENTERIMAGE, 18, y, 145, row);
         combo(field, 168, y, 256);
       };
@@ -246,12 +280,15 @@ struct InputDialog {
       state->working_format_control = GetDlgItem(w, format);
       EnableWindow(state->working_format_control, !state->running);
       setting(resolutionLabel, resolution, 1);
+      setting(baseLabel, baseCurve, 2);
+      control(keepBase, L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, 18, page_top + 3 * step, 406, row);
+      CheckDlgButton(w, keepBase, (state->base_settings & 2) ? BST_CHECKED : BST_UNCHECKED);
       state->settings_window = w;
       original_appearance = state->appearance;
-      control(version, L"STATIC", L"HDR Bridge  " HDRBRIDGE_VERSION_WIDE, SS_CENTERIMAGE, 18, about_y, 254, 30);
-      control(updates, L"BUTTON", L"", WS_TABSTOP, 286, about_y, 138, 30);
-      control(github, L"BUTTON", L"GitHub", WS_TABSTOP, 18, about_y + 34, 62, 26);
-      control(licenses, L"BUTTON", L"", WS_TABSTOP, 86, about_y + 34, 164, 26);
+      control(version, L"STATIC", L"HDR Bridge  " HDRBRIDGE_VERSION_WIDE, SS_CENTERIMAGE, 18, page_top, 254, 30);
+      control(updates, L"BUTTON", L"", WS_TABSTOP, 286, page_top, 138, 30);
+      control(github, L"BUTTON", L"GitHub", WS_TABSTOP, 18, page_top + 34, 62, 26);
+      control(licenses, L"BUTTON", L"", WS_TABSTOP, 86, page_top + 34, 164, 26);
       for (int id : {github, licenses}) SetPropW(GetDlgItem(w, id), L"SettingsLink", reinterpret_cast<HANDLE>(1));
       control(discard, L"BUTTON", L"", WS_TABSTOP, 244, close_y, 86, 30);
       control(IDOK, L"BUTTON", L"", BS_DEFPUSHBUTTON | WS_TABSTOP, 338, close_y, 86, 30);
@@ -296,6 +333,7 @@ struct InputDialog {
     if (!self) return FALSE;
     auto* s = self->state;
     if (msg == WM_DESTROY && self->settings) {
+      s->reset_settings_control = nullptr;
       s->working_format_control = nullptr;
       s->settings_window = nullptr;
     }
@@ -368,9 +406,33 @@ struct InputDialog {
     if (msg != WM_COMMAND) return FALSE;
     combo_notification(wp, lp);
     const int id = LOWORD(wp);
-    if(self->settings && id==9901) { self->refresh_save(w);return TRUE; }
+    if (id == reset && (self->prompt_type == Prompt::reset_output || self->prompt_type == Prompt::reset_settings)) {
+      EndDialog(w, IDOK);
+      return TRUE;
+    }
+    if (self->settings && id == reset && !s->running) {
+      InputDialog prompt;
+      prompt.state = s;
+      prompt.prompt_type = Prompt::reset_settings;
+      if (!prompt.show(w) || s->running) return TRUE;
+      wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
+      LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0);
+      const auto lang = i18n::default_language(name);
+      select(w, language, static_cast<int>(lang));
+      select(w, format, static_cast<int>(WorkingFormat::pq16));
+      select(w, resolution, 0);
+      select(w, baseCurve, 0);
+      CheckDlgButton(w, keepBase, BST_UNCHECKED);
+      self->frame = FramePreferences{};
+      s->appearance = 0;
+      change_language(s, lang);
+      apply_theme(s);
+      self->labels(w);
+      self->theme(w);
+      return TRUE;
+    }
     if(self->settings && id>=9800 && id<9804) { self->select_page(w,id-9800);return TRUE; }
-    if (self->confirmation && id == IDNO) { EndDialog(w, IDNO); return TRUE; }
+    if (self->prompt_type == Prompt::save && id == IDNO) { EndDialog(w, IDNO); return TRUE; }
     if (id == IDOK || id == IDCANCEL || id == discard) {
       if (self->settings) self->finish(w, id == IDCANCEL ? 0 : id);
       else EndDialog(w, id);
@@ -386,10 +448,9 @@ struct InputDialog {
           self->theme(w);
         } else if (id == appearance) {
           s->appearance = selected(w, appearance);
-          self->refresh_save(w);
           apply_theme(s);
           self->theme(w);
-        } else if (id == format || id == resolution) self->refresh_save(w);
+        }
       } else if (id == updates) {
         start_update_check(s, true);
       } else if (id == github || id == licenses) {
