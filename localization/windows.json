@@ -257,7 +257,5 @@
   [").", ").", ").", ").", "）。", "）。"],
   ["Release host returned HTTP ", "El servidor de versiones devolvió HTTP ", "Le serveur de publication a renvoyé HTTP ", "Сервер релизов вернул HTTP ", "配信サーバーの応答 HTTP ", "发布服务器返回 HTTP "],
   ["Mixed", "Mixto", "Mixte", "Разные", "混在", "混合"],
-  ["Color gamut and transfer function", "Gama de color y función de transferencia", "Gamut et fonction de transfert", "Цветовой охват и функция передачи", "色域と伝達関数", "色域和传递函数"],
-  ["Input color space", "Espacio de color de entrada", "Espace colorimétrique d’entrée", "Цветовое пространство источника", "入力色空間", "输入色彩空间"],
   ["Images with gain maps and CMYK images will be skipped.", "Se omitirán las imágenes con Gain Map y las imágenes CMYK.", "Les images avec Gain Map et les images CMJN seront ignorées.", "Файлы с картой усиления и файлы CMYK будут пропущены.", "ゲインマップ付きの画像と CMYK 画像はスキップされます。", "含 Gain Map 的图像和 CMYK 图像将被跳过。"]
 ]

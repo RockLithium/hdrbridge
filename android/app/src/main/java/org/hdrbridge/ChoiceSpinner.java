@@ -16,8 +16,9 @@ import android.widget.TextView;
 final class ChoiceSpinner extends Spinner {
   private static final int MAX_ROWS = 7;
   private final int ink, accent, surface;
-  private final int rowHeight;
+  private int rowHeight;
   private ListPopupWindow menu;
+  private boolean reopen;
 
   ChoiceSpinner(Context context, String[] choices, int selection) {
     // MODE_DIALOG keeps Spinner's built-in drag handler from opening a second list.
@@ -29,13 +30,17 @@ final class ChoiceSpinner extends Spinner {
     int fill = context.getColor(preview ? R.color.preview_surface_container_high : R.color.card_surface);
     setBackground(UiStyle.ripple(this, fill, accent, 10));
     setPadding(0, 0, 0, 0);
-    boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-    TextView sample = new TextView(context);
+    sizeRows(getResources().getConfiguration());
+    setChoices(choices, selection);
+  }
+
+  private void sizeRows(Configuration config) {
+    boolean landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE;
+    TextView sample = new TextView(getContext());
     sample.setTextSize(15);
     int textHeight = sample.getPaint().getFontMetricsInt(null);
     setMinimumHeight(Math.max(dp(landscape ? 32 : 36), textHeight + dp(6)));
     rowHeight = Math.max(dp(landscape ? 36 : 40), textHeight + dp(10));
-    setChoices(choices, selection);
   }
 
   void setChoices(String[] choices, int selection) {
@@ -121,8 +126,34 @@ final class ChoiceSpinner extends Spinner {
     return true;
   }
 
+  private void suspendMenu() {
+    if (menu == null) return;
+    reopen = true;
+    menu.dismiss();
+  }
+
+  @Override protected void onConfigurationChanged(Configuration config) {
+    super.onConfigurationChanged(config);
+    suspendMenu();
+    sizeRows(config);
+    requestLayout();
+  }
+
+  @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+    super.onLayout(changed,l,t,r,b);
+    if (!reopen) return;
+    reopen = false;
+    post(this::restoreMenu);
+  }
+
+  private void restoreMenu() {
+    if (!isAttachedToWindow() || !isShown() || menu != null) return;
+    requestRectangleOnScreen(new Rect(0,0,getWidth(),getHeight()),true);
+    performClick();
+  }
+
   @Override protected void onDetachedFromWindow() {
-    if (menu != null) menu.dismiss();
+    suspendMenu();
     super.onDetachedFromWindow();
   }
 }

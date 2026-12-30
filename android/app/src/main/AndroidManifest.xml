@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+  <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+  <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+  <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -9,13 +13,53 @@
     <receiver android:name=".UpdateStatusReceiver" android:exported="false" />
     <service android:name=".ConversionService" android:exported="false" android:foregroundServiceType="dataSync" />
     <activity android:name=".UpdateConfirmActivity" android:exported="false" />
+    <activity android:name=".PickerActivity" android:exported="false"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density" />
     <activity
         android:name=".HdrPreviewActivity"
         android:theme="@style/PreviewTheme"
         android:enableOnBackInvokedCallback="true"
         android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density"
         android:exported="false" />
-    <activity android:name=".MainActivity" android:exported="true">
+    <activity android:name=".OpenImageActivity" android:exported="true"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
+        android:excludeFromRecents="true"
+        android:taskAffinity="">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="content" android:mimeType="image/*" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:scheme="content" />
+        <data android:host="*" />
+        <data android:mimeType="application/octet-stream" />
+        <data android:pathPattern=".*\\.jxr" />
+        <data android:pathPattern=".*\\.JXR" />
+        <data android:pathPattern=".*\\.exr" />
+        <data android:pathPattern=".*\\.EXR" />
+        <data android:pathPattern=".*\\.hif" />
+        <data android:pathPattern=".*\\.HIF" />
+        <data android:pathPattern=".*\\.jxl" />
+        <data android:pathPattern=".*\\.JXL" />
+        <data android:pathPattern=".*\\.hsp" />
+        <data android:pathPattern=".*\\.HSP" />
+        <data android:pathPattern=".*\\.wdp" />
+        <data android:pathPattern=".*\\.WDP" />
+        <data android:pathPattern=".*\\.hdp" />
+        <data android:pathPattern=".*\\.HDP" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.SEND" />
+        <action android:name="android.intent.action.SEND_MULTIPLE" />
+        <category android:name="android.intent.category.DEFAULT" />
+        <data android:mimeType="image/*" />
+      </intent-filter>
+    </activity>
+    <activity android:name=".MainActivity" android:exported="true"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />

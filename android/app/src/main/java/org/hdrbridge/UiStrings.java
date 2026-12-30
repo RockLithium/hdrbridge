@@ -51,10 +51,6 @@ final class UiStrings {
         || "MY".equalsIgnoreCase(region);
   }
   static synchronized String language(Context context) {
-    if (context instanceof MainActivity) {
-      String preview = ((MainActivity) context).previewLanguage;
-      if (preview != null) return preview;
-    }
     SharedPreferences prefs = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     String saved = prefs.getString(LANGUAGE, "");
     if (indexOf(saved) >= 0) return saved;

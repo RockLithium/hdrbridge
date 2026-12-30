@@ -3,6 +3,7 @@
 #include <atomic>
 #include <codecvt>
 #include <locale>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -11,7 +12,14 @@
 #include "hdrbridge_core.h"
 #include "hdrbridge_version.h"
 #include "hdr_preview.h"
+#include "picker_bitmap.h"
 #include "photo_frame/caption_glyph.h"
+#include "photo_frame/frame_exif.h"
+#include "canonical/input.h"
+#include "codecs/jpeg_probe.h"
+#include "codecs/heif_helpers.h"
+#include "codecs/tiff.h"
+#include <fstream>
 
 namespace {
 JavaVM* glyph_vm = nullptr;
@@ -19,6 +27,21 @@ jclass glyph_class = nullptr;
 jmethodID glyph_method = nullptr;
 std::mutex operation_mutex;
 std::atomic_bool cancelled{false};
+
+std::mutex picker_mutex;
+std::map<jlong, std::atomic_bool*> picker_requests;
+struct PickerRequest {
+  jlong id;
+  std::atomic_bool cancel{false};
+  explicit PickerRequest(jlong key) : id(key) {
+    std::lock_guard lock(picker_mutex);
+    picker_requests.emplace(id, &cancel);
+  }
+  ~PickerRequest() {
+    std::lock_guard lock(picker_mutex);
+    picker_requests.erase(id);
+  }
+};
 
 std::string str(JNIEnv* env, jstring value) {
   if (!value) throw std::invalid_argument("A required string is null");
@@ -205,6 +228,54 @@ extern "C" JNIEXPORT jintArray JNICALL Java_org_hdrbridge_NativeBridge_inputPres
   if (result) env->SetIntArrayRegion(result, 0, count, codes);
   return result;
 }
+extern "C" JNIEXPORT jboolean JNICALL Java_org_hdrbridge_NativeBridge_hasImageHeader(
+    JNIEnv* env, jclass, jbyteArray header, jint length) {
+  uint8_t bytes[256];
+  if (!header || length <= 0 || length > static_cast<jint>(sizeof(bytes)) ||
+      length > env->GetArrayLength(header)) return JNI_FALSE;
+  env->GetByteArrayRegion(header, 0, length, reinterpret_cast<jbyte*>(bytes));
+  if (env->ExceptionCheck()) return JNI_FALSE;
+  try { return !hdrbridge::detail::sniff_input_header(bytes, length).empty(); }
+  catch (const std::exception&) { return JNI_FALSE; }
+}
+// Called only for an open details sheet. Avoid a second pixel decode just for camera tags.
+extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_captureInfo(JNIEnv* env, jclass, jstring file) {
+  using namespace hdrbridge;
+  try {
+    const auto path = str(env, file);
+    const auto fmt = detail::sniff_input_format(path);
+    std::vector<uint8_t> exif, xmp;
+    if (fmt == "jpeg") {
+      std::ifstream input(path, std::ios::binary);
+      std::vector<char> head(1024 * 1024);
+      input.read(head.data(), head.size());
+      auto meta = jpeg::inspect(head.data(), input.gcount(), jpeg::ordinary_xmp);
+      exif = std::move(meta.exif);
+      xmp = std::move(meta.xmp);
+    } else if (fmt == "heif" || fmt == "avif") {
+      detail::ContextPtr context(heif_context_alloc());
+      if (!context) return nullptr;
+      detail::require_heif(heif_context_read_from_file(context.get(), path.c_str(), nullptr), "open");
+      heif_image_handle* handle = nullptr;
+      detail::require_heif(heif_context_get_primary_image_handle(context.get(), &handle), "primary");
+      detail::HandlePtr primary(handle);
+      SourceInfo info;
+      detail::load_heif_metadata(primary.get(), info, &exif, &xmp);
+    } else if (fmt == "tiff") {
+      detail::inspect_tiff_metadata(path, &exif);
+    } else return nullptr;
+    const auto fields = frame_exif::caption_fields(exif, xmp);
+    auto result = nlohmann::json::object();
+    for (const char* key : {"Make","Model","LensModel","DateTimeOriginal","FocalLength",
+                            "FocalLengthIn35mmFormat","FNumber","ISO","ExposureTime"}) {
+      auto it = fields.find(key);
+      if (it != fields.end() && it->is_string() && it->get_ref<const std::string&>().size() <= 512)
+        result[key] = *it;
+    }
+    return java_string(env, result.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+  } catch (...) { return nullptr; }
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_inspectWithColor(JNIEnv* env, jclass, jstring path, jint code) {
   try { std::lock_guard<std::mutex> lock(operation_mutex); return java_string(env, hdrbridge::to_json(hdrbridge::inspect(str(env, path), decode_options(code)))); }
   catch (const std::exception& e) { fail(env, e.what()); return nullptr; }
@@ -222,6 +293,78 @@ extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_convert(JNI
   catch (...) { fail(env, "Unknown native error"); return nullptr; }
 }
 extern "C" JNIEXPORT void JNICALL Java_org_hdrbridge_NativeBridge_resetCancel(JNIEnv*, jclass) { cancelled.store(false); }
+extern "C" JNIEXPORT void JNICALL Java_org_hdrbridge_NativeBridge_cancelPicker(JNIEnv*, jclass, jlong id) {
+  std::lock_guard lock(picker_mutex);
+  auto it = picker_requests.find(id);
+  if (it != picker_requests.end()) it->second->store(true);
+}
+namespace {
+jobject picker_result(JNIEnv* env, jclass cls, hdrbridge::android_preview::PickerBitmap& image) {
+  auto create = env->GetStaticMethodID(cls, "makePickerBitmap",
+      "(IIFLjava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)Landroid/graphics/Bitmap;");
+  if (!create) return nullptr;
+  auto base = env->NewDirectByteBuffer(image.base.data(), image.base.size());
+  if (!base) return nullptr;
+  jobject gain = nullptr;
+  if (image.peak > 1.001f) {
+    gain = env->NewDirectByteBuffer(image.gain.data(), image.gain.size());
+    if (!gain) return nullptr;
+  }
+  return env->CallStaticObjectMethod(cls, create, image.width, image.height, image.peak, base, gain);
+}
+}  // namespace
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_hdrbridge_NativeBridge_pickerBitmap(JNIEnv* env, jclass cls, jstring path, jint edge,
+                                            jboolean hdr, jboolean tile, jlong id) {
+  try {
+    PickerRequest request(id);
+    auto image = hdrbridge::android_preview::picker_bitmap(str(env, path), edge, hdr, tile, &request.cancel);
+    if (request.cancel.load()) return nullptr;
+    return picker_result(env, cls, image);
+  } catch (const std::exception& e) { fail(env, e.what()); }
+  catch (...) { fail(env, "Cannot decode thumbnail"); }
+  return nullptr;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_hdrbridge_NativeBridge_pickerOpen(JNIEnv* env, jclass, jstring path, jintArray size, jlong id) {
+  try {
+    PickerRequest request(id);
+    hdrbridge::android_preview::PickerWorkers workers(4);
+    auto image = std::make_unique<hdrbridge::detail::DecodedImage>(
+        hdrbridge::detail::decode_input_uncached(str(env, path), {}, &request.cancel));
+    if (request.cancel.load() || !image->has_pixels()) return 0;
+    jint dims[] = {jint(image->info.width), jint(image->info.height)};
+    env->SetIntArrayRegion(size, 0, 2, dims);
+    if (!env->ExceptionCheck()) return reinterpret_cast<jlong>(image.release());
+  } catch (const std::exception& e) { fail(env, e.what()); }
+  catch (...) { fail(env, "Cannot open full image"); }
+  return 0;
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_hdrbridge_NativeBridge_pickerRegion(JNIEnv* env, jclass cls, jlong handle, jboolean hdr,
+    jint x, jint y, jint width, jint height, jint ow, jint oh, jfloat peak, jlong id) {
+  try {
+    PickerRequest request(id);
+    hdrbridge::android_preview::PickerWorkers workers(4);
+    auto* image = reinterpret_cast<hdrbridge::detail::DecodedImage*>(handle);
+    if (!image) return nullptr;
+    auto pixels = hdrbridge::android_preview::picker_region(*image, hdr, x, y, width, height, ow, oh, &request.cancel);
+    if (request.cancel.load()) return nullptr;
+    // Match the overview's display headroom while panning through darker regions.
+    if (!pixels.gain.empty() && peak > 1.001f) pixels.peak = peak;
+    return picker_result(env, cls, pixels);
+  } catch (const std::exception& e) { fail(env, e.what()); }
+  catch (...) { fail(env, "Cannot render image detail"); }
+  return nullptr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_hdrbridge_NativeBridge_pickerClose(JNIEnv*, jclass, jlong handle) {
+  delete reinterpret_cast<hdrbridge::detail::DecodedImage*>(handle);
+}
 extern "C" JNIEXPORT void JNICALL Java_org_hdrbridge_NativeBridge_cancel(JNIEnv*, jclass) { cancelled.store(true); }
 extern "C" JNIEXPORT void JNICALL Java_org_hdrbridge_NativeBridge_clearCache(JNIEnv* env, jclass) {
   try { std::lock_guard<std::mutex> lock(operation_mutex); hdrbridge::clear_input_cache(); }

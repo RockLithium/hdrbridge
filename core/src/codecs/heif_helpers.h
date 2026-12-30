@@ -34,6 +34,9 @@ OpenedHeif open_heif(const std::filesystem::path& path);
 
 OpenedHeif open_heif_bytes(std::vector<uint8_t> bytes);
 
+void load_heif_metadata(const heif_image_handle* handle, SourceInfo& info,
+                        std::vector<uint8_t>* exif, std::vector<uint8_t>* xmp);
+
 SourceInfo inspect_opened(const std::filesystem::path& path, const OpenedHeif& opened,
                           std::vector<uint8_t>* embedded_icc = nullptr);
 

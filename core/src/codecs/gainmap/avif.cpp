@@ -312,7 +312,8 @@ SourceInfo inspect_adobe_tmap_avif(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
-                                              std::atomic_bool* cancel, bool base_only) {
+                                              std::atomic_bool* cancel, bool base_only,
+                                              hdrbridge::detail::ThumbnailTarget thumbnail) {
   if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
   const auto decode_start = Clock::now();
   const auto bytes = read_file(path);
@@ -324,6 +325,24 @@ ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
   if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
 
   const auto reconstruction_start = Clock::now();
+  auto crop = aperture(decoder->image);
+#ifdef __ANDROID__
+  auto& base = *decoder->image;
+  const auto grid = thumbnail.grid(base.width, base.height);
+  // libyuv scales decoded planes, before libavif allocates the HDR RGB raster.
+  if ((grid.width < base.width || grid.height < base.height) && std::max(base.width, base.height) <= 16384) {
+    crop = crop.scaled(base.width, base.height, grid.width, grid.height);
+    auto& map = *base.gainMap->image;
+    if (map.width > grid.width && map.height > grid.height) {
+      require_avif(avifImageScale(&map, grid.width, grid.height, &decoder->diag), decoder->diag,
+                   "scale AVIF preview gain map");
+    }
+    require_avif(avifImageScale(&base, grid.width, grid.height, &decoder->diag), decoder->diag,
+                 "scale AVIF preview");
+  }
+#else
+  (void)thumbnail;
+#endif
   const avifImage& image = *decoder->image;
   const avifGainMap& gain = *image.gainMap;
   const float full_headroom = base_only ? 0.0f : static_cast<float>(std::max(
@@ -386,7 +405,6 @@ ReconstructedHdr reconstruct_adobe_tmap_avif(const std::filesystem::path& path,
                       decoder->image->xmp.data + decoder->image->xmp.size);
   }
   const auto orientation_start = Clock::now();
-  const auto crop = aperture(decoder->image);
   crop.apply(output.rec2020_pq_rgb, decoder->image->width, 3);
   const auto transformed = orientation::normalize_rgb16(
       output.rec2020_pq_rgb, crop.width, crop.height,

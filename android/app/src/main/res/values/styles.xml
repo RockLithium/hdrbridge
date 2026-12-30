@@ -40,6 +40,9 @@
     <item name="android:textSize">14sp</item>
     <item name="android:textColor">@color/button_text</item>
   </style>
+  <style name="GalleryMenu">
+    <item name="android:listPreferredItemHeightSmall">40dp</item>
+  </style>
   <style name="AppPopup" parent="android:style/Widget.Material.Light.PopupMenu">
     <item name="android:popupBackground">@drawable/menu_surface</item>
   </style>

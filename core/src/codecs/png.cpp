@@ -382,7 +382,30 @@ static auto png_checked(png_structp png, Fn fn) {
 
 static void read_png_rgb_alpha16(png_structp png, DecodedImage& decoded,
                                  png_uint_32 width, png_uint_32 height,
-                                 int passes, png_size_t row_bytes, png_byte out_channels) {
+                                 int passes, png_size_t row_bytes, png_byte out_channels, ThumbnailTarget thumbnail) {
+  const auto grid = thumbnail.grid(width, height);
+  if (passes == 1 && (grid.width < width || grid.height < height) &&
+      row_bytes == size_t(width) * out_channels * sizeof(uint16_t)) {
+    decoded.info.width = grid.width;
+    decoded.info.height = grid.height;
+    const size_t count = size_t(grid.width) * grid.height;
+    decoded.rgb.resize(count * 3);
+    if (out_channels == 4) decoded.alpha.resize(count);
+    std::vector<uint16_t> row(size_t(width) * out_channels);
+    uint32_t next = 0;
+    for (uint32_t y = 0; y < height; ++y) {
+      png_checked(png, [&] { png_read_row(png, reinterpret_cast<png_bytep>(row.data()), nullptr); });
+      if (next >= grid.height || grid.center(next, height, grid.height) != y) continue;
+      for (uint32_t x = 0; x < grid.width; ++x) {
+        const size_t src = size_t(grid.center(x, width, grid.width)) * out_channels;
+        const size_t dst = size_t(next) * grid.width + x;
+        std::copy_n(&row[src], 3, &decoded.rgb[dst * 3]);
+        if (out_channels == 4) decoded.alpha[dst] = row[src + 3];
+      }
+      ++next;
+    }
+    return;
+  }
   const size_t pixel_count = static_cast<size_t>(width) * height;
   decoded.rgb.resize(pixel_count * 3u);
   if (out_channels == 4) decoded.alpha.resize(pixel_count);
@@ -438,7 +461,8 @@ static void read_png_rgb_alpha16(png_structp png, DecodedImage& decoded,
   }
 }
 
-DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options) {
+DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options,
+                              ThumbnailTarget thumbnail) {
   const auto bytes = read_file(path);
   std::array<uint8_t, 4> cicp{};
   std::string cicp_error;
@@ -686,7 +710,7 @@ DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::Deco
           static_cast<size_t>(width) * height > std::numeric_limits<size_t>::max() / 3u) {
         throw std::runtime_error("PNG input dimensions are too large");
       }
-      read_png_rgb_alpha16(png, decoded, width, height, passes, row_bytes, out_channels);
+      read_png_rgb_alpha16(png, decoded, width, height, passes, row_bytes, out_channels, thumbnail);
     } else if (passes == 1) {
       std::vector<png_byte> row(row_bytes);
       for (png_uint_32 y = 0; y < height; ++y) png_checked(png, [&] { png_read_row(png, row.data(), nullptr); });
@@ -766,7 +790,7 @@ DecodedImage decode_png_input(const std::filesystem::path& path, hdrbridge::Deco
         static_cast<size_t>(width) * height > std::numeric_limits<size_t>::max() / 3u) {
       throw std::runtime_error("PNG input dimensions are too large");
     }
-    read_png_rgb_alpha16(png, decoded, width, height, passes, row_bytes, out_channels);
+    read_png_rgb_alpha16(png, decoded, width, height, passes, row_bytes, out_channels, thumbnail);
   }
   png_checked(png, [&] { png_read_end(png, info); });
   read_xmp();

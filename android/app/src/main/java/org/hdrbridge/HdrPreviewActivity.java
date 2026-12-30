@@ -82,6 +82,7 @@ public final class HdrPreviewActivity extends Activity {
   private double lumaColorBoost = 0.0;
   private boolean photoFrame = false;
   private int editingTaskIndex = -1;
+  private boolean startExport;
   private Options exportDraft = Options.defaults(0);
   private final java.util.Map<Integer, Options> exportDrafts = new java.util.HashMap<>();
   private static final int PICK_OUTPUT = 53;
@@ -98,6 +99,7 @@ public final class HdrPreviewActivity extends Activity {
   private LinearLayout topBar, bottomPanel, rightPanel;
   private View rightDivider, rightSpacer;
   private FrameLayout canvasHost, exportOverlay;
+  private ExportForm exportForm;
   private HistogramOverlayView histogramView;
   private ProbeOverlay probe;
   private volatile boolean showProbe;
@@ -203,6 +205,7 @@ public final class HdrPreviewActivity extends Activity {
       sourceName = intent.getStringExtra("source_name") != null ? intent.getStringExtra("source_name") : "";
       if (saved != null && saved.containsKey("editor_options")) {
         try {
+          startExport = saved.getBoolean("start_export");
           exportDraft = Options.from(new JSONObject(saved.getString("editor_options")));
           photoFrame = exportDraft.photoFrame;
           lumaMode = exportDraft.lumaMode;
@@ -1448,9 +1451,19 @@ public final class HdrPreviewActivity extends Activity {
   }
 
   @Override protected void onSaveInstanceState(Bundle state) {
+    state.putBoolean("start_export", startExport);
     try { state.putString("editor_options", snapshotEditor()); }
     catch (org.json.JSONException ignored) {}
     super.onSaveInstanceState(state);
+  }
+
+  private void submitEditor(boolean now) {
+    if (leavingExport) return;
+    startExport = now;
+    try { queueEditor(null); }
+    catch (Exception e) {
+      android.widget.Toast.makeText(this, AppModel.message(e), android.widget.Toast.LENGTH_LONG).show();
+    }
   }
 
   private void queueEditor(Uri selectedTree) throws org.json.JSONException {
@@ -1471,6 +1484,7 @@ public final class HdrPreviewActivity extends Activity {
         .putExtra("options_json", snapshotEditor())
         .putExtra("editing_task_index", editingTaskIndex)
         .putExtra("source_name", sourceName)
+        .putExtra("start_export", startExport)
         .putExtra("action_queue", true);
     if (selectedTree != null) res.putExtra("output_tree", selectedTree.toString());
     setResult(RESULT_OK, res);
@@ -1539,6 +1553,7 @@ public final class HdrPreviewActivity extends Activity {
         if (entering || isDestroyed()) return;
         exportOverlay.setVisibility(View.GONE);
         exportOverlay.removeAllViews();
+        exportForm = null;
         detachExportBack();
         leavingExport = false;
         exportBtnTop.requestFocus();
@@ -1573,319 +1588,14 @@ public final class HdrPreviewActivity extends Activity {
     heading.setTextSize(land ? 18 : 20);
     root.addView(heading);
 
-    LinearLayout formTop = new LinearLayout(this);
-    formTop.setOrientation(LinearLayout.VERTICAL);
-    LinearLayout formBottom = new LinearLayout(this);
-    formBottom.setOrientation(LinearLayout.VERTICAL);
-
-    LinearLayout footer = new LinearLayout(this);
-    footer.setOrientation(LinearLayout.HORIZONTAL);
-    Button backBtn = new Button(this);
-    backBtn.setText(UiStrings.get(this, "Back"));
-    backBtn.setAllCaps(false);
-    UiStyle.button(backBtn, R.color.preview_surface_container_highest, R.color.preview_on_surface);
-    backBtn.setOnClickListener(v -> closeExport());
-    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, dp(land ? 32 : 36), 1);
-    blp.setMarginEnd(dp(8));
-    footer.addView(backBtn, blp);
-
-    Button queueBtn = new Button(this);
-    queueBtn.setText(UiStrings.get(this, editingTaskIndex >= 0 ? "Update" : "Queue"));
-    queueBtn.setAllCaps(false);
-    UiStyle.button(queueBtn, R.color.preview_primary, R.color.preview_on_primary);
-    queueBtn.setOnClickListener(v -> {
-      try {
-        if (!leavingExport) queueEditor(null);
-      } catch (Exception e) {
-        android.widget.Toast.makeText(this, AppModel.message(e), android.widget.Toast.LENGTH_LONG).show();
-      }
-    });
-    footer.addView(queueBtn, new LinearLayout.LayoutParams(0, dp(land ? 32 : 36), 1));
-
-    if (land) {
-      LinearLayout cols = new LinearLayout(this);
-      cols.setOrientation(LinearLayout.HORIZONTAL);
-      LinearLayout.LayoutParams colsLp = new LinearLayout.LayoutParams(-1, 0, 1);
-      colsLp.topMargin = dp(6);
-      root.addView(cols, colsLp);
-
-      ScrollView leftScroll = new ScrollView(this);
-      leftScroll.addView(formTop);
-      LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(0, -1, 1);
-      lslp.setMarginEnd(dp(16));
-      cols.addView(leftScroll, lslp);
-
-      LinearLayout rightCol = new LinearLayout(this);
-      rightCol.setOrientation(LinearLayout.VERTICAL);
-      ScrollView rightScroll = new ScrollView(this);
-      rightScroll.addView(formBottom);
-      rightCol.addView(rightScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-      LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-1, -2);
-      flp.topMargin = dp(8);
-      rightCol.addView(footer, flp);
-      cols.addView(rightCol, new LinearLayout.LayoutParams(0, -1, 1));
-    } else {
-      ScrollView scroll = new ScrollView(this);
-      LinearLayout form = new LinearLayout(this);
-      form.setOrientation(LinearLayout.VERTICAL);
-      form.setPadding(0, dp(10), 0, dp(10));
-      form.addView(formTop);
-      form.addView(formBottom);
-      scroll.addView(form);
-      root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-      root.addView(footer);
-    }
-
     exportDraft.photoFrame = photoFrame;
-    final Runnable[] renderForm = new Runnable[1];
-    final boolean[] rebuilding = {false};
-    renderForm[0] = () -> {
-      rebuilding[0] = true;
-      formTop.removeAllViews();
-      formBottom.removeAllViews();
-      int f = exportDraft.format;
-
-      TextView fmtLbl = darkLabel(UiStrings.get(this, "Format"));
-      formTop.addView(fmtLbl);
-      Spinner fmt = new ChoiceSpinner(this, Options.formatLabels(), Options.formatRow(f));
-      fmt.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-        @Override public void onNothingSelected(AdapterView<?> p) {}
-        @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-          pos = Options.formatId(pos);
-          if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.format) return;
-          Options previous = exportDraft;
-          exportDrafts.put(previous.format, previous);
-          exportDraft = exportDrafts.get(pos);
-          if (exportDraft == null)
-            exportDraft = Options.load(getSharedPreferences(Options.PREFERENCES, 0), pos);
-          exportDraft.frame=previous.frame;
-          exportDraft.useSuffix = previous.useSuffix;
-          exportDraft.carryCustomSuffixFrom(previous);
-          if (pos == 6) photoFrame = false;
-          else if (previous.format == 6) photoFrame = exportDraft.photoFrame;
-          exportDraft.photoFrame = photoFrame;
-          pushLuma();
-          renderForm[0].run();
-        }
-      });
-      formTop.addView(fmt);
-
-      boolean gm = exportDraft.gainmap();
-      boolean hasTransfer = f == 1 || f == 3 || f == 5 || f == Options.HEIF;
-      LinearLayout colorRow = new LinearLayout(this);
-      if (hasTransfer) formTop.addView(colorRow, -1, -2);
-      if (f == 0 || f == 1 || f == 2 || f == 3 || f == 5 || f == Options.HEIF || f == Options.EXR) {
-        String[] labels = f == Options.EXR ? Options.EXR_LABELS : f == 0 ? new String[]{"Display P3"}
-            : gm ? new String[]{"Display P3", "Rec.2020"} : new String[]{"Rec.2020", "Display P3"};
-        String[] codes = f == Options.EXR ? Options.EXR_CODES : f == 0 ? new String[]{"p3"}
-            : gm ? new String[]{"p3", "rec2020"} : new String[]{"rec2020", "p3"};
-        LinearLayout gamutCell = hasTransfer ? UiStyle.choiceCell(colorRow) : formTop;
-        gamutCell.addView(darkLabel(UiStrings.get(this, "Color gamut")));
-        int sel = 0;
-        for (int i = 0; i < codes.length; i++) if (codes[i].equals(exportDraft.gamut)) sel = i;
-        Spinner gam = new ChoiceSpinner(this, labels, sel);
-        gam.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-          @Override public void onNothingSelected(AdapterView<?> p) {}
-          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            if (hasTransfer ? colorRow.getParent() == formTop : p.getParent() == formTop) exportDraft.setGamut(codes[pos]);
-          }
-        });
-        gamutCell.addView(gam, -1, -2);
-      }
-
-      if (hasTransfer) {
-        String[] choices = (f == 3 || f == 5 || f == Options.HEIF) ? new String[]{"PQ / ST2084", "HLG", "Gain Map"}
-                                              : new String[]{"PQ / ST2084", "HLG"};
-        LinearLayout transferCell = UiStyle.choiceCell(colorRow);
-        transferCell.addView(darkLabel(UiStrings.get(this, "HDR representation")));
-        Spinner tr = new ChoiceSpinner(this, choices, Math.min(exportDraft.transfer, choices.length - 1));
-        tr.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-          @Override public void onNothingSelected(AdapterView<?> p) {}
-          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            if (colorRow.getParent() != formTop || rebuilding[0] || pos == exportDraft.transfer) return;
-            exportDraft.applyTransfer(pos);
-            renderForm[0].run();
-          }
-        });
-        transferCell.addView(tr, -1, -2);
-      }
-
-      if (exportDraft.hasEncoding()) {
-        LinearLayout columns = new LinearLayout(this);
-        formTop.addView(columns);
-        for (boolean depth : new boolean[]{true, false}) {
-          LinearLayout cell = UiStyle.choiceCell(columns);
-          cell.addView(darkLabel(UiStrings.get(this, depth ? "Bit depth" : "Chroma sampling")));
-          Spinner choice = new ChoiceSpinner(this, depth ? exportDraft.depths() : Options.CHROMA,
-              depth ? exportDraft.depthIndex() : exportDraft.chromaIndex());
-          cell.addView(choice, -1, -2);
-          choice.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            public void onNothingSelected(AdapterView<?> p) {}
-            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-              if (columns.getParent() != formTop || rebuilding[0]) return;
-              if (!depth) exportDraft.setChroma(pos);
-              else if (pos != exportDraft.depthIndex()) {
-                exportDraft.setDepth(pos);
-                renderForm[0].run();
-              }
-            }
-          });
-        }
-      }
-      if (gm) {
-        formTop.addView(darkLabel(UiStrings.get(this, "Gain map resolution")));
-        int scIdx = exportDraft.scale == 4 ? 0 : exportDraft.scale == 1 ? 2 : 1;
-        Spinner sc = new ChoiceSpinner(this, new String[]{UiStrings.get(this, "Quarter"), UiStrings.get(this, "Half"), UiStrings.get(this, "Full")}, scIdx);
-        sc.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-          @Override public void onNothingSelected(AdapterView<?> p) {}
-          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            if (p.getParent() == formTop) exportDraft.scale = new int[]{4, 2, 1}[pos];
-          }
-        });
-        formTop.addView(sc);
-        if (f == 0) {
-          formTop.addView(darkLabel(UiStrings.get(this, "Gain map channels")));
-          Spinner ch = new ChoiceSpinner(this, new String[]{UiStrings.get(this, "Mono"), "RGB"}, exportDraft.channels);
-          ch.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onNothingSelected(AdapterView<?> p) {}
-            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-              if (p.getParent() == formTop) exportDraft.channels = pos;
-            }
-          });
-          formTop.addView(ch);
-        }
-      }
-
-      if (f == 2 || f == Options.EXR) {
-        LinearLayout controls = formTop;
-        if (f == Options.EXR) {
-          LinearLayout labels = new LinearLayout(this);
-          LinearLayout.LayoutParams firstLabel = new LinearLayout.LayoutParams(0, -2, 1);
-          firstLabel.rightMargin = dp(8);
-          labels.addView(darkLabel(UiStrings.get(this, "Precision")), firstLabel);
-          labels.addView(darkLabel(UiStrings.get(this, "Compression")), new LinearLayout.LayoutParams(0, -2, 1));
-          formTop.addView(labels);
-          controls = new LinearLayout(this);
-          formTop.addView(controls);
-          Spinner precision = new ChoiceSpinner(this, new String[]{"FP16","FP32"}, exportDraft.transfer);
-          precision.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onNothingSelected(AdapterView<?> p) {}
-            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-              if (p.getParent() != null && p.getParent().getParent() == formTop) exportDraft.transfer = pos;
-            }
-          });
-          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
-          lp.rightMargin = dp(8);
-          controls.addView(precision, lp);
-        } else formTop.addView(darkLabel(UiStrings.get(this, "TIFF compression")));
-        final LinearLayout parent = controls;
-        int cpCur = exportDraft.compressed ? 0 : 1;
-        Spinner cp = new ChoiceSpinner(this, new String[]{"Deflate", "Uncompressed"}, cpCur);
-        cp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-          @Override public void onNothingSelected(AdapterView<?> p) {}
-          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            boolean next = (pos == 0);
-            if (p.getParent() != parent || (parent != formTop && parent.getParent() != formTop) || rebuilding[0] || next == exportDraft.compressed) return;
-            exportDraft.compressed = next;
-            renderForm[0].run();
-          }
-        });
-        if (f == Options.EXR) parent.addView(cp, new LinearLayout.LayoutParams(0, -2, 1));
-        else formTop.addView(cp);
-      }
-
-      if (f == 6) {
-        formTop.addView(darkLabel(UiStrings.get(this, "Gain map export")));
-        Spinner ex = new ChoiceSpinner(this, new String[]{UiStrings.get(this, "Original"), "PNG", "TIFF", "JPEG"}, exportDraft.extraction);
-        ex.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-          @Override public void onNothingSelected(AdapterView<?> p) {}
-          @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
-            if (p.getParent() != formTop || rebuilding[0] || pos == exportDraft.extraction) return;
-            exportDraft.extraction = pos;
-            renderForm[0].run();
-          }
-        });
-        formTop.addView(ex);
-      }
-
-      LinearLayout checks = new LinearLayout(this);
-      checks.setOrientation(LinearLayout.HORIZONTAL);
-      checks.setPadding(0, dp(8), 0, dp(4));
-      boolean forcedLossless = f == 1 || f == 2 || f == Options.EXR;
-      CheckBox losslessChk = darkCheck(UiStrings.get(this, "Lossless"), forcedLossless || exportDraft.lossless);
-      losslessChk.setEnabled(f == 3 || f == 4);
-      CheckBox exifChk = darkCheck("EXIF", !photoFrame && f != 6 && exportDraft.exif);
-      exifChk.setEnabled(!photoFrame && f != 6);
-      exifChk.setOnCheckedChangeListener((b, c) -> { if (!photoFrame) exportDraft.exif = c; });
-      CheckBox xmpChk = darkCheck("XMP", !photoFrame && f != 6 && exportDraft.xmp);
-      xmpChk.setEnabled(!photoFrame && f != 6);
-      xmpChk.setOnCheckedChangeListener((b, c) -> { if (!photoFrame) exportDraft.xmp = c; });
-      CheckBox frameChk = darkCheck(UiStrings.get(this, "Frame"), f != 6 && photoFrame);
-      frameChk.setEnabled(f != 6);
-      frameChk.setOnCheckedChangeListener((b, c) -> {
-        exportDraft.setFrameFromControls(c, exifChk.isChecked(), xmpChk.isChecked());
-        photoFrame = exportDraft.photoFrame;
-        exifChk.setChecked(!photoFrame && exportDraft.exif);
-        xmpChk.setChecked(!photoFrame && exportDraft.xmp);
-        exifChk.setEnabled(!photoFrame);
-        xmpChk.setEnabled(!photoFrame);
-        pushLuma();
-      });
-      checks.addView(losslessChk, new LinearLayout.LayoutParams(0, dp(32), 1));
-      checks.addView(exifChk, new LinearLayout.LayoutParams(0, dp(32), 1));
-      checks.addView(xmpChk, new LinearLayout.LayoutParams(0, dp(32), 1));
-      checks.addView(frameChk, new LinearLayout.LayoutParams(0, dp(32), 1));
-      formBottom.addView(checks);
-
-      if (f != 6 || exportDraft.extraction == 3) {
-        boolean comp = exportDraft.compressionFormat();
-        int maxQ = comp ? 9 : 100;
-        exportDraft.quality = Math.max(1, Math.min(maxQ, exportDraft.quality));
-        TextView qLbl = darkLabel(UiStrings.format(this, comp ? "Compression: %s" : "Quality: %s", exportDraft.quality));
-        formBottom.addView(qLbl);
-        SeekBar qBar = new SeekBar(this);
-        losslessChk.setOnCheckedChangeListener((b, checked) -> {
-          exportDraft.lossless = checked;
-          qBar.setEnabled(!checked);
-        });
-        qBar.setMax(maxQ - 1);
-        qBar.setProgress(exportDraft.quality - 1);
-        qBar.setEnabled(!((f == 3 || f == 4) && exportDraft.lossless) && !((f == 2 || f == Options.EXR) && !exportDraft.compressed));
-        qBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-          @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
-            exportDraft.quality = p + 1;
-            qLbl.setText(UiStrings.format(HdrPreviewActivity.this, comp ? "Compression: %s" : "Quality: %s", p + 1));
-          }
-          @Override public void onStartTrackingTouch(SeekBar s) {}
-          @Override public void onStopTrackingTouch(SeekBar s) {}
-        });
-        formBottom.addView(qBar);
-      }
-
-      LinearLayout sufRow = new LinearLayout(this);
-      sufRow.setGravity(Gravity.CENTER_VERTICAL);
-      CheckBox sufChk = darkCheck(UiStrings.get(this, "Use suffix"), exportDraft.useSuffix);
-
-      sufRow.addView(sufChk);
-      android.widget.EditText sufEdit = new android.widget.EditText(this);
-      sufEdit.setSingleLine();
-      UiStyle.formField(sufEdit, land);
-      sufEdit.setText(exportDraft.suffix);
-      sufEdit.setEnabled(exportDraft.useSuffix);
-      sufChk.setOnCheckedChangeListener((b, c) -> {
-        exportDraft.useSuffix = c;
-        sufEdit.setEnabled(c);
-      });
-      sufEdit.addTextChangedListener(new android.text.TextWatcher() {
-        @Override public void beforeTextChanged(CharSequence s, int st, int c, int a) {}
-        @Override public void onTextChanged(CharSequence s, int st, int b, int c) {}
-        @Override public void afterTextChanged(android.text.Editable e) { exportDraft.suffix = e.toString(); }
-      });
-      sufRow.addView(sufEdit, new LinearLayout.LayoutParams(0, -2, 1));
-      formBottom.addView(sufRow);
-      formBottom.post(() -> rebuilding[0] = false);
-    };
-    renderForm[0].run();
+    boolean direct = editingTaskIndex < 0 && getIntent().getBooleanExtra("gallery", false);
+    exportForm = new ExportForm(this, land, root, exportDraft, exportDrafts, draft -> {
+      exportDraft = draft;
+      photoFrame = draft.photoFrame;
+      pushLuma();
+    }, editingTaskIndex >= 0, this::closeExport, () -> submitEditor(false), direct ? () -> submitEditor(true) : null);
+    if (exportForm.start != null) exportForm.start.setEnabled(!AppModel.get(this).running);
 
     exportOverlay.addView(root, new FrameLayout.LayoutParams(-1, -1));
     exportOverlay.setBackground(new ColorDrawable(getColor(R.color.preview_surface)));
@@ -1899,15 +1609,6 @@ public final class HdrPreviewActivity extends Activity {
       animateExport(root, true);
     }
     exportOverlay.bringToFront();
-  }
-
-  private TextView darkLabel(String text) {
-    TextView t = new TextView(this);
-    t.setText(text);
-    t.setTextColor(Color.argb(195, 255, 255, 255));
-    t.setTextSize(13);
-    t.setPadding(0, dp(8), 0, dp(2));
-    return t;
   }
 
   private CheckBox darkCheck(String text, boolean checked) {
@@ -1936,8 +1637,6 @@ public final class HdrPreviewActivity extends Activity {
 
   @Override public void onConfigurationChanged(Configuration newConfig) {
     super.onConfigurationChanged(newConfig);
-    if (frameMenu!=null) frameMenu.dismiss();
-    if (colorMenu != null) colorMenu.dismiss();
     if (closing) return;
     lastConfigWidthPx = newConfig.screenWidthDp > 0 ? dp(newConfig.screenWidthDp) : 0;
     boolean nowLand = isLandscapeConfig(newConfig);
@@ -1945,8 +1644,11 @@ public final class HdrPreviewActivity extends Activity {
       landscapeUi = nowLand;
       applyChromeOrientation(landscapeUi);
       applyChromeVisibilityImmediate();
-      if (exportOverlay != null && exportOverlay.getVisibility() == View.VISIBLE) {
-        openExportOverlay();
+      if (exportForm != null && !leavingExport) {
+        LinearLayout root = (LinearLayout)exportOverlay.getChildAt(0);
+        root.setPadding(dp(20), dp(nowLand ? 16 : 36), dp(20), dp(nowLand ? 14 : 18));
+        ((TextView)root.getChildAt(0)).setTextSize(nowLand ? 18 : 20);
+        exportForm.configure(nowLand);
       }
     } else {
       if (landscapeUi && rightSlot != null) {
@@ -1958,6 +1660,19 @@ public final class HdrPreviewActivity extends Activity {
         }
       }
       updateHistogramPlacement();
+    }
+    if (frameMenu != null || colorMenu != null) {
+      topBar.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+        @Override public void onLayoutChange(View v,int l,int t,int r,int b,int ol,int ot,int or,int ob) {
+          v.removeOnLayoutChangeListener(this);
+          View anchor = landscapeUi ? topRow1 : topBar;
+          if (frameMenu != null)
+            frameMenu.update(anchor,0,0,Math.min(windowRoot.getWidth(),dp(410)),-1);
+          if (colorMenu != null)
+            colorMenu.update(anchor,0,0,Math.min(windowRoot.getWidth(),Math.max(topBar.getWidth(),dp(380))),-1);
+        }
+      });
+      topBar.requestLayout();
     }
     hideSystemBars();
     if (Build.VERSION.SDK_INT >= 34) {
@@ -2400,9 +2115,101 @@ public final class HdrPreviewActivity extends Activity {
   private long colorMenuVersion;
   private final Runnable refreshColor = this::decode;
 
+  private boolean colorAllowed, restoringFormat;
+  private volatile Boolean requestedLinear;
+  private android.widget.ProgressBar switching;
+
+  private void changeFormat(boolean linear) {
+    AppModel model = AppModel.get(this);
+    if (closing || model.running || requestedLinear != null || linear == linearWorking) return;
+    if (colorMenu != null) colorMenu.dismiss();
+    colorUi.removeCallbacks(refreshColor);
+    requestedLinear = linear;
+    exportBtnTop.setEnabled(false);
+    titleView.setEnabled(false);
+    switching = new android.widget.ProgressBar(this);
+    switching.setContentDescription(UiStrings.get(this, "Loading…"));
+    windowRoot.addView(switching, new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER));
+    reloadFormat();
+  }
+
+  private void reloadFormat() {
+    // Release both the display textures and the old CPU raster before decoding a large image again.
+    ++decodeGeneration;
+    long old;
+    synchronized (lock) {
+      old = nativeSession;
+      nativeSession = 0;
+      attached = false;
+    }
+    handler.post(() -> {
+      if (old != 0) NativeBridge.previewDestroy(old);
+      runOnUiThread(this::decode);
+    });
+  }
+
+  private void formatFailed() {
+    if (closing || requestedLinear == null) return;
+    if (restoringFormat) {
+      unavailable("Unable to open this image for HDR preview.");
+      return;
+    }
+    restoringFormat = true;
+    requestedLinear = AppModel.get(this).fp32;
+    android.widget.Toast.makeText(this, UiStrings.get(this, "Could not switch working format."),
+        android.widget.Toast.LENGTH_SHORT).show();
+    reloadFormat();
+  }
+
+  private void previewFailed(long session) {
+    synchronized (lock) { if (closing || session != nativeSession || !surfaceReady) return; }
+    if (requestedLinear != null) formatFailed();
+    else unavailable("This display cannot present native HDR preview.");
+  }
+
+  private void commitWorkingFormat(long session) {
+    // The renderer allocates textures on the first draw, after attaching the surface.
+    synchronized (lock) { if (closing || session != nativeSession || requestedLinear == null) return; }
+    if (!AppModel.get(this).setWorkingFormat(linearWorking)) {
+      formatFailed();
+      return;
+    }
+    requestedLinear = null;
+    restoringFormat = false;
+    windowRoot.removeView(switching);
+    switching = null;
+    exportBtnTop.setEnabled(true);
+    titleView.setEnabled(true);
+  }
+
+  private void addWorkingFormat(LinearLayout panel) {
+    LinearLayout row = new LinearLayout(this);
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    TextView name = new TextView(this);
+    name.setTextColor(getColor(R.color.preview_on_surface));
+    name.setTextSize(13);
+    name.setText(UiStrings.get(this, "Working format"));
+    name.setPadding(dp(4), 0, dp(6), 0);
+    row.addView(name, new LinearLayout.LayoutParams(0, -2, 2));
+    Spinner format = new ChoiceSpinner(this, AppModel.WORKING_FORMATS, linearWorking ? 1 : 0);
+    format.setId(View.generateViewId());
+    name.setLabelFor(format.getId());
+    format.setEnabled(!AppModel.get(this).running);
+    format.setAlpha(format.isEnabled() ? 1 : .5f);
+    row.addView(format, new LinearLayout.LayoutParams(0, -2, 3));
+    panel.addView(row, 0, new LinearLayout.LayoutParams(-1, -2));
+    android.widget.PopupWindow menu = colorMenu;
+    format.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+      @Override public void onNothingSelected(AdapterView<?> parent) {}
+      @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+        if (menu == colorMenu && pos == format.getSelectedItemPosition()) changeFormat(pos == 1);
+      }
+    });
+  }
+
   private void showInputColor() {
     if(frameMenu!=null) frameMenu.dismiss();
-    if (closing || displayedSource == null || colorMenu != null) return;
+    if (closing || displayedSource == null || colorMenu != null || requestedLinear != null) return;
     AppModel.Source source = displayedSource;
     long version = displayedVersion;
     String[] spaces = NativeBridge.inputPresets();
@@ -2437,12 +2244,26 @@ public final class HdrPreviewActivity extends Activity {
     left.setMarginEnd(dp(6));
     row.addView(gamut, left);
     row.addView(curve, new LinearLayout.LayoutParams(0, -2, 1));
+    TextView label = new TextView(this);
+    label.setTextColor(getColor(R.color.preview_on_surface));
+    label.setTextSize(13);
+    label.setPadding(dp(4), dp(9), 0, dp(5));
+    panel.addView(label, -1, -2);
     panel.addView(preset, -1, -2);
     panel.addView(row);
     CheckBox split = darkCheck(UiStrings.get(this, "Separate color gamut and transfer function"), separateInitially);
-    row.setVisibility(separateInitially ? View.VISIBLE : View.GONE);
-    preset.setVisibility(separateInitially ? View.GONE : View.VISIBLE);
+    Runnable syncLayout = () -> {
+      boolean separate = split.isChecked();
+      label.setText(UiStrings.get(this, separate ? "Color gamut and transfer function" : "Input color space"));
+      row.setVisibility(separate ? View.VISIBLE : View.GONE);
+      preset.setVisibility(separate ? View.GONE : View.VISIBLE);
+    };
+    syncLayout.run();
     panel.addView(split, -1, dp(40));
+    if (!colorAllowed) {
+      panel.removeAllViews();
+      panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+    }
     int width = Math.min(windowRoot.getWidth(), Math.max(topBar.getWidth(), dp(380)));
     colorMenuVersion = version;
     colorMenu = new android.widget.PopupWindow(panel, width, -2, true);
@@ -2450,9 +2271,10 @@ public final class HdrPreviewActivity extends Activity {
     colorMenu.setElevation(dp(8));
     colorMenu.setOutsideTouchable(true);
     colorMenu.setOnDismissListener(() -> colorMenu = null);
+    addWorkingFormat(panel);
     android.widget.PopupWindow menu = colorMenu;
     Runnable update = () -> {
-      if (colorMenu != menu || closing) return;
+      if (!colorAllowed || colorMenu != menu || closing) return;
       int index = preset.getSelectedItemPosition();
       if (!split.isChecked() && (index < 0 || index >= pairs.length)) return;
       int value = split.isChecked() ? gamut.getSelectedItemPosition() | (curve.getSelectedItemPosition() << 8)
@@ -2484,8 +2306,7 @@ public final class HdrPreviewActivity extends Activity {
         syncPreset.run();
       }
       prefs.edit().putBoolean("separateInputColor", separate).apply();
-      row.setVisibility(separate ? View.VISIBLE : View.GONE);
-      preset.setVisibility(separate ? View.GONE : View.VISIBLE);
+      syncLayout.run();
     });
     colorMenu.showAsDropDown(landscapeUi ? topRow1 : topBar, 0, 0, Gravity.END);
   }
@@ -2495,6 +2316,8 @@ public final class HdrPreviewActivity extends Activity {
     int generation = ++decodeGeneration;
     String id = getIntent().getStringExtra("source_id");
     AppModel model = AppModel.get(this);
+    boolean switchingFormat = requestedLinear != null;
+    boolean linear = switchingFormat ? requestedLinear : model.fp32;
     colorWorker.execute(() -> {
       if (generation != decodeGeneration) return;
       AppModel.Source source = null;
@@ -2506,7 +2329,8 @@ public final class HdrPreviewActivity extends Activity {
         int color, working;
         long revision;
         boolean allowed;
-        try (AppModel.Snapshot input = model.inspectNow(source)) {
+        if (switchingFormat) NativeBridge.clearCache();
+        try (AppModel.Snapshot input = model.inspectNow(source, linear)) {
           revision = source.version;
           color = input.decode & 65535;
           working = input.decode & 65536;
@@ -2525,6 +2349,7 @@ public final class HdrPreviewActivity extends Activity {
           synchronized (lock) {
             if (closing || generation != decodeGeneration || current.version != revision) {
               NativeBridge.previewDestroy(ready);
+              if (!closing && generation == decodeGeneration && switchingFormat) formatFailed();
               return;
             }
             long old = nativeSession;
@@ -2533,7 +2358,7 @@ public final class HdrPreviewActivity extends Activity {
             attachMode = 0;
             lastAppliedHeadroom = -1f;
             if (old != 0) handler.post(() -> NativeBridge.previewDestroy(old));
-            boolean resetFit = old == 0 || imageWidth != Math.round(stats[0]) || imageHeight != Math.round(stats[1]);
+            boolean resetFit = displayedSource == null || imageWidth != Math.round(stats[0]) || imageHeight != Math.round(stats[1]);
             imageWidth = Math.round(stats[0]); imageHeight = Math.round(stats[1]);
             basePeak = Math.max(1f, Math.min(16f, stats[2]));
             peak = basePeak;
@@ -2548,10 +2373,11 @@ public final class HdrPreviewActivity extends Activity {
           displayedVersion = revision;
           displayedColor = color;
           linearWorking = working != 0;
+          colorAllowed = allowed;
           if (colorMenu != null && (!allowed || revision != colorMenuVersion)) colorMenu.dismiss();
           if (titleView != null) {
-            titleView.setEnabled(allowed);
-            titleView.setCompoundDrawablesWithIntrinsicBounds(0, 0, allowed ? android.R.drawable.arrow_down_float : 0, 0);
+            titleView.setEnabled(!switchingFormat);
+            titleView.setCompoundDrawablesWithIntrinsicBounds(0, 0, android.R.drawable.arrow_down_float, 0);
           }
           model.changed();
           histogramView.clearScope();
@@ -2564,6 +2390,12 @@ public final class HdrPreviewActivity extends Activity {
         String detail = error.getMessage();
         runOnUiThread(() -> {
           if (closing || generation != decodeGeneration) return;
+          if (switchingFormat) {
+            if (displayedSource != null && displayedSource.color != displayedColor)
+              displayedSource.applyColor(displayedVersion, displayedColor);
+            formatFailed();
+            return;
+          }
           if (displayedSource != null && displayedSource.applyColor(displayedVersion, displayedColor)) {
             if (colorMenu != null) colorMenu.dismiss();
             model.inspect(displayedSource);
@@ -2593,11 +2425,17 @@ public final class HdrPreviewActivity extends Activity {
             if (mode > 0) NativeBridge.previewDetachSurface(session);
             return;
           }
-          if (mode <= 0) { runOnUiThread(() -> unavailable("This display cannot present native HDR preview.")); return; }
+          if (mode <= 0) {
+            runOnUiThread(() -> previewFailed(session));
+            return;
+          }
           attached = true;
           attachMode = mode;
         }
-        runOnUiThread(() -> applyHeadroom(mode));
+        runOnUiThread(() -> {
+          synchronized (lock) { if (nativeSession != session || !attached) return; }
+          applyHeadroom(mode);
+        });
         requestRender();
       });
     }
@@ -2673,13 +2511,15 @@ public final class HdrPreviewActivity extends Activity {
     }
     int result = NativeBridge.previewRender(session, w, h, zoom, tx, ty, hdr, px, py, lensX, lensY, radius,
         getResources().getDisplayMetrics().density, markerOpacity, clipTop, clipRight, clipBottom);
+    if (result > 0 && requestedLinear != null) runOnUiThread(() -> commitWorkingFormat(session));
     if (result > 0 && chromeVisible && showProbe) probe.sample(session, px, py);
     if (result > 0 && chromeVisible && showHistogram) updateScope(session);
     synchronized (lock) {
-      if (closing || !surfaceReady) return;
+      if (closing || !surfaceReady || nativeSession != session) return;
       if (result == 0 && !renderPending && retries++ < 12)
         handler.postDelayed(retryRender, retries <= 2 ? 2 : 16);
-      else if (result < 0) runOnUiThread(() -> unavailable("This display cannot present native HDR preview."));
+      else if (result < 0 || (result == 0 && !renderPending && requestedLinear != null))
+        runOnUiThread(() -> previewFailed(session));
     }
   }
 
@@ -2715,7 +2555,7 @@ public final class HdrPreviewActivity extends Activity {
       colorUi.removeCallbacksAndMessages(null);
       colorWorker.shutdown();
       if (colorMenu != null) colorMenu.dismiss();
-      if (displayedSource != null && displayedSource.color != displayedColor)
+      if (displayedSource != null && (requestedLinear != null || displayedSource.color != displayedColor))
         AppModel.get(this).inspect(displayedSource);
       long session = nativeSession;
       nativeSession = 0;

@@ -27,6 +27,8 @@ Direct HDR classification does not require native CICP/NCLX. The resolver may ob
 
 ## Output preservation
 
+On Android, inspection and conversion can read only the metadata supplied by the file provider; Android may redact photo locations, so GPS fields can be missing even with **EXIF** enabled. On Android 10 or later, the [gallery's copy and move commands](../android/README.md#copying-and-moving-originals) request original bytes when reading directly from a MediaStore image URI, while files opened through **Folders** or **System files** use the bytes supplied by the document provider. The conversion rules below apply to exports.
+
 | Output                      | Preserved or generated                                                            | Current boundary                                                                        |
 | --------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | Ultra HDR JPEG              | normalized Exif, ordinary single-segment XMP, SDR-base ICC and ISO gain-map metadata | Extended XMP and source gain-map XMP are not copied                                  |

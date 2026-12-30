@@ -16,7 +16,8 @@ public class ConversionService extends Service {
     Intent stop = new Intent(context, ConversionService.class).setAction("stop");
     PendingIntent pi = PendingIntent.getService(
         context, 0, stop, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-    PendingIntent open = PendingIntent.getActivity(context, 0, new Intent(context, MainActivity.class),
+    PendingIntent open = PendingIntent.getActivity(context, 0, new Intent(context, MainActivity.class)
+            .putExtra("tasks", true).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     return new Notification.Builder(context, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_upload)

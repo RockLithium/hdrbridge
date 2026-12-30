@@ -1303,7 +1303,8 @@ SourceInfo inspect_heif_gainmap(const std::filesystem::path& path) {
 }
 
 ReconstructedHdr reconstruct_heif_gainmap(
-    const std::filesystem::path& path, std::atomic_bool* cancel, bool fp32, bool verify_heic, bool base_only) {
+    const std::filesystem::path& path, std::atomic_bool* cancel, bool fp32, bool verify_heic, bool base_only,
+    hdrbridge::detail::ThumbnailTarget thumbnail) {
   const auto decode_start = Clock::now();
   GainMapAsset asset = extract_heif_gainmap_asset(path, cancel, verify_heic, base_only);
   ReconstructedHdr output;
@@ -1330,11 +1331,17 @@ ReconstructedHdr reconstruct_heif_gainmap(
       .icc_present = !asset.base_icc.empty(),
       .icc = asset.base_icc});
   const auto reconstruction_start = Clock::now();
-  const uint32_t width = asset.storage_width;
-  const uint32_t height = asset.storage_height;
+  const auto grid = thumbnail.grid(asset.storage_width, asset.storage_height);
+  const uint32_t width = grid.width, height = grid.height;
+  std::vector<uint32_t> columns;
+  if (width != asset.storage_width || height != asset.storage_height) {
+    asset.crop = asset.crop.scaled(asset.storage_width, asset.storage_height, width, height);
+    columns.resize(width);
+    for (uint32_t x = 0; x < width; ++x) columns[x] = grid.center(x, asset.storage_width, width);
+  }
   const uint32_t map_channels = asset.info.gain_map_channels == 3u ? 3u : 1u;
-  if (fp32) output.linear.resize(asset.base_rgb16.size());
-  else output.rec2020_pq_rgb.resize(asset.base_rgb16.size());
+  if (fp32) output.linear.resize(size_t(width) * height * 3);
+  else output.rec2020_pq_rgb.resize(size_t(width) * height * 3);
   const double base_headroom = output.info.base_hdr_headroom;
   const double alternate_headroom = output.info.alternate_hdr_headroom;
   const double full_headroom = std::max(base_headroom, alternate_headroom);
@@ -1346,7 +1353,7 @@ ReconstructedHdr reconstruct_heif_gainmap(
   }
   std::vector<BilinearAxisSample> x_samples(base_only ? 0 : width);
   for (uint32_t x = 0; x < x_samples.size(); ++x) {
-    x_samples[x] = bilinear_axis_sample(x, asset.map_storage_width, width);
+    x_samples[x] = bilinear_axis_sample(columns.empty() ? x : columns[x], asset.map_storage_width, asset.storage_width);
   }
   const bool shared_gain = map_channels == 1u &&
       output.info.gain_map_min[0] == output.info.gain_map_min[1] &&
@@ -1379,9 +1386,10 @@ ReconstructedHdr reconstruct_heif_gainmap(
       const uint32_t row_end = std::min(row_begin + 4u, height);
       for (uint32_t y = row_begin; y < row_end; ++y) {
         if (cancel && cancel->load()) return;
+        const uint32_t source_y = grid.center(y, asset.storage_height, height);
         if (!base_only) {
           const auto upsample_start = Clock::now();
-          const auto sy = bilinear_axis_sample(y, asset.map_storage_height, height);
+          const auto sy = bilinear_axis_sample(source_y, asset.map_storage_height, asset.storage_height);
           const auto* map0 = asset.gain_map_rgb16.data() +
               static_cast<size_t>(sy.lower) * asset.map_storage_width * map_channels;
           const auto* map1 = asset.gain_map_rgb16.data() +
@@ -1411,7 +1419,7 @@ ReconstructedHdr reconstruct_heif_gainmap(
         const auto gain_start = Clock::now();
         const size_t row_pixel = static_cast<size_t>(y) * width;
         for (uint32_t x = 0; x < width; ++x) {
-          const size_t pixel = row_pixel + x;
+          const size_t pixel = columns.empty() ? row_pixel + x : size_t(source_y) * asset.storage_width + columns[x];
           std::array<double, 3> factors{};
           const auto compute_factor = [&](size_t channel) {
             const double log_gain = output.info.gain_map_min[channel] +

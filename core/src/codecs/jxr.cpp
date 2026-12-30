@@ -679,7 +679,8 @@ Verification decode_jxr(const std::filesystem::path& path,
   }
 }
 
-DecodedImage decode_jxr_input(const std::filesystem::path& path, hdrbridge::DecodeOptions options) {
+static DecodedImage decode_portable_jxr(const std::filesystem::path& path, DecodeOptions options,
+                                        [[maybe_unused]] uint32_t edge, [[maybe_unused]] bool tile) {
   PKCodecFactory* codecs = nullptr;
   PKImageDecode* decoder = nullptr;
   PKFormatConverter* converter = nullptr;
@@ -807,6 +808,24 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path, hdrbridge::Deco
       require_jxr(decoder->GetSize(decoder, &width, &height),
                   "read JPEG XR input dimensions");
       if (width <= 0 || height <= 0) throw std::runtime_error("invalid JPEG XR dimensions");
+      if (edge) {
+        // jxrlib can skip entire frequency bands at 1/4 and 1/16 resolution.
+        unsigned scale = 1;
+        const auto dimension = static_cast<unsigned>(tile ? std::min(width, height) : std::max(width, height));
+        // jxrlib stops reducing both axes as soon as either dimension reaches
+        // the requested thumbnail size. A smaller ROI would crop the long axis.
+        const auto short_side = static_cast<unsigned>(std::min(width, height));
+        while (scale < 16 && short_side > scale && dimension / (scale * 2) >= edge)
+          scale *= 2;
+        if (scale > 1) {
+          width = (width - 1) / scale + 1;
+          height = (height - 1) / scale + 1;
+          auto& view = decoder->WMP.wmiI;
+          view.cThumbnailWidth = view.cROIWidth = width;
+          view.cThumbnailHeight = view.cROIHeight = height;
+          view.cROILeftX = view.cROITopY = 0;
+        }
+      }
       const bool has_alpha = IsEqualGUID(source_format, GUID_PKPixelFormat64bppRGBAHalf) ||
                              IsEqualGUID(source_format, GUID_PKPixelFormat128bppRGBAFloat);
       const bool is_4ch = has_alpha ||
@@ -928,6 +947,15 @@ DecodedImage decode_jxr_input(const std::filesystem::path& path, hdrbridge::Deco
     throw;
   }
 }
+
+DecodedImage decode_jxr_input(const std::filesystem::path& path, DecodeOptions options) {
+  return decode_portable_jxr(path, options, 0, false);
+}
+#ifdef __ANDROID__
+DecodedImage decode_jxr_thumbnail(const std::filesystem::path& path, uint32_t edge, bool tile) {
+  return decode_portable_jxr(path, {}, edge, tile);
+}
+#endif
 #endif
 
 }  // namespace hdrbridge::detail

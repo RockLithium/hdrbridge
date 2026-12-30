@@ -123,10 +123,7 @@ bool has_avif_tmap(const std::filesystem::path& path, const std::string& fmt) {
          gainmap::is_adobe_tmap_avif(path);
 }
 
-std::string sniff_input_format(const std::filesystem::path& path) {
-  std::ifstream probe(path, std::ios::binary);
-  uint8_t sig[256]{};
-  const size_t n = probe ? static_cast<size_t>(probe.read(reinterpret_cast<char*>(sig), sizeof(sig)).gcount()) : 0;
+std::string sniff_input_header(const uint8_t* sig, size_t n) {
   if (n >= 3 && sig[0] == 0xFF && sig[1] == 0xD8 && sig[2] == 0xFF) return "jpeg";
 #if defined(_WIN32) || defined(__ANDROID__)
   if (n >= 4 && sig[0] == 0x76 && sig[1] == 0x2f && sig[2] == 0x31 && sig[3] == 1) return "exr";
@@ -143,12 +140,7 @@ std::string sniff_input_format(const std::filesystem::path& path) {
     const bool big_tiff =
         (sig[0] == 0x49 && sig[1] == 0x49 && sig[2] == 0x2B && sig[3] == 0x00) ||
         (sig[0] == 0x4D && sig[1] == 0x4D && sig[2] == 0x00 && sig[3] == 0x2B);
-    if (classic_tiff) {
-      // Panasonic HSP uses a classic TIFF header with Compression=51176; check before routing to TIFF.
-      if (is_panasonic_hsp_file(path)) return "hsp";
-      return "tiff";
-    }
-    if (big_tiff) return "tiff";
+    if (classic_tiff || big_tiff) return "tiff";
   }
   if (n >= 4 && sig[0] == 0x49 && sig[1] == 0x49 && sig[2] == 0xBC && sig[3] == 0x01) return "jxr";
   if ((n >= 2 && sig[0] == 0xFF && sig[1] == 0x0A) ||
@@ -164,6 +156,17 @@ std::string sniff_input_format(const std::filesystem::path& path) {
     if (brands.has_generic) return "heif";
     // Unknown ftyp brand (e.g. MP4/MOV/CR3): fall back to extension instead of forcing HEIF.
   }
+  return {};
+}
+
+std::string sniff_input_format(const std::filesystem::path& path) {
+  std::ifstream probe(path, std::ios::binary);
+  uint8_t sig[256]{};
+  const size_t n = probe ? static_cast<size_t>(probe.read(reinterpret_cast<char*>(sig), sizeof(sig)).gcount()) : 0;
+  auto fmt = sniff_input_header(sig, n);
+  // Panasonic HSP uses a classic TIFF header with Compression=51176.
+  if (fmt == "tiff" && is_panasonic_hsp_file(path)) return "hsp";
+  if (!fmt.empty()) return fmt;
   const std::string ext = extension_lower(path);
   if (ext == ".hsp") return "hsp";
   if (ext == ".avif") return "avif";
@@ -178,7 +181,8 @@ std::string sniff_input_format(const std::filesystem::path& path) {
 
 DecodedImage decode_input_uncached(const std::filesystem::path& path,
                                    const ProgressCallback& progress,
-                                   std::atomic_bool* cancel, DecodeOptions options, bool base_only) {
+                                   std::atomic_bool* cancel, DecodeOptions options, bool base_only,
+                                   ThumbnailTarget thumbnail) {
   const auto decode_start = Clock::now();
   const std::string fmt = sniff_input_format(path);
   const bool fp32 = options.working == WorkingFormat::linear_fp32;
@@ -188,7 +192,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   if (has_avif_tmap(path, fmt)) {
     require_auto_color();
     report(progress, 6, "Parsing AVIF base/gain-map/tmap item graph and ISO metadata");
-    auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel, base_only);
+    auto reconstructed = gainmap::reconstruct_adobe_tmap_avif(path, cancel, base_only, thumbnail);
     DecodedImage decoded;
     decoded.info = std::move(reconstructed.info);
     decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
@@ -233,7 +237,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
       report(progress, 6, gainmap.is_apple
           ? "Parsing Apple HEIC base/auxiliary/tmap item graph and metadata"
           : "Parsing HEIF/HEIC base/gain-map/tmap item graph and ISO metadata");
-      auto reconstructed = gainmap::reconstruct_heif_gainmap(path, cancel, fp32, false, base_only);
+      auto reconstructed = gainmap::reconstruct_heif_gainmap(path, cancel, fp32, false, base_only, thumbnail);
       DecodedImage decoded;
       decoded.info = std::move(reconstructed.info);
       decoded.rgb = std::move(reconstructed.rec2020_pq_rgb);
@@ -254,7 +258,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
           : "ISO tmap HEIF/HEIC gain map reconstructed to canonical high-precision HDR master");
       return decoded;
     }
-    return decode_direct_hdr(path, progress, cancel, options);
+    return decode_direct_hdr(path, progress, cancel, options, thumbnail);
   }
   if (fmt == "hsp") {
     return decode_hsp_input(path, progress, cancel, options);
@@ -282,7 +286,7 @@ DecodedImage decode_input_uncached(const std::filesystem::path& path,
   else if (is_raster_input(fmt)) decoded = decode_raster_input(path, fmt, options);
 #endif
   else if (fmt == "jxr") decoded = decode_jxr_input(path, options);
-  else if (fmt == "png") decoded = decode_png_input(path, options);
+  else if (fmt == "png") decoded = decode_png_input(path, options, thumbnail);
   else if (fmt == "tiff") decoded = decode_tiff_input(path, options);
   else if (fmt == "jpeg") decoded = gainmap::decode_jpeg_asset(path, progress, cancel, options, base_only);
   else throw std::runtime_error("unsupported input format: " + fmt);

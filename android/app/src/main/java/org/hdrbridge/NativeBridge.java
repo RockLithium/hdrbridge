@@ -47,6 +47,8 @@ public final class NativeBridge {
   static native String[] inputGamuts();
   static native String[] inputTransfers();
   static native int[] inputPresetCodes();
+  static native boolean hasImageHeader(byte[] header, int length);
+  static native String captureInfo(String path);
   public static String inspect(String path) { return inspectWithColor(path, 0); }
   static native String inspectWithColor(String path, int decode);
   public static native String convert(
@@ -54,6 +56,44 @@ public final class NativeBridge {
   public static native void resetCancel();
   public static native void cancel();
   public static native void clearCache();
+  static native Bitmap pickerBitmap(String path, int edge, boolean hdr, boolean tile, long id);
+  static native long pickerOpen(String path, int[] size, long id);
+  static native Bitmap pickerRegion(long handle, boolean hdr, int x, int y, int width, int height,
+                                    int ow, int oh, float peak, long id);
+  static native void pickerClose(long handle);
+  static native void cancelPicker(long id);
+  private static Bitmap makePickerBitmap(int w, int h, float peak, java.nio.ByteBuffer rgba,
+                                         java.nio.ByteBuffer gain) {
+    Bitmap image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888, false,
+        android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3));
+    image.copyPixelsFromBuffer(rgba);
+    if (android.os.Build.VERSION.SDK_INT >= 34 && gain != null) {
+      Bitmap mask = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8);
+      int pitch = (w + 3) & ~3;
+      if (mask.getRowBytes() != pitch) {
+        java.nio.ByteBuffer packed = java.nio.ByteBuffer.allocate(mask.getByteCount());
+        for (int y = 0; y < h; ++y) {
+          gain.limit(y * pitch + w).position(y * pitch);
+          packed.position(y * mask.getRowBytes());
+          packed.put(gain);
+        }
+        packed.rewind();
+        gain = packed;
+      }
+      mask.copyPixelsFromBuffer(gain);
+      android.graphics.Gainmap map = new android.graphics.Gainmap(mask);
+      float ratio = 10000f / 203f;
+      map.setRatioMin(1, 1, 1);
+      map.setRatioMax(ratio, ratio, ratio);
+      map.setGamma(1, 1, 1);
+      map.setEpsilonSdr(0, 0, 0);
+      map.setEpsilonHdr(0, 0, 0);
+      map.setMinDisplayRatioForHdrTransition(1);
+      map.setDisplayRatioForFullHdr(peak);
+      image.setGainmap(map);
+    }
+    return image;
+  }
   public static native int previewMaxTextureSize();
   public static native long previewDecode(String path, int maxDimension, int decode);
   public static native float[] previewStats(long handle);

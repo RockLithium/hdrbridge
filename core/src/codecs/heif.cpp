@@ -564,8 +564,8 @@ OpenedHeif open_heif(const std::filesystem::path& path) {
   return open_heif_bytes(read_file(path));
 }
 
-static void load_metadata(const heif_image_handle* handle, SourceInfo& info,
-                   std::vector<uint8_t>* exif, std::vector<uint8_t>* xmp) {
+void load_heif_metadata(const heif_image_handle* handle, SourceInfo& info,
+                        std::vector<uint8_t>* exif, std::vector<uint8_t>* xmp) {
   info.exif_status = "absent";
   info.xmp_status = "absent";
   const int count = heif_image_handle_get_number_of_metadata_blocks(handle, nullptr);
@@ -621,7 +621,7 @@ static SourceInfo inspect_opened_impl(const std::filesystem::path& path, const O
     info.native_color_description = "CICP / NCLX";
   }
   std::vector<uint8_t> source_exif;
-  load_metadata(opened.handle.get(), info, &source_exif, nullptr);
+  load_heif_metadata(opened.handle.get(), info, &source_exif, nullptr);
   const size_t raw_profile_size = heif_image_handle_get_raw_color_profile_size(opened.handle.get());
   std::vector<uint8_t> raw_profile(raw_profile_size);
   if (!raw_profile.empty()) {
@@ -761,7 +761,7 @@ static bool supported_ycbcr_matrix(uint16_t matrix) {
 static void read_ycbcr_to_rgb16(heif_image* image, DecodedImage& result,
                                 uint16_t matrix, bool full_range, bool keep_alpha,
                                 std::vector<float>* floating_rgb,
-                                std::atomic_bool* cancel) {
+                                std::atomic_bool* cancel, ThumbnailTarget::Grid grid) {
   if (!supported_ycbcr_matrix(matrix)) {
     throw std::runtime_error("unsupported YCbCr matrix coefficients: " + std::to_string(matrix));
   }
@@ -834,10 +834,16 @@ static void read_ycbcr_to_rgb16(heif_image* image, DecodedImage& result,
   const auto code16 = [](double x) {
     return static_cast<uint16_t>(std::lround(std::clamp(x, 0.0, 1.0) * 65535.0));
   };
-  if (floating_rgb) floating_rgb->resize(static_cast<size_t>(w) * h * 3u);
-  else result.rgb.resize(static_cast<size_t>(w) * h * 3u);
+  const size_t pixels = size_t(grid.width) * grid.height;
+  if (floating_rgb) floating_rgb->resize(pixels * 3u);
+  else result.rgb.resize(pixels * 3u);
   const bool store_alpha = keep_alpha && alpha.data != nullptr;
-  if (store_alpha) result.alpha.resize(static_cast<size_t>(w) * h);
+  if (store_alpha) result.alpha.resize(pixels);
+  std::vector<uint32_t> columns;
+  if (grid.width != w) {
+    columns.resize(grid.width);
+    for (uint32_t x = 0; x < grid.width; ++x) columns[x] = grid.center(x, w, grid.width);
+  }
   const bool direct_chroma = (sx == 1u && sy == 1u);
   std::vector<uint32_t> x0_lut, x1_lut;
   std::vector<double> tx_lut;
@@ -866,11 +872,11 @@ static void read_ycbcr_to_rgb16(heif_image* image, DecodedImage& result,
     return top * (1.0 - ty) + bot * ty;
   };
   const double max_cy = static_cast<double>(cb.height - 1u);
-  parallel_row_blocks(static_cast<size_t>(h), static_cast<size_t>(w),
+  parallel_row_blocks(grid.height, grid.width,
                       [&](size_t row_begin, size_t row_end) {
     for (size_t row_idx = row_begin; row_idx < row_end; ++row_idx) {
       if ((row_idx & 31u) == 0u && cancel && cancel->load()) return;
-      const uint32_t row = static_cast<uint32_t>(row_idx);
+      const uint32_t row = grid.center(static_cast<uint32_t>(row_idx), h, grid.height);
       uint32_t y0 = row, y1 = row;
       double ty = 0.0;
       if (!direct_chroma) {
@@ -880,8 +886,9 @@ static void read_ycbcr_to_rgb16(heif_image* image, DecodedImage& result,
         y1 = std::min(y0 + 1u, cb.height - 1u);
         ty = cy - y0;
       }
-      for (uint32_t col = 0; col < w; ++col) {
-        const auto p = static_cast<size_t>(row) * w + col;
+      for (uint32_t x = 0; x < grid.width; ++x) {
+        const uint32_t col = columns.empty() ? x : columns[x];
+        const auto p = row_idx * grid.width + x;
         double cb_val = 0.0, cr_val = 0.0;
         if (direct_chroma) {
           cb_val = cb.sample(col, row);
@@ -989,7 +996,8 @@ static void read_heif_interleaved(heif_image* image, DecodedImage& result,
 static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
                                              OpenedHeif opened,
                                              const ProgressCallback& progress,
-                                             std::atomic_bool* cancel, DecodeOptions decode = {}) {
+                                             std::atomic_bool* cancel, DecodeOptions decode = {},
+                                             ThumbnailTarget thumbnail = {}) {
   const auto decode_start = Clock::now();
   DecodedImage result;
   std::vector<uint8_t> raw_profile;
@@ -1041,8 +1049,10 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
       (heif_image_handle_get_preferred_decoding_colorspace(
            opened.handle.get(), &preferred_cs, &preferred_chroma).code == heif_error_Ok &&
        preferred_cs == heif_colorspace_RGB);
+  const auto grid = thumbnail.grid(result.info.width, result.info.height);
+  const bool subsample = grid.width < result.info.width || grid.height < result.info.height;
   const bool use_raw_ycbcr = result.info.chroma != "monochrome" &&
-      (is_signed_sdr_transfer ||
+      (is_signed_sdr_transfer || (subsample && preferred_cs == heif_colorspace_YCbCr && !is_rgb_hint) ||
        (!is_rgb_hint &&
         (!container_nclx_present || container_matrix == 2 || container_matrix == 8 ||
          result.info.matrix == 8 || !supported_ycbcr_matrix(container_matrix) ||
@@ -1056,7 +1066,7 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
   } else if (result.info.resolved_signaling_source == "Native + ICC") {
     report(progress, 7, "Matching native and ICC HDR signaling resolved");
   }
-  load_metadata(opened.handle.get(), result.info, &result.exif, &result.xmp);
+  load_heif_metadata(opened.handle.get(), result.info, &result.exif, &result.xmp);
   check_cancel(cancel);
 
   OptionsPtr options(heif_decoding_options_alloc());
@@ -1162,10 +1172,15 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
 #if defined(_WIN32) || defined(__ANDROID__)
     const bool keep_signed_float = is_sdr && (sdr_color.transfer == 11 || sdr_color.transfer == 12);
     read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, has_alpha,
-                        keep_signed_float ? &floating_rgb : nullptr, cancel);
+                        keep_signed_float ? &floating_rgb : nullptr, cancel, grid);
 #else
-    read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, has_alpha, nullptr, cancel);
+    read_ycbcr_to_rgb16(image.get(), result, decode_matrix, decode_full_range, has_alpha, nullptr, cancel, grid);
 #endif
+    if (subsample) {
+      crop = crop.scaled(result.info.width, result.info.height, grid.width, grid.height);
+      result.info.width = grid.width;
+      result.info.height = grid.height;
+    }
   } else {
     if (use_raw_ycbcr) {
       image.reset();
@@ -1338,9 +1353,9 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
 
 DecodedImage decode_direct_hdr(const std::filesystem::path& path,
                                const ProgressCallback& progress,
-                               std::atomic_bool* cancel, hdrbridge::DecodeOptions options) {
+                               std::atomic_bool* cancel, hdrbridge::DecodeOptions options, ThumbnailTarget thumbnail) {
   report(progress, 5, "Inspecting HEIF container");
-  return decode_direct_hdr_opened(path, open_heif(path), progress, cancel, options);
+  return decode_direct_hdr_opened(path, open_heif(path), progress, cancel, options, thumbnail);
 }
 
 DecodedImage decode_direct_hdr_bytes(const std::filesystem::path& path,

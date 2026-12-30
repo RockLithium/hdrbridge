@@ -55,7 +55,9 @@ The browser version lives in [`web/`](web/) and is built independently from the 
 
 ## Android application
 
-The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English, Spanish, French, Russian, Japanese and Simplified Chinese interface, a file library, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native [Edit & Preview](android/README.md#hdr-preview) uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface.
+The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English, Spanish, French, Russian, Japanese and Simplified Chinese interface, a photo gallery, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native [Edit & Preview](android/README.md#hdr-preview) uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface.
+
+The [Android gallery](android/README.md#gallery) opens to **Photos** on a fresh launch. On Android 14 or later with an HDR display, you can browse HDR thumbnails, view photos in HDR and zoom in for full-resolution detail. Sort by capture date or recent changes, use **Folders** to open files missing from the system gallery, and gather images from multiple locations in [Collection](android/README.md#collection). Choose **Export** for conversion or **More** to copy or move originals.
 
 ## Build on Windows
 

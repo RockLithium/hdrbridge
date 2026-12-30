@@ -23,20 +23,58 @@ final class AppModel {
   final ArrayList<Source> sources = new ArrayList<>();
   final ArrayList<Task> tasks = new ArrayList<>();
   volatile boolean fp32;
-  int workingCode() { return fp32 ? 65536 : 0; }
+  static final String[] WORKING_FORMATS = {"Rec.2020 PQ16", "Rec.2020 Linear FP32"};
+  synchronized boolean setWorkingFormat(boolean linear) {
+    if (fp32 == linear) return true;
+    if (running) return false;
+    fp32 = linear;
+    context.getSharedPreferences(UiStrings.PREFERENCES, 0).edit().putBoolean("linear_fp32", linear).apply();
+    return true;
+  }
 
   volatile boolean running, cancelled, updateInstalling;
+  boolean changingFiles;
+  synchronized boolean acquireFiles() {
+    if (changingFiles || running || updateInstalling) return false;
+    changingFiles = true;
+    return true;
+  }
+  synchronized void releaseFiles() { changingFiles = false; }
+
+  synchronized List<Source> fileSources() {
+    Set<Source> all = new LinkedHashSet<>(sources);
+    for (Task task : tasks) all.add(task.source);
+    return new ArrayList<>(all);
+  }
+
+  synchronized boolean canChange(Source source, boolean delete) {
+    if (source.inspecting || source.previewReaders != 0) return false;
+    if (delete) for (Task task : tasks)
+      if (task.source == source && ("Ready".equals(task.status) || "Running".equals(task.status))) return false;
+    return true;
+  }
+
+  synchronized void changedFile(Source source, Uri replacement, String name) {
+    source.releaseCache();
+    if (replacement == null) sources.remove(source);
+    else {
+      source.uri = replacement;
+      source.name = name;
+    }
+  }
   volatile Runnable listener;
   interface OpenSource { InputStream open() throws IOException; }
   static final class Revision {
     static final Revision UNKNOWN = new Revision(-1, -1);
-    final long size, modified;
-    Revision(long size, long modified) {
+    final long size, modified, generation;
+    Revision(long size, long modified) { this(size, modified, 0); }
+    Revision(long size, long modified, long generation) {
+      this.generation = generation;
       this.size = size;
       this.modified = modified;
     }
     boolean differsFrom(Revision previous) {
-      return (size >= 0 && size != previous.size) || (modified > 0 && modified != previous.modified);
+      return (generation > 0 && generation != previous.generation) || (size >= 0 && size != previous.size) || (modified > 0 && modified != previous.modified);
     }
   }
   static final class Snapshot implements AutoCloseable {
@@ -63,10 +101,12 @@ final class AppModel {
     }
   }
   static class Source {
-    final Uri uri;
-    final String name;
+    volatile Uri uri;
+    volatile String name;
+    boolean temporaryGrant;
     final String id = UUID.randomUUID().toString();
     int previewReaders;
+    boolean fromGallery;
     // UI cleanup must not wait for a provider read or native inspection on this source.
     private final Object cacheLock = new Object();
     private Snapshot cached;
@@ -117,13 +157,15 @@ final class AppModel {
         throw e;
       }
       synchronized (cacheLock) {
-        if ((lastKnown.size >= 0 && revision.size >= 0 && lastKnown.size != revision.size) ||
+        if ((lastKnown.generation > 0 && revision.generation > 0 && lastKnown.generation != revision.generation) ||
+            (lastKnown.size >= 0 && revision.size >= 0 && lastKnown.size != revision.size) ||
             (lastKnown.modified > 0 && revision.modified > 0 && lastKnown.modified != revision.modified)) {
           color = 0;
           version++;
         }
         lastKnown = new Revision(revision.size >= 0 ? revision.size : lastKnown.size,
-                                 revision.modified > 0 ? revision.modified : lastKnown.modified);
+                                 revision.modified > 0 ? revision.modified : lastKnown.modified,
+                                 revision.generation > 0 ? revision.generation : lastKnown.generation);
         if (cached != null) cached.retire();
         cached = new Snapshot(staged, revision);
         return cached.acquire();
@@ -193,6 +235,11 @@ final class AppModel {
     sources.add(s);
     return s;
   }
+  synchronized Source fromGallery(Uri uri, String name) {
+    Source s = add(uri, name);
+    s.fromGallery = true;
+    return s;
+  }
   void inspect(Source s) {
     synchronized (this) {
       if (s.inspecting || updateInstalling)
@@ -226,28 +273,34 @@ final class AppModel {
     release(s);
   }
   private Revision revision(Uri uri) {
-    String modified = MediaStore.AUTHORITY.equals(uri.getAuthority())
+    boolean media = MediaStore.AUTHORITY.equals(uri.getAuthority());
+    String modified = media
         ? MediaStore.MediaColumns.DATE_MODIFIED : DocumentsContract.Document.COLUMN_LAST_MODIFIED;
-    String[] columns = {OpenableColumns.SIZE, modified};
+    String[] columns = media && android.os.Build.VERSION.SDK_INT >= 30
+        ? new String[]{OpenableColumns.SIZE, modified, MediaStore.MediaColumns.GENERATION_MODIFIED}
+        : new String[]{OpenableColumns.SIZE, modified};
     try (Cursor c = context.getContentResolver().query(uri, columns, null, null, null)) {
       if (c != null && c.moveToFirst()) {
         int size = c.getColumnIndex(OpenableColumns.SIZE);
         int time = c.getColumnIndex(modified);
+        int generation = columns.length > 2 ? c.getColumnIndex(columns[2]) : -1;
         return new Revision(size < 0 || c.isNull(size) ? -1 : c.getLong(size),
-                            time < 0 || c.isNull(time) ? -1 : c.getLong(time));
+                            time < 0 || c.isNull(time) ? -1 : c.getLong(time) * (media ? 1000L : 1L),
+                            generation < 0 || c.isNull(generation) ? 0 : c.getLong(generation));
       }
     } catch (RuntimeException ignored) {
       // A document provider can be unavailable while the cached copy remains usable.
     }
     return Revision.UNKNOWN;
   }
-  Snapshot inspectNow(Source s) throws Exception {
+  Snapshot inspectNow(Source s) throws Exception { return inspectNow(s, fp32); }
+  Snapshot inspectNow(Source s, boolean linear) throws Exception {
     synchronized (s) {
       Snapshot snapshot = null;
       try {
         snapshot = s.snapshot(context.getCacheDir(), revision(s.uri),
             () -> context.getContentResolver().openInputStream(s.uri));
-        int decode = s.color | workingCode();
+        int decode = s.color | (linear ? 65536 : 0);
         if (snapshot.info == null || snapshot.decode != decode) {
           snapshot.info = new JSONObject(NativeBridge.inspectWithColor(snapshot.file.getAbsolutePath(), decode));
           snapshot.decode = decode;
@@ -270,14 +323,20 @@ final class AppModel {
     changed();
   }
   boolean start(Task only) {
-    final ArrayList<Task> batch = new ArrayList<>();
+    return startBatch(only == null ? null : Collections.singletonList(only));
+  }
+  static List<Task> readyBatch(List<Task> tasks, Collection<Task> requested) {
+    Set<Task> selected = requested == null ? null : new HashSet<>(requested);
+    List<Task> ready = new ArrayList<>();
+    for (Task task : tasks)
+      if ((selected == null || selected.contains(task)) && "Ready".equals(task.status)) ready.add(task);
+    return ready;
+  }
+  boolean startBatch(Collection<Task> requested) {
+    final List<Task> batch;
     synchronized (this) {
-      if (running || updateInstalling) return false;
-      if (only != null) {
-        if (tasks.contains(only) && "Ready".equals(only.status)) batch.add(only);
-      } else {
-        for (Task task : tasks) if ("Ready".equals(task.status)) batch.add(task);
-      }
+      if (running || updateInstalling || changingFiles) return false;
+      batch = readyBatch(tasks, requested);
       if (batch.isEmpty()) return false;
       running = true;
       cancelled = false;
@@ -298,8 +357,10 @@ final class AppModel {
         for (Task t : batch) {
           if (cancelled)
             break;
-          if (t.status.equals("Ready"))
-            convert(t, preserve, reinhard);
+          if (t.status.equals("Ready")) {
+            try { convert(t, preserve, reinhard); }
+            finally { if (t.source.fromGallery) release(t.source); }
+          }
         }
       } finally {
         running = false;
@@ -445,6 +506,9 @@ final class AppModel {
     }
   }
   Uri createUnique(Uri folder, String name) throws Exception {
+    return createUnique(folder, name, mime(name));
+  }
+  Uri createUnique(Uri folder, String name, String type) throws Exception {
     String id = DocumentsContract.getTreeDocumentId(folder);
     Uri parent = DocumentsContract.buildDocumentUriUsingTree(folder, id),
         children = DocumentsContract.buildChildDocumentsUriUsingTree(folder, id);
@@ -460,7 +524,7 @@ final class AppModel {
            candidate = name;
     for (int n = 2; names.contains(candidate); n++) candidate = base + " (" + n + ")" + ext;
     Uri u = DocumentsContract.createDocument(
-        context.getContentResolver(), parent, mime(candidate), candidate);
+        context.getContentResolver(), parent, type, candidate);
     if (u == null)
       throw new IOException("Cannot create output document");
     return u;
@@ -508,8 +572,21 @@ final class AppModel {
     return false;
   }
   synchronized void release(Source s) {
-    if (s.inspecting || s.previewReaders != 0 || hasSourceReference(s)) return;
+    if (s.inspecting || s.previewReaders != 0 || (!s.fromGallery && hasSourceReference(s))) return;
+    if (s.temporaryGrant) for (Task t : tasks) if (t.source == s) return;
     s.releaseCache();
+  }
+
+  void keepTemporary(Source s) {
+    if (!s.temporaryGrant) return;
+    executor.execute(() -> {
+      if (!hasSourceReference(s)) return;
+      try (Snapshot copy = s.snapshot(context.getCacheDir(), revision(s.uri),
+          () -> context.getContentResolver().openInputStream(s.uri))) {
+        // Retain the input while a task can outlive the sender's read grant.
+      } catch (Exception e) { s.error = message(e); }
+      finally { release(s); }
+    });
   }
   void copyOutput(InputStream in, OutputStream out) throws IOException {
     byte[] b = new byte[65536];
@@ -542,7 +619,8 @@ final class AppModel {
       return "image/avif";
     if (s.endsWith(".jxl"))
       return "image/jxl";
-    if (s.endsWith(".jxr"))
+    if (s.endsWith(".heif")) return "image/heif";
+    if (s.endsWith(".jxr") || s.endsWith(".hdp") || s.endsWith(".wdp"))
       return "image/vnd.ms-photo";
     return "application/octet-stream";
   }

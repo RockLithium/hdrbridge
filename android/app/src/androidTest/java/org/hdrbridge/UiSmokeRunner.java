@@ -76,9 +76,9 @@ final class UiSmokeRunner {
     require("AppModel idle before smoke", !model.running);
     snapshotModelAndPrefs();
     try {
+      pickerHeaderChecks();
       launchMainActivity();
-      languageDraftCheck();
-      formatQualityChecks();
+      languageCheck();
       String folderPref = context.getSharedPreferences(Options.PREFERENCES, 0).getString("folder", "");
       require("Persisted output folder available", !folderPref.isEmpty());
       report.put("outputFolder", folderPref);
@@ -91,10 +91,10 @@ final class UiSmokeRunner {
       if (corrupt != null) waitForInspect(corrupt, true);
       if (sdr != null) require("SDR fixture inspected as non-HDR", !"gain-map-hdr".equals(sdr.info.optString("assetKind")) && !"direct-hdr".equals(sdr.info.optString("assetKind")));
 
-      filesPageChecks(hdr);
+      formatQualityChecks(hdr);
       inspectCheck(hdr);
       previewCheck(hdr);
-      tabRoundTrip();
+      tasksRoundTrip();
       orderSmokeSourcesFailureFirst(hdr, sdr, corrupt);
       addQueueAndStart();
       awaitQueue();
@@ -113,6 +113,21 @@ final class UiSmokeRunner {
     }
     report.put("checks", checks);
     return report;
+  }
+
+  private void pickerHeaderChecks() throws Exception {
+    File sample = File.createTempFile("picked_", ".jpg", testDir);
+    try {
+      Uri uri = Uri.fromFile(sample);
+      PickerFiles.Item named = new PickerFiles.Item(uri,"test.jpg",false,0,0,null,null);
+      PickerFiles.Item unnamed = new PickerFiles.Item(uri,"test",false,0,0,null,null);
+      var resolver = context.getContentResolver();
+      Files.write(sample.toPath(),new byte[]{0,0,0,16,'f','t','y','p','i','s','o','m',0,0,0,0});
+      require("System picker rejects video with JPEG extension", !PickerFiles.pickedImage(resolver,named,true));
+      require("Collection ignores old extensionless video", !PickerFiles.pickedImage(resolver,unnamed,false));
+      Files.write(sample.toPath(),new byte[]{0x49,0x49,(byte)0xbc,1});
+      require("System picker recognizes extensionless JXR header", PickerFiles.pickedImage(resolver,unnamed,true));
+    } finally { Files.deleteIfExists(sample.toPath()); }
   }
 
   private void snapshotModelAndPrefs() {
@@ -182,7 +197,7 @@ final class UiSmokeRunner {
     stagedFiles.add(staged); staged.setReadable(true, false);
     final AppModel.Source[] holder = new AppModel.Source[1];
     instrumentation.runOnMainSync(() -> {
-      holder[0] = model.add(Uri.fromFile(staged), name);
+      holder[0] = model.fromGallery(Uri.fromFile(staged), name);
       holder[0].selected = true;
       model.inspect(holder[0]);
       activity.refresh();
@@ -200,75 +215,66 @@ final class UiSmokeRunner {
     checks.put(item);
   }
 
-  private void filesPageChecks(AppModel.Source hdr) throws Exception {
-    require("FILES tab visible", tagVisible("files_tab"));
-    require("Reset settings button is present on FILES", tagVisible("reset_settings"));
-    require("OUTPUT folder control visible", tagVisible("output_format"));
-    require("FILES add control visible", tagVisible("add_files"));
-    require("FILES queue control visible", tagVisible("add_to_queue"));
-    final boolean[] sourceVisible = new boolean[1], sourceInViewport = new boolean[1];
-    instrumentation.runOnMainSync(() -> {
-      View sourceName = findText(activity.getWindow().getDecorView(), hdr.name);
-      sourceVisible[0] = sourceName != null && sourceName.getVisibility() == View.VISIBLE;
-      Rect rect = new Rect(); sourceInViewport[0] = sourceName != null && sourceName.getGlobalVisibleRect(rect) && rect.height() > 0;
-    });
-    require("Staged source name visible", sourceVisible[0]);
-    require("Source row in visible lower FILES region", sourceInViewport[0]);
-    measureFilesLayout(hdr.name);
-    require("Preview has not queued or created output", model.tasks.isEmpty());
-    saveScreenshot("ui-smoke-files.png");
+  private PickerFiles.Item photo(AppModel.Source s) {
+    return new PickerFiles.Item(s.uri,s.name,false,0,0,null,null);
   }
 
-  private void formatQualityChecks() throws Exception {
+  private View activeRoot() {
+    if (activity.exportDialog != null) return activity.exportDialog.getWindow().getDecorView();
+    if (activity.tasksDialog != null) return activity.tasksDialog.getWindow().getDecorView();
+    return activity.getWindow().getDecorView();
+  }
+
+  private void formatQualityChecks(AppModel.Source hdr) throws Exception {
     JSONArray formatResults = new JSONArray();
     try {
-      for (int format = 0; format <= 5; format++) {
+      for (int format : new int[]{0,1,2,3,4,5,Options.EXR,Options.HEIF}) {
         final int selected = format;
         instrumentation.runOnMainSync(() -> {
           activity.current = Options.defaults(selected);
           if (selected == 2) activity.current.compressed = false;
-          activity.renderInline();
+          activity.exportGallery(java.util.Collections.singletonList(photo(hdr)));
         });
         instrumentation.waitForIdleSync();
+        require("Export controls present", tagVisible("reset_settings") && tagVisible("output_format")
+            && tagVisible("output_suffix") && tagVisible("add_to_queue"));
         QualitySample q = awaitLayout(() -> {
-          View seek = findTag(activity.getWindow().getDecorView(), "output_quality");
-          View outputArea = findTag(activity.getWindow().getDecorView(), "output_region");
+          View seek = findTag(activeRoot(), "output_quality");
+          View outputArea = activeRoot();
           if (seek == null || outputArea == null || seek.getHeight() == 0 || !seek.isAttachedToWindow()
               || outputArea.getHeight() == 0 || !outputArea.isAttachedToWindow()) return null;
           android.graphics.Rect actual = new android.graphics.Rect(), output = new android.graphics.Rect();
           boolean visible = seek.getGlobalVisibleRect(actual);
           boolean withinOutput = outputArea.getGlobalVisibleRect(output) && output.contains(actual);
           int fullyVisible = visible && actual.height() == seek.getHeight() && withinOutput ? 1 : 0;
-          View lossless = findTag(activity.getWindow().getDecorView(), "output_lossless");
-          View compression = findTag(activity.getWindow().getDecorView(), "output_compression");
+          View lossless = findTag(activeRoot(), "output_lossless");
+          View compression = findTag(activeRoot(), "output_compression");
           int losslessEnabled = lossless != null && lossless.isEnabled() ? 1 : 0;
           int losslessChecked = lossless instanceof android.widget.CheckBox && ((android.widget.CheckBox) lossless).isChecked() ? 1 : 0;
           int compressionEnabled = compression != null && compression.isEnabled() ? 1 : 0;
           return new QualitySample(fullyVisible == 1, seek.isEnabled(), losslessEnabled == 1,
               losslessChecked == 1, compressionEnabled == 1);
         });
-        boolean expectQualityEnabled = selected == 0 || selected == 1 || selected == 5;
+        boolean expectQualityEnabled = selected == 0 || selected == 1 || selected == 5 || selected == Options.EXR || selected == Options.HEIF;
         require("Format " + selected + " quality fully visible in OUTPUT", q.visible);
         require("Format " + selected + " quality enabled state", q.enabled == expectQualityEnabled);
-        if (selected == 1 || selected == 2 || selected == 3 || selected == 5) {
-          String secondTag = selected == 2 ? "output_compression" : "output_transfer";
-          require("Format " + selected + " keeps paired options in two columns", hasTwoColumnPair("output_gamut", secondTag));
-        } else if (selected == 0) {
-          require("Format 0 keeps paired gain map options in two columns",
-              hasTwoColumnPair("output_scale", "output_channels"));
-        }
-        if (selected == 1 || selected == 2) {
+        if (selected == 1 || selected == 3 || selected == 5 || selected == Options.HEIF)
+          require("Gamut and transfer share a row", hasTwoColumnPair("output_gamut","output_transfer"));
+        if (selected == 0)
+          require("Gain map options present",tagVisible("output_scale") && tagVisible("output_channels"));
+        if (selected == 1 || selected == 2 || selected == Options.EXR)
           require("Format " + selected + " lossless forced and locked", !q.losslessEnabled && q.losslessChecked);
-        }
         if (selected == 3 || selected == 4)
           require("Format " + selected + " lossless default disables quality", q.losslessEnabled && q.losslessChecked);
         if (selected == 2) require("Uncompressed TIFF disables quality", !q.enabled && q.compressionEnabled);
+        instrumentation.runOnMainSync(activity.exportDialog::dismiss);
+        instrumentation.waitForIdleSync();
         formatResults.put(new JSONObject().put("format", selected).put("qualityVisible", q.visible)
             .put("qualityEnabled", q.enabled).put("losslessEnabled", q.losslessEnabled)
             .put("losslessChecked", q.losslessChecked).put("compressionEnabled", q.compressionEnabled));
       }
     } finally {
-      instrumentation.runOnMainSync(() -> { activity.current = Options.defaults(0); activity.renderInline(); });
+      instrumentation.runOnMainSync(() -> { activity.current = Options.defaults(0); });
       instrumentation.waitForIdleSync();
     }
     report.put("formatQualityChecks", formatResults);
@@ -287,7 +293,7 @@ final class UiSmokeRunner {
       modelTasksBefore = new ArrayList<>(model.tasks);
       for (AppModel.Task task : smokeTasks) taskOptionsBefore.add(task.options.save().toString());
     }
-    require("Reset settings button is hidden on TASKS", !tagVisible("reset_settings") && !tagged("reset_settings").isEnabled());
+    require("Reset settings button is hidden on TASKS", awaitLayout(() -> findTag(activeRoot(),"reset_settings") == null));
     Options custom0 = Options.defaults(0);
     custom0.quality = 61; custom0.scale = 4; custom0.channels = 1;
     custom0.exif = false; custom0.xmp = false;
@@ -295,7 +301,7 @@ final class UiSmokeRunner {
     custom5.quality = 47; custom5.gamut = "p3"; custom5.transfer = 1; custom5.exif = false; custom5.xmp = false;
     prefs.edit().putInt("format", 5).putString("options_0", custom0.save().toString())
         .putString("options_5", custom5.save().toString()).commit();
-    instrumentation.runOnMainSync(() -> { activity.current = custom5.copy(); activity.renderInline(); });
+    instrumentation.runOnMainSync(() -> { activity.current = custom5.copy(); });
     instrumentation.waitForIdleSync();
     instrumentation.runOnMainSync(activity::resetOutputSettings);
     instrumentation.waitForIdleSync();
@@ -310,7 +316,7 @@ final class UiSmokeRunner {
     require("Reset preserves output folder", folderBefore.equals(prefs.getString("folder", ""))
         && (folderBefore.isEmpty() || folderBefore.equals(activity.folder.toString())));
     require("Reset preserves explicit language choice", languageBefore.equals(UiStrings.language(context)));
-    require("Reset leaves Files/Tasks and task options unchanged", activity.tasksSelected
+    require("Reset preserves sources and queued tasks", activity.tasksSelected
         && sameReferences(sourcesBefore, model.sources) && sameReferences(modelTasksBefore, model.tasks)
         && sameReferences(tasksBefore, smokeTasks));
     synchronized (model) {
@@ -325,8 +331,8 @@ final class UiSmokeRunner {
     for (int retry = 0; retry < 12 && !result[0]; retry++) {
       instrumentation.waitForIdleSync();
       instrumentation.runOnMainSync(() -> {
-        View first = findTag(activity.getWindow().getDecorView(), firstTag);
-        View second = findTag(activity.getWindow().getDecorView(), secondTag);
+        View first = findTag(activeRoot(), firstTag);
+        View second = findTag(activeRoot(), secondTag);
         if (first == null || second == null || first.getWidth() == 0 || second.getWidth() == 0) return;
         View firstCell = (View) first.getParent(), secondCell = (View) second.getParent();
         View pair = (View) firstCell.getParent();
@@ -348,32 +354,26 @@ final class UiSmokeRunner {
   }
 
   private void inspectCheck(AppModel.Source hdr) throws Exception {
-    clickInSourceRow(hdr.name, "source_inspect");
-    waitUi(250);
-    require("Inspector selected source", activity.activeSource == hdr && hdr.info != null);
-    require("Inspector native asset kind", hdr.info.optString("assetKind").equals("gain-map-hdr") || hdr.info.optString("assetKind").equals("direct-hdr"));
-    final boolean[] dialogDetailsVisible = new boolean[1];
-    instrumentation.runOnMainSync(() -> {
-      TextView content = activity.details;
-      if (content == null || !content.isAttachedToWindow()) return;
-      View dialogRoot = content.getRootView();
-      View title = findText(dialogRoot, UiStrings.get(context, "SOURCE INSPECTOR"));
-      dialogDetailsVisible[0] = title != null && content.getText().toString().contains(hdr.name);
+    instrumentation.runOnMainSync(() -> activity.inspectGallery(photo(hdr)));
+    View details = awaitLayout(() -> {
+      View root = activity.photoDetails.getWindow().getDecorView();
+      View title = findText(root,UiStrings.get(context,"SOURCE INSPECTOR"));
+      return title != null && ((View)title.getParent()).isShown() ? root : null;
     });
-    require("Inspector dialog exposes source details", dialogDetailsVisible[0]);
-    checks.put(new JSONObject().put("inspector", hdr.name).put("assetKind", hdr.info.optString("assetKind")));
-    final View[] dialogButton = new View[1];
-    instrumentation.runOnMainSync(() -> {
-      if (activity.details != null) dialogButton[0] = activity.details.getRootView().findViewById(android.R.id.button1);
-    });
-    require("Inspector close button found in dialog window", dialogButton[0] != null);
-    click(dialogButton[0]);
+    require("Details identify the selected source",findText(details,hdr.name) != null);
+    require("Inspector native asset kind", hdr.info.optString("assetKind").equals("gain-map-hdr")
+        || hdr.info.optString("assetKind").equals("direct-hdr"));
+    View reportView = findTag(details,"inspector_report");
+    require("Inspector starts collapsed",reportView.getVisibility() == View.GONE);
+    click((View)findText(details,UiStrings.get(context,"SOURCE INSPECTOR")).getParent());
+    require("Expanded inspector shows metadata",reportView.isShown() && ((ViewGroup)reportView).getChildCount() > 0);
+    instrumentation.runOnMainSync(activity.photoDetails::dismiss);
     waitUi(200);
   }
 
   private void previewCheck(AppModel.Source hdr) throws Exception {
     final Instrumentation.ActivityMonitor monitor = instrumentation.addMonitor(HdrPreviewActivity.class.getName(), null, false);
-    clickInSourceRow(hdr.name, "source_preview");
+    instrumentation.runOnMainSync(() -> activity.editGallery(photo(hdr)));
     Activity preview = instrumentation.waitForMonitorWithTimeout(monitor, 10000);
     instrumentation.removeMonitor(monitor);
     require("Native preview activity launched", preview instanceof HdrPreviewActivity);
@@ -403,12 +403,12 @@ final class UiSmokeRunner {
     }
   }
 
-  private void tabRoundTrip() throws Exception {
-    clickTag("tasks_tab");
-    require("TASKS page visible", activity.tasksPage.getVisibility() == View.VISIBLE && activity.filesPage.getVisibility() != View.VISIBLE);
-    clickTag("files_tab");
-    require("FILES page visible after round trip", activity.filesPage.getVisibility() == View.VISIBLE && activity.tasksPage.getVisibility() != View.VISIBLE);
-    checks.put(new JSONObject().put("tabs", "FILES↔TASKS"));
+  private void tasksRoundTrip() throws Exception {
+    clickTag("open_tasks");
+    require("Tasks open above gallery",activity.tasksSelected && tagVisible("start_all"));
+    instrumentation.runOnMainSync(activity.tasksDialog::dismiss);
+    instrumentation.waitForIdleSync();
+    require("Back to gallery",!activity.tasksSelected && tagVisible("open_tasks"));
   }
 
   private void orderSmokeSourcesFailureFirst(AppModel.Source hdr, AppModel.Source sdr, AppModel.Source corrupt) {
@@ -422,17 +422,21 @@ final class UiSmokeRunner {
   }
 
   private void addQueueAndStart() throws Exception {
+    ArrayList<PickerFiles.Item> batch = new ArrayList<>();
+    for (AppModel.Source source : model.sources) if (addedSources.contains(source)) batch.add(photo(source));
+    instrumentation.runOnMainSync(() -> activity.exportGallery(batch));
+    instrumentation.waitForIdleSync();
     clickTag("add_to_queue");
     waitUi(200);
-    clickTag("tasks_tab");
-    require("TASKS tab visible after queue add", activity.tasksPage.getVisibility() == View.VISIBLE);
+    clickTag("open_tasks");
+    require("Tasks visible after queue add", activity.tasksPage.getVisibility() == View.VISIBLE);
     synchronized (model) {
       for (AppModel.Task task : model.tasks) {
         require("Smoke output name has prefix", task.filename.startsWith("HDRBridge_UI_Smoke_"));
         smokeTasks.add(task);
       }
     }
-    require("Tasks created", !smokeTasks.isEmpty());
+    require("One task per selected file", smokeTasks.size() == batch.size() && !smokeTasks.isEmpty());
     require("TASKS remove control visible", tagVisible("remove_all"));
     require("Start all control visible", tagVisible("start_all"));
     require("One progress indicator per task", countProgress(activity.taskList) == smokeTasks.size());
@@ -509,44 +513,22 @@ final class UiSmokeRunner {
     instrumentation.runOnMainSync(activity::refresh);
   }
 
-  private void languageDraftCheck() throws Exception {
-    final boolean[] retained = new boolean[1];
+  private void languageCheck() throws Exception {
+    clickTag("settings_toggle");
+    final String original = UiStrings.language(context);
     instrumentation.runOnMainSync(() -> {
-      android.widget.EditText suffix = (android.widget.EditText) findTag(activity.getWindow().getDecorView(), "output_suffix");
-      View format = findTag(activity.getWindow().getDecorView(), "output_format");
-      Options options = activity.current;
-      String original = suffix.getText().toString();
-      try {
-        String draft = "_双语?unfinished";
-        suffix.setText(draft); suffix.setSelection(3);
-        String language = UiStrings.language(context);
-        String targetLanguage = "ru".equals(language) ? "en" : "ru";
-        View title = findTag(activity.getWindow().getDecorView(), "settings_toggle");
-        title.performClick();
-        android.widget.Spinner languages = settingsLanguage();
-        boolean menuCorrect = languages.getCount() == 6
-            && "English".equals(languages.getItemAtPosition(0))
-            && "Español".equals(languages.getItemAtPosition(1))
-            && "Français".equals(languages.getItemAtPosition(2))
-            && "Русский".equals(languages.getItemAtPosition(3))
-            && "日本語".equals(languages.getItemAtPosition(4))
-            && "简体中文".equals(languages.getItemAtPosition(5))
-            && languages.getSelectedItemPosition() == UiStrings.indexOf(language);
-        applyLanguage(targetLanguage);
-        retained[0] = menuCorrect && activity.current == options && draft.equals(activity.current.suffix)
-            && suffix == findTag(activity.getWindow().getDecorView(), "output_suffix")
-            && format == findTag(activity.getWindow().getDecorView(), "output_format")
-            && draft.contentEquals(suffix.getText()) && suffix.getSelectionStart() == 3
-            && targetLanguage.equals(UiStrings.language(context)) && "HDR Bridge".contentEquals(((TextView) title).getText());
-        title.performClick();
-        applyLanguage(targetLanguage);
-        retained[0] &= targetLanguage.equals(UiStrings.language(context)) && draft.contentEquals(suffix.getText());
-        title.performClick();
-        applyLanguage(language);
-        retained[0] &= language.equals(UiStrings.language(context));
-      } finally { suffix.setText(original); }
+      android.widget.Spinner languages = settingsLanguage();
+      if (languages.getCount() != UiStrings.LANGUAGE_NAMES.length
+          || languages.getSelectedItemPosition() != UiStrings.indexOf(original))
+        throw new AssertionError("Unexpected language selection");
+      for (int i=0;i<languages.getCount();i++)
+        if (!UiStrings.LANGUAGE_NAMES[i].equals(languages.getItemAtPosition(i)))
+          throw new AssertionError("Unexpected language at " + i);
+      applyLanguage("ru".equals(original) ? "en" : "ru");
     });
-    require("Language toggle preserves unfinished editable draft and original controls", retained[0]);
+    clickTag("settings_toggle");
+    instrumentation.runOnMainSync(() -> applyLanguage(original));
+    require("Language round trip returns to gallery",tagVisible("open_tasks"));
   }
 
   private void languageRoundTripPreservesState(String phase) throws Exception {
@@ -562,22 +544,17 @@ final class UiSmokeRunner {
         ArrayList<Object> sourceObjects = new ArrayList<>();
         for (AppModel.Source source : sources) sourceObjects.add(source.info);
         String state = languageState();
-        View format = findTag(activity.getWindow().getDecorView(), "output_format");
-        View suffix = findTag(activity.getWindow().getDecorView(), "output_suffix");
-        View title = findTag(activity.getWindow().getDecorView(), "settings_toggle");
-        title.performClick();
+        activity.showSettings(null);
         applyLanguage("zh-CN".equals(language) ? "en" : "zh-CN");
         boolean translated = !language.equals(UiStrings.language(context))
-            && UiStrings.get(context, "Reset settings").contentEquals(
-                ((TextView) findTag(activity.getWindow().getDecorView(), "reset_settings")).getText());
-        title.performClick();
+            && UiStrings.get(context, model.running ? "Stop" : "Start all").contentEquals(activity.startButton.getText());
+        activity.showSettings(null);
         applyLanguage(language);
         retained[0] = translated && language.equals(UiStrings.language(context)) && current == activity.current
             && options.equals(current.save().toString()) && page == activity.tasksSelected
             && running == model.running && cancelled == model.cancelled && state.equals(languageState())
             && sameReferences(tasks, model.tasks) && sameReferences(sources, model.sources)
-            && format == findTag(activity.getWindow().getDecorView(), "output_format")
-            && suffix == findTag(activity.getWindow().getDecorView(), "output_suffix") && !activity.isFinishing();
+            && !activity.isFinishing();
         for (int i = 0; i < sources.size(); i++)
           retained[0] &= sources.get(i).info == sourceObjects.get(i);
       } catch (Exception error) { retained[0] = false; }
@@ -647,70 +624,16 @@ final class UiSmokeRunner {
     if (name.endsWith("finished.png")) report.put("finishedScreenshot", output.getAbsolutePath());
   }
 
-  private void measureFilesLayout(String sourceName) throws Exception {
-    LayoutSample sample = awaitLayout(() -> {
-      View add = findTag(activity.getWindow().getDecorView(), "add_files");
-      View queue = findTag(activity.getWindow().getDecorView(), "add_to_queue");
-      View sourceLabel = findText(activity.getWindow().getDecorView(), sourceName);
-      View sourceRow = sourceLabel;
-      while (sourceRow != null && findTag(sourceRow, "source_preview") == null) sourceRow = (View) sourceRow.getParent();
-      View preview = sourceRow == null ? null : findTag(sourceRow, "source_preview");
-      View inspect = sourceRow == null ? null : findTag(sourceRow, "source_inspect");
-      if (add == null || queue == null || preview == null || inspect == null
-          || add.getHeight() == 0 || queue.getHeight() == 0 || preview.getHeight() == 0 || inspect.getHeight() == 0
-          || activity.filesScroll.getHeight() == 0 || !add.isAttachedToWindow() || !queue.isAttachedToWindow()
-          || !preview.isAttachedToWindow() || !inspect.isAttachedToWindow() || !activity.filesScroll.isAttachedToWindow()) return null;
-      View addRow = (View) add.getParent(), queueRow = (View) queue.getParent();
-      int[] previewXY = new int[2], inspectXY = new int[2];
-      preview.getLocationOnScreen(previewXY); inspect.getLocationOnScreen(inspectXY);
-      int addGap = activity.filesScroll.getTop() - addRow.getBottom();
-      int queueGap = queueRow.getTop() - activity.filesScroll.getBottom();
-      return new LayoutSample(addGap, queueGap, preview.getHeight(), inspect.getHeight(),
-          Math.abs(previewXY[1] - inspectXY[1]));
-    });
-    double density = context.getResources().getDisplayMetrics().density;
-    JSONObject m = new JSONObject();
-    m.put("files.addToScrollGapDp", sample.firstGap / density);
-    m.put("files.scrollToQueueGapDp", sample.secondGap / density);
-    m.put("files.previewHeightDp", sample.previewHeight / density);
-    m.put("files.inspectHeightDp", sample.inspectHeight / density);
-    m.put("files.previewInspectTopDeltaDp", sample.actionsTopDelta / density);
-    JSONObject layout = report.optJSONObject("layoutMetrics"); if (layout == null) layout = new JSONObject();
-    layout.put("files", m); report.put("layoutMetrics", layout);
-    require("Files scroll separated from Add files by >=4dp", sample.firstGap >= context.getResources().getDisplayMetrics().density * 4);
-    require("Add queue separated from files scroll by >=6dp", sample.secondGap >= context.getResources().getDisplayMetrics().density * 6);
-    require("Preview and Inspect heights equal", sample.previewHeight == sample.inspectHeight);
-    require("Preview and Inspect heights are 32dp", sample.previewHeight == Math.round(32 * density));
-    require("Preview and Inspect controls share vertical alignment", sample.actionsTopDelta <= 1);
-  }
-
   private void measureTasksLayout() throws Exception {
-    LayoutSample sample = awaitLayout(() -> {
-      View remove = findTag(activity.getWindow().getDecorView(), "remove_all");
-      View start = findTag(activity.getWindow().getDecorView(), "start_all");
-      if (remove == null || start == null || remove.getHeight() == 0 || start.getHeight() == 0 || activity.tasksScroll.getHeight() == 0
-          || !remove.isAttachedToWindow() || !start.isAttachedToWindow() || !activity.tasksScroll.isAttachedToWindow()) return null;
-      View removeRow = (View) remove.getParent();
-      View tabsRow = (View) activity.filesTab.getParent();
-      int[] barXY = new int[2], tabsXY = new int[2];
-      removeRow.getLocationOnScreen(barXY); tabsRow.getLocationOnScreen(tabsXY);
-      int globalBarBottom = barXY[1] + removeRow.getHeight();
-      int globalTabsTop = tabsXY[1];
-      return new LayoutSample(removeRow.getTop() - activity.tasksScroll.getBottom(),
-          globalTabsTop - globalBarBottom, remove.getHeight(), start.getHeight(), Math.abs(remove.getHeight() - start.getHeight()));
+    int[] bounds = awaitLayout(() -> {
+      View remove = findTag(activeRoot(),"remove_all"), start = findTag(activeRoot(),"start_all");
+      if (remove == null || start == null || remove.getHeight()==0 || start.getHeight()==0) return null;
+      Rect a = new Rect(), b = new Rect();
+      if (!remove.getGlobalVisibleRect(a) || !start.getGlobalVisibleRect(b)) return null;
+      return new int[]{a.height(),b.height(),Rect.intersects(a,b) ? 1 : 0,activity.tasksScroll.getHeight()};
     });
-    double density = context.getResources().getDisplayMetrics().density;
-    JSONObject m = new JSONObject();
-    m.put("tasks.scrollToBottomBarGapDp", sample.firstGap / density);
-    m.put("tasks.bottomBarToTabsGapDp", sample.secondGap / density);
-    m.put("tasks.removeAllHeightDp", sample.previewHeight / density);
-    m.put("tasks.startAllHeightDp", sample.inspectHeight / density);
-    JSONObject layout = report.optJSONObject("layoutMetrics"); if (layout == null) layout = new JSONObject();
-    layout.put("tasks", m); report.put("layoutMetrics", layout);
-    require("Tasks scroll separated from bottom bar by >=6dp", sample.firstGap >= density * 6);
-    require("Bottom bar separated from tabs by >=4dp", sample.secondGap >= density * 4);
-    require("Remove all and Start all heights equal", sample.actionsTopDelta == 0);
-    require("Queue buttons are 36dp", sample.previewHeight == Math.round(36 * density));
+    require("Queue buttons are visible and separate",bounds[0] == bounds[1] && bounds[2] == 0);
+    require("Tasks have room to scroll",bounds[3] > 0);
   }
 
   private <T> T awaitLayout(java.util.concurrent.Callable<T> capture) throws Exception {
@@ -726,13 +649,6 @@ final class UiSmokeRunner {
     throw new IOException("Layout remained unmeasured after short wait");
   }
 
-  private static final class LayoutSample {
-    final int firstGap, secondGap, previewHeight, inspectHeight, actionsTopDelta;
-    LayoutSample(int firstGap, int secondGap, int previewHeight, int inspectHeight, int actionsTopDelta) {
-      this.firstGap = firstGap; this.secondGap = secondGap; this.previewHeight = previewHeight;
-      this.inspectHeight = inspectHeight; this.actionsTopDelta = actionsTopDelta;
-    }
-  }
   private static final class QualitySample {
     final boolean visible, enabled, losslessEnabled, losslessChecked, compressionEnabled;
     QualitySample(boolean visible, boolean enabled, boolean losslessEnabled, boolean losslessChecked, boolean compressionEnabled) {
@@ -743,7 +659,7 @@ final class UiSmokeRunner {
 
   private View tagged(String tag) {
     final View[] result = new View[1];
-    instrumentation.runOnMainSync(() -> result[0] = findTag(activity.getWindow().getDecorView(), tag));
+    instrumentation.runOnMainSync(() -> result[0] = findTag(activeRoot(), tag));
     if (result[0] == null) throw new IllegalStateException("Missing view tag: " + tag);
     return result[0];
   }
@@ -754,16 +670,6 @@ final class UiSmokeRunner {
     instrumentation.runOnMainSync(() -> clicked[0] = view.performClick());
     require("View click accepted: " + view.getTag(), clicked[0]);
     waitUi(120);
-  }
-  private void clickInSourceRow(String name, String tag) throws Exception {
-    final View[] target = new View[1];
-    instrumentation.runOnMainSync(() -> {
-      View row = findText(activity.getWindow().getDecorView(), name);
-      while (row != null && findTag(row, tag) == null) row = (View) row.getParent();
-      if (row != null) target[0] = findTag(row, tag);
-    });
-    require("Source action found: " + tag, target[0] != null);
-    click(target[0]);
   }
   private static View findTag(View root, String tag) {
     if (tag.equals(root.getTag())) return root;
@@ -798,6 +704,7 @@ final class UiSmokeRunner {
     int index = UiStrings.indexOf(language);
     spinner.setSelection(index, true);
     spinner.getOnItemSelectedListener().onItemSelected(spinner, spinner.getSelectedView(), index, index);
-    activity.settingsDialog.getWindow().getDecorView().findViewWithTag("settings_save").performClick();
+    if (!language.equals(UiStrings.language(context))) throw new AssertionError("Language was not applied immediately");
+    activity.settingsDialog.cancel();
   }
 }

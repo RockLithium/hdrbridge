@@ -41,7 +41,6 @@ final class FramePrefs {
     }
   }
   private static final String KEY="frame_presets";
-  boolean changed(SharedPreferences p) { return pack()!=p.getLong(KEY,new FramePrefs().pack()); }
   void load(SharedPreferences p) { unpack(p.getLong(KEY,new FramePrefs().pack())); }
   void store(SharedPreferences p) { p.edit().putLong(KEY,pack()).apply(); }
   void read(JSONObject j) {

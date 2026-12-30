@@ -19,6 +19,12 @@ public class MainActivity extends Activity {
   private static final String[] GAIN_MAP_GAMUT_CODES = {"p3", "rec2020"};
   int pendingStart = -2;
   AppModel model;
+  Gallery gallery;
+  GalleryExport exportDialog;
+  PhotoDetails photoDetails;
+  Dialog tasksDialog;
+  private int[] pendingBatch;
+  private TextView taskHeading;
   android.content.SharedPreferences prefs;
   Uri folder;
   Options current;
@@ -39,19 +45,10 @@ public class MainActivity extends Activity {
   String t(String english) { return UiStrings.get(this, english); }
   String tf(String english, Object... args) { return UiStrings.format(this, english, args); }
   void text(TextView view, String english, Object... args) { UiStrings.bind(view, english, args); }
-  String previewLanguage;
-  private static int pendingAppearance = -1;
-  int appearance;
-  void previewAppearance(int mode) {
-    if (mode == appearance) return;
-    recreate();
-  }
-
   void setLanguage(String language) {
     if (UiStrings.indexOf(language) < 0) return;
     if (language.equals(UiStrings.language(this))) return;
-    // Relabel in place to preserve drafts, selections and running jobs.
-    previewLanguage = language;
+    getSharedPreferences(UiStrings.PREFERENCES, 0).edit().putString(UiStrings.LANGUAGE, language).apply();
     UiStrings.refresh(this);
     View title = getWindow().getDecorView().findViewWithTag("settings_toggle");
     if (title != null) title.setContentDescription(t("Settings"));
@@ -67,16 +64,44 @@ public class MainActivity extends Activity {
 
   @Override protected void attachBaseContext(Context base) {
     super.attachBaseContext(base);
-    appearance = pendingAppearance >= 0 ? pendingAppearance :
-        base.getSharedPreferences(UiStrings.PREFERENCES, 0).getInt("appearance", 0);
-    pendingAppearance = -1;
-    UiStyle.applyAppearance(this, appearance);
+    UiStyle.applyAppearance(this, base);
+  }
+
+  @Override public void onTrimMemory(int level) {
+    super.onTrimMemory(level);
+    if (gallery != null && level >= TRIM_MEMORY_BACKGROUND) gallery.releaseDetail();
+  }
+
+  @Override public Object onRetainNonConfigurationInstance() {
+    return gallery == null ? null : gallery.actions;
+  }
+
+  @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+    super.onConfigurationChanged(config);
+    if (gallery == null) return;
+    gallery.configure();
+    boolean land = landscapeLayout();
+    if (tasksDialog != null && (tasksPage.getOrientation() == LinearLayout.HORIZONTAL) != land) {
+      int y = tasksScroll.getScrollY();
+      taskHeading.setTextSize(land ? 18 : 20);
+      tasksPage.removeAllViews();
+      tasksPage.setOrientation(land ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+      buildTasks(land);
+      refresh();
+      ScrollView scroll = tasksScroll;
+      scroll.post(() -> scroll.scrollTo(0, y));
+    }
+    if (settingsDialog != null) settingsDialog.configure(land);
+    if (exportDialog != null) exportDialog.configure(land);
+    if (photoDetails != null) photoDetails.resize();
   }
 
   @Override protected void onDestroy() {
-    pendingAppearance = isChangingConfigurations() && settingsDialog != null && settingsDialog.isShowing()
-        ? settingsDialog.appearance.getSelectedItemPosition() : -1;
     if (settingsDialog != null) settingsDialog.dismiss();
+    if (tasksDialog != null) tasksDialog.dismiss();
+    if (exportDialog != null) exportDialog.dismiss();
+    if (photoDetails != null) photoDetails.dismiss();
+    if (gallery != null) gallery.destroy();
     super.onDestroy();
   }
 
@@ -94,14 +119,15 @@ public class MainActivity extends Activity {
 
   @Override
   public void onCreate(Bundle state) {
+    // After process death, a launcher restart gets a fresh Photos page. Configuration
+    // changes keep the browser, and an external viewer always reopens its own intent.
+    if (state != null && getLastNonConfigurationInstance() == null && !(this instanceof OpenImageActivity)
+        && state.containsKey("gallery")) state = null;
     super.onCreate(state);
     if (Build.VERSION.SDK_INT >= 27 && (getResources().getConfiguration().uiMode
         & android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_NO) {
       View decor = getWindow().getDecorView();
       decor.setSystemUiVisibility(decor.getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-    }
-    if (state != null && state.containsKey("settingsFormat")) {
-      previewLanguage = state.getString("settingsLanguage");
     }
     UiStrings.language(this);
     if (state != null) {
@@ -121,15 +147,32 @@ public class MainActivity extends Activity {
     String f = prefs.getString("folder", "");
     if (!f.isEmpty())
       folder = Uri.parse(f);
-    build();
-    if (state != null && state.containsKey("settingsFormat")) {
+    fullVersion = BuildConfig.VERSION_NAME;
+    shortVersion = fullVersion.split("-", 2)[0];
+    gallery = new Gallery(this, state == null ? null : state.getBundle("gallery"));
+    if (state != null) {
+      pendingBatch = state.getIntArray("pendingBatch");
+      if (state.containsKey("exportDialog")) {
+        exportDialog = GalleryExport.restore(this, state.getBundle("exportDialog"));
+        if (exportDialog != null) exportDialog.show();
+      }
+    }
+    if (tasksSelected || (!gallery.external && getIntent().getBooleanExtra("tasks", false))) showTasks();
+    if (state != null && state.containsKey("settingsPage")) {
       showSettings(null);
-      settingsDialog.restore(state);
+      settingsDialog.selectPage(state.getInt("settingsPage"));
     }
   }
   @Override protected void onSaveInstanceState(Bundle state) {
     if (settingsDialog != null && settingsDialog.isShowing()) {
-      settingsDialog.saveDraft(state);
+      state.putInt("settingsPage", settingsDialog.page);
+    }
+    if (gallery != null) {
+      Bundle selection = new Bundle();
+      gallery.save(selection);
+      state.putBundle("gallery", selection);
+      state.putIntArray("pendingBatch", pendingBatch);
+      if (exportDialog != null) state.putBundle("exportDialog", exportDialog.saveDraft());
     }
     state.putInt("pendingStart", pendingStart);
     state.putBoolean("tasksSelected", tasksSelected);
@@ -137,16 +180,24 @@ public class MainActivity extends Activity {
   }
   @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
     super.onRequestPermissionsResult(request, permissions, grants);
+    if (gallery != null) gallery.permissionResult(request, permissions, grants);
     if (request != NOTIFICATIONS || pendingStart == -2) return;
     int next = pendingStart;
     pendingStart = -2;
-    if (next == -1) startQueue(null);
+    if (next == -3) {
+      List<AppModel.Task> batch = new ArrayList<>();
+      if (pendingBatch != null) for (int i : pendingBatch)
+        if (i >= 0 && i < model.tasks.size()) batch.add(model.tasks.get(i));
+      pendingBatch = null;
+      startBatch(batch);
+    } else if (next == -1) startQueue(null);
     else synchronized (model) { if (next >= 0 && next < model.tasks.size()) startQueue(model.tasks.get(next)); }
   }
   @Override
   protected void onResume() {
     super.onResume();
     resumed = true;
+    if (gallery != null) gallery.resume();
     model.listener = () -> handler.post(this::refresh);
     updates.setListener(() -> handler.post(() -> {
       if (resumed) {
@@ -165,6 +216,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onPause() {
     resumed = false;
+    if (gallery != null) gallery.pause();
     handler.removeCallbacks(automaticUpdateCheck);
     updates.setListener(null);
     if (updateDialog != null) { updateDialog.dismiss(); updateDialog = null; }
@@ -200,14 +252,23 @@ public class MainActivity extends Activity {
     updateDialog.show();
     refreshUpdate();
   }
+  void bindVersion(TextView version) {
+    versionView = version;
+    version.setTag("app_version");
+    version.setOnClickListener(v -> openUpdates());
+    version.setFocusable(true);
+    updateVersion();
+  }
+  private void updateVersion() {
+    if (versionView == null) return;
+    boolean available = updates.state == UpdateManager.State.AVAILABLE || updates.state == UpdateManager.State.READY;
+    versionView.setText(shortVersion + (available ? " •" : ""));
+    versionView.setContentDescription(fullVersion + ", " + t(available ? "update available" : "check for updates"));
+  }
   void refreshUpdate() {
     if (resumed) updates.launchConfirmation(this);
     UpdateManager.State state = updates.state;
-    boolean available = state == UpdateManager.State.AVAILABLE || state == UpdateManager.State.READY;
-    if (versionView != null) {
-      versionView.setText(shortVersion + (available ? " •" : ""));
-      versionView.setContentDescription(fullVersion + ", " + t(available ? "update available" : "check for updates"));
-    }
+    updateVersion();
     if (updateDialog == null || !updateDialog.isShowing()) return;
     String message = updates.message;
     UpdateManifest.Release release = updates.release;
@@ -234,9 +295,7 @@ public class MainActivity extends Activity {
             updateDialog.setMessage(t("Wait for inspection to finish before installing.")); return;
           }
         }
-        if (settingsDialog != null && settingsDialog.dirty())
-          settingsDialog.confirm(() -> updates.install(this));
-        else updates.install(this);
+        updates.install(this);
       });
     } else if (state == UpdateManager.State.INSTALLING && updates.canCancelInstall()) {
       text(action, "Cancel installation");
@@ -281,8 +340,6 @@ public class MainActivity extends Activity {
     identity.setGravity(Gravity.START | Gravity.BOTTOM);
     identity.addView(title);
     TextView version = new TextView(this);
-    versionView = version;
-    version.setTag("app_version");
     version.setTextSize(12);
     version.setTranslationY(-dp(1));
     version.setIncludeFontPadding(false);
@@ -292,9 +349,7 @@ public class MainActivity extends Activity {
     try {
       fullVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
       shortVersion = fullVersion.split("-", 2)[0];
-      version.setText(shortVersion);
-      version.setContentDescription(fullVersion + ", " + t("check for updates"));
-      version.setOnClickListener(v -> openUpdates());
+      bindVersion(version);
     } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
       version.setVisibility(View.GONE);
     }
@@ -397,6 +452,32 @@ public class MainActivity extends Activity {
     addToQueueBtn = (Button) r.getChildAt(0);
     addToQueueBtn.setTag("add_to_queue");
 
+    buildTasks(land);
+
+    r = row(root);
+    r.setBackground(UiStyle.shape(r, getColor(R.color.card_surface), 24));
+    r.setPadding(0, dp(2), 0, dp(2));
+    filesTab = new Button(this);
+    filesTab.setAllCaps(false);
+    filesTab.setMinHeight(0); filesTab.setMinimumHeight(0);
+    filesTab.setPadding(0, 0, 0, 0);
+    text(filesTab, "FILES");
+    filesTab.setTag("files_tab");
+    tasksTab = new Button(this);
+    tasksTab.setAllCaps(false);
+    tasksTab.setMinHeight(0); tasksTab.setMinimumHeight(0);
+    tasksTab.setPadding(0, 0, 0, 0);
+    text(tasksTab, "TASKS");
+    tasksTab.setTag("tasks_tab");
+    r.addView(filesTab, sizedButtonLayout(land ? 30 : 34));
+    r.addView(tasksTab, sizedButtonLayout(land ? 30 : 34));
+    filesTab.setOnClickListener(v -> showPage(false));
+    tasksTab.setOnClickListener(v -> showPage(true));
+    renderInline();
+    updateLookSummaries();
+    showPage(tasksSelected);
+  }
+  private void buildTasks(boolean land) {
     if (land) {
       tasksScroll = listPanel();
       LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(0, -1, 1.55f);
@@ -418,7 +499,7 @@ public class MainActivity extends Activity {
       tasksTitle.setOnClickListener(this::showSettings);
       LinearLayout.LayoutParams ttlp = new LinearLayout.LayoutParams(-1, -2);
       ttlp.bottomMargin = dp(6);
-      tasksRight.addView(tasksTitle, ttlp);
+      if (gallery == null) tasksRight.addView(tasksTitle, ttlp);
 
       summary = new TextView(this);
       summary.setTextSize(13);
@@ -467,7 +548,7 @@ public class MainActivity extends Activity {
       taskList = new LinearLayout(this);
       taskList.setOrientation(LinearLayout.VERTICAL);
       tasksScroll.addView(taskList);
-      r = row(tasksPage);
+      LinearLayout r = row(tasksPage);
       bottomBarSpacing(r);
       button(r, "Remove all", () -> {
         if (model.running) {
@@ -491,30 +572,12 @@ public class MainActivity extends Activity {
       });
     }
 
-    r = row(root);
-    r.setBackground(UiStyle.shape(r, getColor(R.color.card_surface), 24));
-    r.setPadding(0, dp(2), 0, dp(2));
-    filesTab = new Button(this);
-    filesTab.setAllCaps(false);
-    filesTab.setMinHeight(0); filesTab.setMinimumHeight(0);
-    filesTab.setPadding(0, 0, 0, 0);
-    text(filesTab, "FILES");
-    filesTab.setTag("files_tab");
-    tasksTab = new Button(this);
-    tasksTab.setAllCaps(false);
-    tasksTab.setMinHeight(0); tasksTab.setMinimumHeight(0);
-    tasksTab.setPadding(0, 0, 0, 0);
-    text(tasksTab, "TASKS");
-    tasksTab.setTag("tasks_tab");
-    r.addView(filesTab, sizedButtonLayout(land ? 30 : 34));
-    r.addView(tasksTab, sizedButtonLayout(land ? 30 : 34));
-    filesTab.setOnClickListener(v -> showPage(false));
-    tasksTab.setOnClickListener(v -> showPage(true));
-    renderInline();
-    updateLookSummaries();
-    showPage(tasksSelected);
   }
   void showPage(boolean tasks) {
+    if (gallery != null) {
+      if (tasks) showTasks();
+      return;
+    }
     tasksSelected = tasks;
     filesPage.setVisibility(tasks ? View.GONE : View.VISIBLE);
     tasksPage.setVisibility(tasks ? View.VISIBLE : View.GONE);
@@ -560,7 +623,7 @@ public class MainActivity extends Activity {
     edit.remove("format").remove("useSuffixGlobal").apply();
     current = Options.defaults(0);
     saveCurrent();
-    renderInline();
+    if (gallery == null) renderInline();
     updateLookSummaries();
   }
   void inlineChoice(LinearLayout parent, boolean cell, String label, String[] values, int index,
@@ -858,13 +921,7 @@ public class MainActivity extends Activity {
     p.addView(t);
   }
   void pick() {
-    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                   .setType("*/*")
-                   .addCategory(Intent.CATEGORY_OPENABLE)
-                   .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                   .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                       | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-    startActivityForResult(i, PICK);
+    startActivityForResult(new Intent(this, PickerActivity.class), PICK);
   }
   void pickFolder() {
     Intent i =
@@ -876,6 +933,7 @@ public class MainActivity extends Activity {
   @Override
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
+    if (gallery != null) gallery.activityResult(request, result, data);
     if (result != RESULT_OK || data == null)
       return;
     if (request == TREE) {
@@ -884,6 +942,7 @@ public class MainActivity extends Activity {
         persistTree(chosenFolder, data.getFlags());
         folder = chosenFolder;
         prefs.edit().putString("folder", folder.toString()).apply();
+        if (exportDialog != null) exportDialog.folderChosen();
       } catch (Exception e) {
         toast(AppModel.message(e));
       }
@@ -911,10 +970,10 @@ public class MainActivity extends Activity {
             }
             if (found == null) throw new IllegalStateException("Source no longer available");
             if (folder != null) {
-              synchronized (model) {
-                model.tasks.add(new AppModel.Task(found, opt.copy(), folder));
-              }
-              showPage(true);
+              AppModel.Task task = new AppModel.Task(found, opt.copy(), folder);
+              synchronized (model) { model.tasks.add(task); }
+              if (gallery == null) showPage(true);
+              else submitted(Collections.singletonList(task), data.getBooleanExtra("start_export", false));
             } else {
               toast("Select an output folder first");
             }
@@ -934,13 +993,10 @@ public class MainActivity extends Activity {
           uris.add(data.getClipData().getItemAt(i).getUri());
       } else if (data.getData() != null)
         uris.add(data.getData());
-      for (Uri u : uris) {
-        try {
-          getContentResolver().takePersistableUriPermission(
-              u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (Exception ignored) {
-        }
-        AppModel.Source s = model.add(u, displayName(u));
+      ArrayList<String> names = data.getStringArrayListExtra("names");
+      for (int i = 0; i < uris.size(); ++i) {
+        Uri u = uris.get(i);
+        AppModel.Source s = model.add(u, names != null && i < names.size() ? safeName(names.get(i)) : displayName(u));
         model.inspect(s);
       }
     }
@@ -1029,16 +1085,15 @@ public class MainActivity extends Activity {
     dialog.setOnDismissListener(d -> { activeSource = null; details = null; }); dialog.show();
   }
   void inspectView(AppModel.Source s) {
+    details.setText(s.name + "\n" + technicalInfo(s));
+  }
+  String technicalInfo(AppModel.Source s) {
     org.json.JSONObject j = s.info;
     if (j == null) {
-      details.setText(s.name + "\n"
-          + (s.inspecting             ? t("Inspecting…")
-                  : s.error.isEmpty() ? t("Waiting")
-                                      : t("Inspection failed: ") + t(s.error)));
-      return;
+      return s.inspecting ? t("Inspecting…")
+          : s.error.isEmpty() ? t("Waiting") : t("Inspection failed: ") + t(s.error);
     }
-    StringBuilder b = new StringBuilder(s.name)
-                          .append("\n")
+    StringBuilder b = new StringBuilder()
                           .append(j.optString("format"))
                           .append(" • ")
                           .append(j.optString("assetKind"))
@@ -1057,35 +1112,37 @@ public class MainActivity extends Activity {
     if (j.optBoolean("hasAlpha")) b.append(" • Alpha");
     if (j.has("inputInterpretation")) b.append("\n").append(t("Interpret Image")).append(" • ").append(j.optString("inputInterpretation"));
     if (j.has("signalWarning")) b.append("\n").append(j.optString("signalWarning"));
-    section(b, j, "resolvedColor", "Resolved color");
-    section(b, j, "nativeSignal", "Native color signal");
-    section(b, j, "iccSignal", "ICC profile signal");
-    section(b, j, "metadata", "Metadata status");
+    inspectorSections(j, (title,value) -> b.append("\n\n").append(title).append(": ").append(value));
+    return b.toString();
+  }
+
+  void inspectorSections(org.json.JSONObject j, java.util.function.BiConsumer<String,String> emit) {
+    section(emit, j, "resolvedColor", "Resolved color");
+    section(emit, j, "nativeSignal", "Native color signal");
+    section(emit, j, "iccSignal", "ICC profile signal");
+    section(emit, j, "metadata", "Metadata status");
     if (j.optBoolean("gainMapPresent")) {
-      b.append("\n").append(t("Gain map family")).append(": ").append(j.optString("gainMapFamily"));
-      section(b, j, "baseRendition", "Base rendition");
-      section(b, j, "gainMapSize", "Gain map size");
-      section(b, j, "gainMapLayout", "Gain map layout");
-      section(b, j, "gainMapMetadata", "Gain map metadata");
-      section(b, j, "reconstructedHdr", "Reconstructed HDR");
+      emit.accept(t("Gain map family"), j.optString("gainMapFamily"));
+      section(emit, j, "baseRendition", "Base rendition");
+      section(emit, j, "gainMapSize", "Gain map size");
+      section(emit, j, "gainMapLayout", "Gain map layout");
+      section(emit, j, "gainMapMetadata", "Gain map metadata");
+      section(emit, j, "reconstructedHdr", "Reconstructed HDR");
     }
-    details.setText(b.toString());
   }
-  void section(StringBuilder b, org.json.JSONObject root, String key, String title) {
+
+  private void section(java.util.function.BiConsumer<String,String> emit, org.json.JSONObject root,
+                       String key, String title) {
     org.json.JSONObject j = root.optJSONObject(key);
-    if (j == null)
-      return;
-    b.append("\n\n").append(t(title)).append(": ");
-    Iterator<String> keys = j.keys();
-    boolean first = true;
-    while (keys.hasNext()) {
+    if (j == null) return;
+    StringJoiner fields = new StringJoiner(" • ");
+    for (Iterator<String> keys = j.keys(); keys.hasNext();) {
       String k = keys.next();
-      if (!first)
-        b.append(" • ");
-      b.append(k).append(" ").append(j.optString(k));
-      first = false;
+      fields.add(k + " " + j.optString(k));
     }
+    emit.accept(t(title), fields.toString());
   }
+
   View deleteIconButton(String tag, Runnable action) {
     TextView close = new TextView(this);
     close.setText("×");
@@ -1105,16 +1162,22 @@ public class MainActivity extends Activity {
   void refresh() {
     if (settingsDialog != null) settingsDialog.refresh();
     updateLookSummaries();
-    if (sourceList == null)
-      return;
-    folderLabel.setText(folder == null ? t("Choose output folder") : tf("Save to: %s", folderName(folder)));
-    int filesY = filesScroll.getScrollY();
+    if (gallery != null) {
+      gallery.updateTasks();
+      if (activeSource != null && details != null) inspectView(activeSource);
+      if (exportDialog != null) exportDialog.refresh();
+      if (tasksDialog == null) return;
+    } else {
+      if (sourceList == null) return;
+      folderLabel.setText(folder == null ? t("Choose output folder") : tf("Save to: %s", folderName(folder)));
+      sourceList.removeAllViews();
+    }
+    int filesY = gallery == null ? filesScroll.getScrollY() : 0;
     int tasksY = tasksScroll.getScrollY();
-    sourceList.removeAllViews();
     taskList.removeAllViews();
     int ready = 0, done = 0, failed = 0, skipped = 0, cancelled = 0;
     synchronized (model) {
-      for (AppModel.Source s : model.sources) {
+      if (gallery == null) for (AppModel.Source s : model.sources) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(UiStyle.shape(box, getColor(R.color.card_surface), 12));
@@ -1269,9 +1332,9 @@ public class MainActivity extends Activity {
         box.setOnClickListener(v -> taskMenu(t));
       }
     }
-    filesScroll.post(() -> filesScroll.scrollTo(0, filesY));
+    if (gallery == null) filesScroll.post(() -> filesScroll.scrollTo(0, filesY));
     tasksScroll.post(() -> tasksScroll.scrollTo(0, tasksY));
-    if (activeSource != null && details != null) inspectView(activeSource);
+    if (gallery == null && activeSource != null && details != null) inspectView(activeSource);
     if (startButton.isActivated() != model.running
         || !(startButton.getBackground() instanceof android.graphics.drawable.RippleDrawable)) {
       startButton.setActivated(model.running);
@@ -1279,18 +1342,117 @@ public class MainActivity extends Activity {
           model.running ? R.color.on_error_container : R.color.on_primary_container);
     }
     text(startButton, model.running ? "Stop" : "Start all");
-    if (model.tasks.isEmpty()) text(tasksTab, "TASKS");
-    else text(tasksTab, "TASKS (%s)", model.tasks.size());
+    TextView taskTitle = gallery == null ? tasksTab : taskHeading;
+    if (model.tasks.isEmpty()) text(taskTitle, "TASKS");
+    else text(taskTitle, "TASKS (%s)", model.tasks.size());
     summary.setText(tf("Ready %s • Completed %s • Skipped %s • Failed %s • Cancelled %s",
         ready, done, skipped, failed, cancelled) + (model.running ? " • " + t("Running") : ""));
   }
-  void startQueue(AppModel.Task t) {
-    if (Build.VERSION.SDK_INT >= 33 &&
+  @Override public void onBackPressed() {
+    if (gallery != null) gallery.back();
+    else super.onBackPressed();
+  }
+
+  @Override protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    if (gallery != null && !gallery.external && intent.getBooleanExtra("tasks", false)) showTasks();
+  }
+
+  void showTasks() {
+    if (tasksDialog != null || isFinishing()) return;
+    getIntent().removeExtra("tasks");
+    tasksSelected = true;
+    Dialog dialog = tasksDialog = new Dialog(this, R.style.AppTheme);
+    dialog.getWindow().setWindowAnimations(R.style.SettingsMotion);
+    LinearLayout body = new LinearLayout(this);
+    body.setFitsSystemWindows(true);
+    body.setOrientation(LinearLayout.VERTICAL);
+    dialog.setContentView(body);
+    boolean land = landscapeLayout();
+    LinearLayout header = row(body);
+    header.setGravity(Gravity.CENTER_VERTICAL);
+    header.addView(gallery.icon("back", "Back", dialog::dismiss, getColor(R.color.button_text)), dp(48), dp(44));
+    taskHeading = new TextView(this);
+    taskHeading.setTextSize(land ? 18 : 20);
+    header.addView(taskHeading);
+    tasksPage = new LinearLayout(this);
+    tasksPage.setPadding(dp(12), 0, dp(12), dp(10));
+    tasksPage.setOrientation(land ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+    body.addView(tasksPage, new LinearLayout.LayoutParams(-1, 0, 1));
+    buildTasks(land);
+    dialog.setOnDismissListener(d -> {
+      tasksDialog = null;
+      tasksSelected = false;
+      tasksPage = taskList = null;
+    });
+    dialog.show();
+    refresh();
+  }
+
+  AppModel.Source gallerySource(PickerFiles.Item item) {
+    AppModel.Source source = model.fromGallery(item.uri, safeName(item.name));
+    if (gallery.external) source.temporaryGrant = true;
+    return source;
+  }
+
+  void inspectGallery(PickerFiles.Item item) {
+    if (photoDetails != null) return;
+    photoDetails = new PhotoDetails(this, item, gallerySource(item));
+    photoDetails.setOnDismissListener(d -> photoDetails = null);
+    photoDetails.show();
+  }
+
+  void editGallery(PickerFiles.Item item) {
+    preview(gallerySource(item));
+  }
+
+  void exportGallery(List<PickerFiles.Item> items) {
+    if (items.isEmpty() || exportDialog != null) return;
+    ArrayList<AppModel.Source> batch = new ArrayList<>();
+    for (PickerFiles.Item item : items) batch.add(gallerySource(item));
+    exportDialog = new GalleryExport(this, batch, current.copy());
+    exportDialog.show();
+  }
+
+  void submitted(List<AppModel.Task> batch, boolean now) {
+    for (AppModel.Task task : batch) model.keepTemporary(task.source);
+    refresh();
+    if (!now) {
+      toast("Added to queue");
+      return;
+    }
+    showTasks();
+    if (needsNotifications()) {
+      pendingBatch = new int[batch.size()];
+      for (int i = 0; i < batch.size(); i++) pendingBatch[i] = model.tasks.indexOf(batch.get(i));
+      requestNotifications(-3);
+    } else startBatch(batch);
+  }
+
+  private void startBatch(List<AppModel.Task> batch) {
+    try {
+      if (!model.startBatch(batch)) toast("Added to queue");
+    } catch (Exception e) {
+      toast("Unable to start conversion: " + AppModel.message(e));
+    }
+  }
+
+  private boolean needsNotifications() {
+    return Build.VERSION.SDK_INT >= 33 &&
         checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
-        !prefs.getBoolean("notificationsAsked", false)) {
-      pendingStart = t == null ? -1 : model.tasks.indexOf(t);
-      prefs.edit().putBoolean("notificationsAsked", true).apply();
+        !prefs.getBoolean("notificationsAsked", false);
+  }
+
+  private void requestNotifications(int next) {
+    pendingStart = next;
+    prefs.edit().putBoolean("notificationsAsked", true).apply();
+    if (Build.VERSION.SDK_INT >= 33)
       requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS);
+  }
+
+  void startQueue(AppModel.Task t) {
+    if (needsNotifications()) {
+      requestNotifications(t == null ? -1 : model.tasks.indexOf(t));
       return;
     }
     try {
@@ -1526,6 +1688,7 @@ public class MainActivity extends Activity {
   }
   void preview(AppModel.Source source) {
     try {
+      if (gallery != null) gallery.releaseDetail();
       Options snap = current.copy();
       Intent i = new Intent(this, HdrPreviewActivity.class)
                      .setData(source.uri)
@@ -1534,7 +1697,8 @@ public class MainActivity extends Activity {
                      .putExtra("options_json", snap.save().toString())
                      .putExtra("source_name", source.name)
                      .putExtra("editing_task_index", -1)
-                     .putExtra("start_chrome_visible", false)
+                     .putExtra("gallery", gallery != null)
+                     .putExtra("start_chrome_visible", gallery != null)
                      .putExtra("luma_mode", snap.lumaMode)
                      .putExtra("luma_target_nits", snap.lumaTargetNits)
                      .putExtra("luma_mult", snap.lumaMultiplier)
@@ -1551,7 +1715,8 @@ public class MainActivity extends Activity {
       Intent i = new Intent(Intent.ACTION_VIEW)
                      .setDataAndType(u, getContentResolver().getType(u))
                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-      startActivity(i);
+      startActivity(Intent.createChooser(i, t("Open with")).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+          new ComponentName[]{new ComponentName(this,OpenImageActivity.class)}));
     } catch (Exception e) {
       toast("No app can open this document");
     }

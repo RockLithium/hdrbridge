@@ -42,6 +42,18 @@ public class SourceSnapshotTest {
     assertEquals(1, cache.list().length);
   }
 
+  @Test public void sameSecondMediaReplacementInvalidatesInterpretation() throws Exception {
+    File cache = temp.newFolder();
+    try (AppModel.Snapshot a = source.snapshot(cache, new AppModel.Revision(3, 100, 7), first)) {
+      assertTrue(source.applyColor(0, 0x101));
+      try (AppModel.Snapshot b = source.snapshot(cache, new AppModel.Revision(3, 100, 8), changed)) {
+        assertNotSame(a, b);
+        assertEquals(0, source.color);
+        assertFalse(source.applyColor(0, 0x101));
+      }
+    }
+  }
+
   @Test public void missingCacheAcceptsNewContentsWithoutMetadata() throws Exception {
     File cache = temp.newFolder();
     try (AppModel.Snapshot a = source.snapshot(cache, initial, first)) {

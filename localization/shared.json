@@ -165,6 +165,8 @@
   ["Light", "Claro", "Clair", "Светлое", "ライト", "浅色"],
   ["Dark", "Oscuro", "Sombre", "Тёмное", "ダーク", "深色"],
   ["Interpret Image", "Interpretar imagen", "Interpréter l’image", "Интерпретация изображения", "画像の解釈", "解释素材"],
+  ["Input color space", "Espacio de color de entrada", "Espace colorimétrique d’entrée", "Цветовое пространство источника", "入力色空間", "输入色彩空间"],
+  ["Color gamut and transfer function", "Gama de color y función de transferencia", "Gamut et fonction de transfert", "Цветовой охват и функция передачи", "色域と伝達関数", "色域和传递函数"],
   ["Save changes to settings?", "¿Guardar los cambios en los ajustes?", "Enregistrer les modifications des paramètres ?", "Сохранить изменения?", "設定の変更を保存しますか？", "保存设置更改？"],
   ["Discard", "Descartar", "Ignorer", "Не сохранять", "破棄", "不保存"],
   ["Separate color gamut and transfer function", "Separar gama de color y función de transferencia", "Séparer le gamut et la fonction de transfert", "Задать охват и функцию передачи отдельно", "色域と伝達関数を個別に指定", "独立设置色域和传递函数"],
