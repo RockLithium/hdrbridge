@@ -98,17 +98,41 @@ target_compile_options(hdrbridge-console PRIVATE /W4 /permissive- /utf-8)
 target_compile_definitions(hdrbridge-console PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN HDRBRIDGE_VERSION="${HDRBRIDGE_VERSION}")
 target_link_libraries(hdrbridge-console PRIVATE hdrbridge_core)
 
-add_executable(hdrbridge WIN32
-  desktop/src/main.cpp
-  desktop/src/output_naming.cpp
-  desktop/src/app_update.cpp
-  desktop/app.rc
-  "${CMAKE_CURRENT_BINARY_DIR}/generated/hdrbridge_version.rc")
-target_include_directories(hdrbridge PRIVATE core/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_compile_definitions(hdrbridge PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-target_compile_options(hdrbridge PRIVATE /W4 /permissive- /utf-8)
+find_package(Qt6 6.10 REQUIRED COMPONENTS Quick QuickControls2 GuiPrivate ShaderTools)
+# Compile the same QML, translations and shaders once for the app and UI test.
+add_library(hdrbridge-desktop OBJECT desktop/src/app_update.cpp desktop/src/output_naming.cpp)
+target_include_directories(hdrbridge-desktop PUBLIC desktop/quick core/src desktop/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_compile_definitions(hdrbridge-desktop PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_compile_options(hdrbridge-desktop PUBLIC /utf-8 PRIVATE /W4 /permissive-)
+target_link_libraries(hdrbridge-desktop PUBLIC hdrbridge_core winhttp bcrypt shell32 ole32 oleaut32 rstrtmgr
+  advapi32 nlohmann_json::nlohmann_json d3d11 d3dcompiler Qt6::Quick Qt6::QuickControls2 Qt6::GuiPrivate)
+qt_add_shaders(hdrbridge-desktop "display" PREFIX "/" BASE desktop/quick NOGLSL NOMSL FILES
+  desktop/quick/display.frag desktop/quick/srgb.frag)
+qt_add_resources(hdrbridge-desktop "frame_samples" PREFIX "/frame" BASE assets/frame-preview
+  FILES assets/frame-preview/cards.jpg assets/frame-preview/blur.png)
+qt_add_resources(hdrbridge-desktop "desktop_fonts" PREFIX "/" BASE desktop/assets
+  FILES desktop/assets/Ubuntu-R.ttf desktop/assets/Ubuntu-B.ttf desktop/assets/hdrbridge.ico)
+qt_add_resources(hdrbridge-desktop "messages" PREFIX "/i18n" BASE localization
+  FILES localization/shared.json localization/windows.json localization/quick.json)
+qt_add_resources(hdrbridge-desktop "desktop_ui" PREFIX "/" BASE desktop/quick
+  FILES desktop/quick/mipmap.hlsl desktop/quick/scope.hlsl desktop/quick/ui/Main.qml desktop/quick/ui/HdrImage.qml
+        desktop/quick/ui/Glyph.qml desktop/quick/ui/PhotoChoice.qml desktop/quick/ui/QuickSettings.qml
+        desktop/quick/ui/SrgbImage.qml desktop/quick/ui/DisplayLayer.qml
+        desktop/quick/ui/PhotoPage.qml desktop/quick/ui/Viewer.qml desktop/quick/ui/PhotoZoom.qml)
+
+set(desktop_headers desktop/quick/workspace.h desktop/quick/updates.h desktop/quick/images.h)
+qt_add_executable(hdrbridge WIN32 desktop/quick/main.cpp ${desktop_headers}
+  desktop/app.rc "${CMAKE_CURRENT_BINARY_DIR}/generated/hdrbridge_version.rc")
+set_target_properties(hdrbridge PROPERTIES AUTOMOC ON)
+target_compile_options(hdrbridge PRIVATE /W4 /permissive-)
 target_link_options(hdrbridge PRIVATE /MANIFEST:NO)
-target_link_libraries(hdrbridge PRIVATE hdrbridge_core Rstrtmgr comctl32 comdlg32 shell32 dwmapi uxtheme d3d11 dxgi d3dcompiler winhttp bcrypt oleaut32)
+target_link_libraries(hdrbridge PRIVATE hdrbridge-desktop)
+add_custom_command(TARGET hdrbridge POST_BUILD
+  COMMAND "$<TARGET_FILE_DIR:Qt6::qmake>/windeployqt.exe"
+    $<IF:$<CONFIG:Debug>,--debug,--release> --no-compiler-runtime --no-translations --no-opengl-sw
+    --no-system-d3d-compiler --no-system-dxc-compiler
+    --qmldir "${CMAKE_SOURCE_DIR}/desktop/quick/ui" "$<TARGET_FILE:hdrbridge>"
+  VERBATIM)
 add_custom_target(hdrbridge-frame-assets
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts" "$<TARGET_FILE_DIR:hdrbridge-console>/assets/fonts"
@@ -119,10 +143,27 @@ add_dependencies(hdrbridge hdrbridge-frame-assets)
 add_dependencies(hdrbridge-cli hdrbridge-frame-assets)
 install(TARGETS hdrbridge hdrbridge-console RUNTIME DESTINATION . LIBRARY DESTINATION .)
 install(TARGETS hdrbridge-cli RUNTIME DESTINATION bin)
+install(CODE "
+  set(runtime_dir \"$<TARGET_FILE_DIR:hdrbridge>\")
+  include(\"${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsRuntime.cmake\")
+")
 install(FILES docs/CLI.md DESTINATION .)
 install(DIRECTORY assets/fonts assets/frame-logos DESTINATION assets)
 
 if(BUILD_TESTING)
+  find_package(Qt6 REQUIRED COMPONENTS Test)
+  add_executable(quick-workspace-tests tests/quick-workspace.cpp ${desktop_headers})
+  set_target_properties(quick-workspace-tests PROPERTIES AUTOMOC ON)
+  target_compile_definitions(quick-workspace-tests PRIVATE TEST_UI
+    TEST_IMAGE="${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/hdrbridge-logo.png")
+  target_link_libraries(quick-workspace-tests PRIVATE hdrbridge-desktop Qt6::Test)
+  add_dependencies(quick-workspace-tests hdrbridge)
+  add_test(NAME quick-workspace COMMAND ${CMAKE_COMMAND} -E env
+    "PATH=$<TARGET_FILE_DIR:Qt6::qmake>;$ENV{PATH}" "QT_QUICK_BACKEND=software"
+    "QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::qmake>/../plugins/platforms"
+    "QT_QPA_PLATFORM=offscreen" "QT_QPA_FONTDIR=${CMAKE_CURRENT_SOURCE_DIR}/desktop/assets"
+    "$<TARGET_FILE:quick-workspace-tests>")
+  set_tests_properties(quick-workspace PROPERTIES TIMEOUT 35)
   add_test(NAME cli-roundtrip COMMAND ${CMAKE_COMMAND}
     "-DCLI=$<TARGET_FILE:hdrbridge-cli>" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/hdrbridge-logo.png"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli.cmake")
@@ -158,16 +199,18 @@ if(BUILD_TESTING)
   target_include_directories(hdrbridge-slider-steps-tests PRIVATE desktop/src)
   target_compile_definitions(hdrbridge-slider-steps-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 
-  hdrbridge_test(pixel-list pixel-list)
-  target_include_directories(hdrbridge-pixel-list-tests PRIVATE desktop/src)
-  target_compile_definitions(hdrbridge-pixel-list-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  hdrbridge_test(quick-files quick-file-operations)
+  target_include_directories(hdrbridge-quick-files-tests PRIVATE desktop/quick)
+  target_compile_definitions(hdrbridge-quick-files-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+  target_link_libraries(hdrbridge-quick-files-tests PRIVATE Qt6::Core shell32 ole32)
+  set_tests_properties(quick-file-operations PROPERTIES
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
 
-  hdrbridge_test(value-edit preview-value-edit)
-  target_include_directories(hdrbridge-value-edit-tests PRIVATE desktop/src "${CMAKE_CURRENT_BINARY_DIR}/generated")
-  target_compile_definitions(hdrbridge-value-edit-tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
-  target_link_libraries(hdrbridge-value-edit-tests PRIVATE hdrbridge_core comctl32 uxtheme d3d11 dxgi d3dcompiler)
+  hdrbridge_test(capture-info details-camera-metadata)
+  target_include_directories(hdrbridge-capture-info-tests PRIVATE core/src)
+  target_link_libraries(hdrbridge-capture-info-tests PRIVATE hdrbridge_core PNG::PNG)
 
-  hdrbridge_test(hdr-transfer pq-hlg-numeric core/src/color/hdr_transfer.cpp)
+  hdrbridge_test(hdr-transfer pq-hlg-numeric core/src/color/hdr_transfer.cpp core/src/color/pq.cpp)
   target_include_directories(hdrbridge-hdr-transfer-tests PRIVATE core/src)
 
   hdrbridge_test(luminance-mapping luminance-mapping)
@@ -197,12 +240,6 @@ if(BUILD_TESTING)
   hdrbridge_test(format-roundtrip format-roundtrips)
   target_include_directories(hdrbridge-format-roundtrip-tests PRIVATE core/src)
   target_link_libraries(hdrbridge-format-roundtrip-tests PRIVATE hdrbridge_core JPEG::JPEG OpenEXR::OpenEXR)
-
-  add_executable(hdrbridge-preview-ui-smoke EXCLUDE_FROM_ALL tests/preview_ui_smoke.cpp)
-  target_compile_definitions(hdrbridge-preview-ui-smoke PRIVATE
-    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-  target_compile_options(hdrbridge-preview-ui-smoke PRIVATE /W4 /permissive- /utf-8)
-  target_link_libraries(hdrbridge-preview-ui-smoke PRIVATE user32)
 
   hdrbridge_test(uhdr-exif uhdr-exif-metadata core/src/metadata/exif_payload.cpp)
   target_include_directories(hdrbridge-uhdr-exif-tests PRIVATE core/src)

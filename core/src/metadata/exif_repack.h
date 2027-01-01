@@ -22,7 +22,8 @@ inline bool tiff_header(const uint8_t* data) {
 // Offsets passed to read are relative to the TIFF header, for both EXIF
 // packets and standalone TIFF files.
 template <class Read>
-std::vector<uint8_t> repack(Read read, uint32_t width, uint32_t height, bool tiff_raster) {
+std::vector<uint8_t> repack(Read read, uint32_t width, uint32_t height, bool tiff_raster,
+                            std::vector<uint8_t>* xmp = nullptr) {
     const auto header = read(0, 8);
     if (!tiff_header(header.data())) throw std::runtime_error("Invalid source EXIF TIFF header");
     const bool le = header[0] == 'I';
@@ -47,6 +48,7 @@ std::vector<uint8_t> repack(Read read, uint32_t width, uint32_t height, bool tif
     using Directory = std::map<uint16_t, Entry>;
     std::array<Directory, 3> dirs;
     size_t payload_bytes = 0;
+    uint32_t xmp_offset = 0, xmp_size = 0;
     const auto read_directory = [&](uint32_t offset, Directory& dir, bool root) {
         if (!root && offset == 0) return;
         if (offset < 8) throw std::runtime_error("Invalid EXIF directory offset");
@@ -57,6 +59,10 @@ std::vector<uint8_t> repack(Read read, uint32_t width, uint32_t height, bool tif
         for (size_t i = 0; i < count; ++i) {
             const uint8_t* entry = entries.data() + 2 + i * 12;
             const uint16_t tag = u16(entry);
+            if (root && xmp && tag == 0x02bc && (u16(entry + 2) == 1 || u16(entry + 2) == 7)) {
+                xmp_size = u32(entry + 4);
+                xmp_offset = u32(entry + 8);
+            }
             if (tag == 0x927c || tag == 0xa005 || tag == 0x8773 ||
                 tag == 0x02bc || tag == 0x8649 || tag == 0x014a) continue;
             if (root && tiff_raster) {
@@ -102,6 +108,12 @@ std::vector<uint8_t> repack(Read read, uint32_t width, uint32_t height, bool tif
         dirs[0].erase(found);
     }
 
+    // Give the camera directories priority within the read budget. A bad
+    // optional XMP offset must not suppress a valid EXIF report.
+    if (xmp && xmp_size > 4 && xmp_size <= 16u * 1024 * 1024) {
+        try { *xmp = read(xmp_offset, xmp_size); }
+        catch (const std::runtime_error&) { xmp->clear(); }
+    }
     const auto number = [&](uint32_t n, uint16_t type) -> Entry {
         std::vector<uint8_t> bytes(type == 3 ? 2 : 4);
         for (size_t i = 0; i < bytes.size(); ++i) {

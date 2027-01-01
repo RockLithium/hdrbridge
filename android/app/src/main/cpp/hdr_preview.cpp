@@ -3,6 +3,7 @@
 #include "hdr_preview.h"
 #include "hdrbridge_core.h"
 #include "hdr_preview_tiles.h"
+#include "infrastructure/pixel_workers.h"
 #include <android/native_window.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -126,6 +127,76 @@ inline double nitsToPq(double nits) {
                   (2523.0 / 4096.0) * 128.0);
 }
 using SampleList = std::vector<std::array<float, 4>>;  // straight Rec.2020 nits and alpha
+template<class T>
+std::shared_ptr<SampleList> sampleBackground(int bgW, int bgH, uint32_t srcW, uint32_t srcH, const T* srcPx) {
+  const preview::TextureSample<T> lut;
+  auto bgSrc = std::make_shared<SampleList>(size_t(bgW) * bgH);
+  for (int by = 0; by < bgH; ++by) {
+    const double v = (by + 0.5) * srcH / bgH - 0.5;
+    const int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, static_cast<int>(srcH) - 1);
+    const int y1 = std::min(y0 + 1, static_cast<int>(srcH) - 1);
+    const float fy = static_cast<float>(std::clamp(v - y0, 0.0, 1.0));
+    for (int bx = 0; bx < bgW; ++bx) {
+      const double u = (bx + 0.5) * srcW / bgW - 0.5;
+      const int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, static_cast<int>(srcW) - 1);
+      const int x1 = std::min(x0 + 1, static_cast<int>(srcW) - 1);
+      const float fx = static_cast<float>(std::clamp(u - x0, 0.0, 1.0));
+      const float weights[4] = {
+          (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy),
+          (1.0f - fx) * fy, fx * fy};
+      const size_t idxs[4] = {
+          (static_cast<size_t>(y0) * srcW + x0) * 4u,
+          (static_cast<size_t>(y0) * srcW + x1) * 4u,
+          (static_cast<size_t>(y1) * srcW + x0) * 4u,
+          (static_cast<size_t>(y1) * srcW + x1) * 4u};
+      float r = 0.0f, g = 0.0f, b = 0.0f, alpha = 0.0f;
+      for (int k = 0; k < 4; ++k) {
+        const T* px = srcPx + idxs[k];
+        const float wa = weights[k] * std::clamp(lut[px[3]], 0.0f, 1.0f);
+        alpha += wa;
+        r += lut[px[0]] * wa;
+        g += lut[px[1]] * wa;
+        b += lut[px[2]] * wa;
+      }
+      if constexpr (std::is_same_v<T, float>) {
+        const double scale = alpha > 0.f ? 128.0 / alpha : 0.0;
+        (*bgSrc)[static_cast<size_t>(by) * bgW + bx] = {
+            finite_float(r * scale), finite_float(g * scale), finite_float(b * scale), alpha};
+        continue;
+      }
+      const float scale = alpha > 0.f ? 80.f / alpha : 0.f;
+      r *= scale; g *= scale; b *= scale;
+      const auto component = [&](float v) { return std::max(0.f, v); };
+      (*bgSrc)[static_cast<size_t>(by) * bgW + bx] = {
+          component(0.627404f * r + 0.329283f * g + 0.043313f * b),
+          component(0.069097f * r + 0.919541f * g + 0.011362f * b),
+          component(0.016391f * r + 0.088013f * g + 0.895595f * b), alpha};
+    }
+  }
+  return bgSrc;
+}
+template<class T>
+std::shared_ptr<SampleList> cpuBackground(int bgW, int bgH, const PreviewImage& image,
+                                         const std::vector<T>& pixels, std::vector<preview::MipLevel>& levels) {
+  for (auto it = levels.rbegin(); it != levels.rend(); ++it) {
+    if (std::max(it->width, it->height) >= 144)
+      return sampleBackground(bgW, bgH, it->width, it->height, it->pixels<T>().data());
+  }
+  return sampleBackground(bgW, bgH, image.width, image.height, pixels.data());
+}
+GLuint computeProgram(const char* source) {
+  GLuint stage = shader(GL_COMPUTE_SHADER, source);
+  if (!stage) return 0;
+  GLuint program = glCreateProgram();
+  glAttachShader(program, stage);
+  glLinkProgram(program);
+  glDeleteShader(stage);
+  GLint linked = 0;
+  glGetProgramiv(program, GL_LINK_STATUS, &linked);
+  if (linked) return program;
+  glDeleteProgram(program);
+  return 0;
+}
 struct FrameOverlayMeta {
   uint32_t width = 0;
   uint32_t height = 0;
@@ -144,6 +215,7 @@ struct Renderer::Impl {
   float peak = 1;
   EGLDisplay display = EGL_NO_DISPLAY; EGLContext context = EGL_NO_CONTEXT; EGLSurface surface = EGL_NO_SURFACE;
   GLuint program = 0, vao = 0;
+  bool opaque = false;
   uint32_t textureLimit = 0;
   struct Texture { preview::Tile tile; GLuint name = 0; };
   struct Level {
@@ -259,6 +331,135 @@ struct Renderer::Impl {
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     return true;
   }
+  // The full-resolution texture stays resident. Read back just the small
+  // frame background once, even when the surface is subsequently reattached.
+  template<class T> bool readBackground(const std::vector<T>& pixels) {
+    if (bgSrc20) return true;
+    size_t k = 0;
+    for (size_t i = 1; i < levels.size(); ++i)
+      if (std::max(levels[i].width, levels[i].height) >= 144) k = i;
+    const auto& level = levels[k];
+    const auto w = level.width, h = level.height;
+    if (!k) {
+      bgSrc20 = sampleBackground(bgW, bgH, w, h, pixels.data());
+      return true;
+    }
+    std::vector<float> data(size_t(w) * h * 4);
+    GLint previous = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous);
+    GLuint fb = 0;
+    glGenFramebuffers(1, &fb);
+    if (!fb) return false;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           level.textures.front().name, 0);
+    const bool complete = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (complete) glReadPixels(0, 0, w, h, GL_RGBA, GL_FLOAT, data.data());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, previous);
+    glDeleteFramebuffers(1, &fb);
+    if (!complete || glGetError() != GL_NO_ERROR) return false;
+    if constexpr (std::is_same_v<T, float>) {
+      bgSrc20 = sampleBackground(bgW, bgH, w, h, data.data());
+    } else {
+      // FP16 stores scRGB, FP32 stores linear BT.2020, so keep the sampling type.
+      std::vector<T> small(data.size());
+      std::transform(data.begin(), data.end(), small.begin(), preview::TextureSample<T>::encode);
+      bgSrc20 = sampleBackground(bgW, bgH, w, h, small.data());
+    }
+    return true;
+  }
+  bool generateMips() {
+    GLint minor = 0;
+    glGetIntegerv(GL_MINOR_VERSION, &minor);
+    if (minor < 1) return false;
+    static constexpr char code[] = R"(
+precision highp float;
+precision highp int;
+layout(local_size_x=16,local_size_y=8)in;
+layout(binding=0) uniform highp sampler2D src;
+#ifdef FULL
+layout(rgba32f,binding=0) writeonly uniform highp image2D dst;
+#else
+layout(rgba16f,binding=0) writeonly uniform highp image2D dst;
+#endif
+vec4 quant(vec4 v){
+#ifndef FULL
+ uvec4 b=floatBitsToUint(v);
+ vec4 r=uintBitsToFloat((b+0x1000u)&0xffffe000u);
+ vec4 d=sign(v)*floor(abs(v)*16777216.+.5)/16777216.;
+ return mix(clamp(r,-65504.,65504.),d,lessThan(abs(v),vec4(.00006103515625)));
+#else
+ return v;
+#endif
+}
+// A 2n-1 to n reduction overlaps at most three source texels.
+vec3 weights(int i,int l) {
+ if((l&1)==0) return vec3(.5,.5,0);
+ int n=(l+1)>>1;
+ return vec3(i,n,n-1-i)/float(l);
+}
+vec4 row(ivec2 p,vec3 w){
+ vec4 r=texelFetch(src,p+ivec2(1,0),0)*w.y;
+ if(w.x>0.) r+=texelFetch(src,p,0)*w.x;
+ if(w.z>0.) r+=texelFetch(src,p+ivec2(2,0),0)*w.z;
+ return r;
+}
+void main(){
+ ivec2 id=ivec2(gl_GlobalInvocationID.xy),s=textureSize(src,0);
+ if(any(greaterThanEqual(id,(s+1)>>1)))return;
+ ivec2 p=id*2;
+ vec4 v;
+ if(((s.x|s.y)&1)==0){
+    v=.25*(texelFetch(src,p,0)+texelFetch(src,p+ivec2(1,0),0)+texelFetch(src,p+ivec2(0,1),0)+texelFetch(src,p+1,0));
+ }else{
+    p-=s&1;
+    vec3 x=weights(id.x,s.x),y=weights(id.y,s.y);
+    v=row(p+ivec2(0,1),x)*y.y;
+    if(y.x>0.)v+=row(p,x)*y.x;
+    if(y.z>0.)v+=row(p+ivec2(0,2),x)*y.z;
+ }
+ imageStore(dst,id,quant(vec4(v.rgb,1.)));
+})";
+    std::string source = "#version 310 es\n";
+    if (fp32) source += "#define FULL\n";
+    source += code;
+    const GLuint compute = computeProgram(source.c_str());
+    if (!compute) return false;
+    glUseProgram(compute);
+    glDeleteProgram(compute);
+    const GLenum format = fp32 ? GL_RGBA32F : GL_RGBA16F;
+    auto w = image.width, h = image.height;
+    bool success = true;
+    while (std::max(w, h) > 64) {
+      w = (w + 1) / 2;
+      h = (h + 1) / 2;
+      const auto previous = levels.back().textures.front().name;
+      auto& level = levels.emplace_back();
+      level.width = w;
+      level.height = h;
+      level.cols = {{0, w, 0, w}};
+      level.rows = {{0, h, 0, h}};
+      auto& tex = level.textures.emplace_back(Texture{{level.cols[0], level.rows[0]}});
+      glGenTextures(1, &tex.name);
+      glBindTexture(GL_TEXTURE_2D, tex.name);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, fp32 ? GL_NEAREST : GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, fp32 ? GL_NEAREST : GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexStorage2D(GL_TEXTURE_2D, 1, format, w, h);
+      glBindTexture(GL_TEXTURE_2D, previous);
+      glBindImageTexture(0, tex.name, 0, GL_FALSE, 0, GL_WRITE_ONLY, format);
+      if (glGetError() != GL_NO_ERROR) { success = false; break; }
+      glDispatchCompute((w + 15) / 16, (h + 7) / 8, 1);
+      glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+      if (glGetError() != GL_NO_ERROR) { success = false; break; }
+      levelExtents.push_back({w, h});
+    }
+    glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, format);
+    glUseProgram(program);
+    return success && glGetError() == GL_NO_ERROR;
+  }
   bool uploadTextures() {
     return fp32 ? uploadTextures(image.rgba_fp32) : uploadTextures(image.rgba_fp16);
   }
@@ -276,13 +477,28 @@ struct Renderer::Impl {
       return false;
     }
     levelExtents.push_back({image.width, image.height});
+    if (opaque && levels.front().textures.size() == 1 && mipLevels.empty()) {
+      try {
+        if ((std::max(image.width, image.height) <= 64 || generateMips()) && readBackground(pixels))
+          return true;
+      } catch (const std::bad_alloc&) {}
+      dropExtraMipLevels();
+      glUseProgram(program);
+      while (glGetError() != GL_NO_ERROR) {}
+    }
     if (mipLevels.empty() && std::max(image.width, image.height) > 64u) {
       try {
-        // On reattach the retained base is already premultiplied for upload.
-        mipLevels = preview::build_2x_mip_levels(image.width, image.height, pixels, 64u, nullptr, true);
+        // First-upload fallback still needs straight-alpha filtering. Only a
+        // reattached surface has a cached background and a premultiplied base.
+        const bool reattaching = bgSrc20 != nullptr;
+        mipLevels = preview::build_2x_mip_levels(image.width, image.height, pixels, 64u, nullptr, reattaching);
       } catch (const std::exception&) {
         mipLevels.clear();
       }
+    }
+    if (!bgSrc20) {
+      bgSrc20 = cpuBackground(bgW, bgH, image, pixels, mipLevels);
+      for (auto& mip : mipLevels) preview::premultiply_for_upload(mip.pixels<T>());
     }
     for (auto& mip : mipLevels) {
       try {
@@ -353,86 +569,44 @@ bool Renderer::decode(const std::string& path, uint32_t limit, std::string& erro
     auto image = decode_preview(path, std::numeric_limits<uint32_t>::max(), {}, nullptr, options);
     auto prepare = [&]<class T>(std::vector<T>& pixels) {
       if (!image.width || !image.height || pixels.empty()) { error="Image decode produced no pixels"; return false; }
-      // Compute the display peak from visible pixels only.
       const preview::TextureSample<T> lut;
       float peak = 1.f;
-      for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
-        const auto* px = pixels.data() + i;
-        const float alpha = std::clamp(lut[px[3]], 0.f, 1.f);
-        const float r = lut[px[0]], g = lut[px[1]], b = lut[px[2]];
-        if constexpr (std::is_same_v<T, float>) {
-          peak = std::max(peak, alpha * 1.6f * std::max({
-              1.660491f*r - .587641f*g - .072850f*b, -.124550f*r + 1.132900f*g - .008349f*b,
-              -.018151f*r - .100579f*g + 1.118730f*b}));
-        } else peak = std::max(peak, alpha * std::max({r,g,b}));
-      }
-      std::vector<preview::MipLevel> mipLevels;
-      try {
-        mipLevels = preview::build_2x_mip_levels(image.width, image.height, pixels);
-      } catch (const std::exception&) {
-        mipLevels.clear();
-      }
+      bool opaque = true;
+      std::mutex peakMutex;
+      hdrbridge::detail::parallel_pixel_blocks(pixels.size() / 4, [&](size_t begin, size_t end) {
+        float local = 1.f;
+        bool allOpaque = true;
+        for (size_t i = begin; i < end; ++i) {
+          const auto* px = pixels.data() + 4 * i;
+          const float alpha = std::clamp(lut[px[3]], 0.f, 1.f);
+          const float r = lut[px[0]], g = lut[px[1]], b = lut[px[2]];
+          if constexpr (std::is_same_v<T, float>) {
+            local = std::max(local, alpha * 1.6f * std::max({
+                1.660491f*r - .587641f*g - .072850f*b, -.124550f*r + 1.132900f*g - .008349f*b,
+                -.018151f*r - .100579f*g + 1.118730f*b}));
+          } else local = std::max(local, alpha * std::max({r,g,b}));
+          allOpaque &= alpha == 1.f;
+        }
+        std::lock_guard lock(peakMutex);
+        peak = std::max(peak, local);
+        opaque &= allOpaque;
+      });
       const double sc = std::min(1.0, 144.0 / std::max(image.width, image.height));
       const int bgW = std::max(4, static_cast<int>(std::lround(image.width * sc)));
       const int bgH = std::max(4, static_cast<int>(std::lround(image.height * sc)));
-      auto bgSrc = std::make_shared<SampleList>(static_cast<size_t>(bgW) * static_cast<size_t>(bgH));
-      {
-        // Sample from the coarsest box-filtered mip level whose long edge is still >= 144 px
-        // to avoid nearest-neighbor aliasing in the blurred background.
-        preview::MipLevel* chosenMip = nullptr;
-        for (auto& mip : mipLevels) {
-          if (std::max(mip.width, mip.height) >= 144u) chosenMip = &mip;
-          else break;
+      std::shared_ptr<SampleList> bgSrc;
+      std::vector<preview::MipLevel> mipLevels;
+      // Preserve straight-alpha filtering and the existing cross-texture borders.
+      if (!opaque || std::max(image.width, image.height) > limit) {
+        try {
+          mipLevels = preview::build_2x_mip_levels(image.width, image.height, pixels);
+        } catch (const std::exception&) {
+          mipLevels.clear();
         }
-        const uint32_t srcW = chosenMip ? chosenMip->width : image.width;
-        const uint32_t srcH = chosenMip ? chosenMip->height : image.height;
-        const T* srcPx = chosenMip ? chosenMip->pixels<T>().data() : pixels.data();
-
-        for (int by = 0; by < bgH; ++by) {
-          const double v = (by + 0.5) * srcH / bgH - 0.5;
-          const int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, static_cast<int>(srcH) - 1);
-          const int y1 = std::min(y0 + 1, static_cast<int>(srcH) - 1);
-          const float fy = static_cast<float>(std::clamp(v - y0, 0.0, 1.0));
-          for (int bx = 0; bx < bgW; ++bx) {
-            const double u = (bx + 0.5) * srcW / bgW - 0.5;
-            const int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, static_cast<int>(srcW) - 1);
-            const int x1 = std::min(x0 + 1, static_cast<int>(srcW) - 1);
-            const float fx = static_cast<float>(std::clamp(u - x0, 0.0, 1.0));
-            const float weights[4] = {
-                (1.0f - fx) * (1.0f - fy), fx * (1.0f - fy),
-                (1.0f - fx) * fy, fx * fy};
-            const size_t idxs[4] = {
-                (static_cast<size_t>(y0) * srcW + x0) * 4u,
-                (static_cast<size_t>(y0) * srcW + x1) * 4u,
-                (static_cast<size_t>(y1) * srcW + x0) * 4u,
-                (static_cast<size_t>(y1) * srcW + x1) * 4u};
-            float r = 0.0f, g = 0.0f, b = 0.0f, alpha = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-              const T* px = srcPx + idxs[k];
-              const float wa = weights[k] * std::clamp(lut[px[3]], 0.0f, 1.0f);
-              alpha += wa;
-              r += lut[px[0]] * wa;
-              g += lut[px[1]] * wa;
-              b += lut[px[2]] * wa;
-            }
-            if constexpr (std::is_same_v<T, float>) {
-              const double scale = alpha > 0.f ? 128.0 / alpha : 0.0;
-              (*bgSrc)[static_cast<size_t>(by) * bgW + bx] = {
-                  finite_float(r * scale), finite_float(g * scale), finite_float(b * scale), alpha};
-              continue;
-            }
-            const float scale = alpha > 0.f ? 80.f / alpha : 0.f;
-            r *= scale; g *= scale; b *= scale;
-            const auto component = [&](float v) { return std::max(0.f, v); };
-            (*bgSrc)[static_cast<size_t>(by) * bgW + bx] = {
-                component(0.627404f * r + 0.329283f * g + 0.043313f * b),
-                component(0.069097f * r + 0.919541f * g + 0.011362f * b),
-                component(0.016391f * r + 0.088013f * g + 0.895595f * b), alpha};
-          }
-        }
+        bgSrc = cpuBackground(bgW, bgH, image, pixels, mipLevels);
+        if (!opaque) preview::premultiply_for_upload(pixels);
+        for (auto& mip : mipLevels) preview::premultiply_for_upload(mip.pixels<T>());
       }
-      preview::premultiply_for_upload(pixels);
-      for (auto& mip : mipLevels) preview::premultiply_for_upload(mip.pixels<T>());
       const float reference = hdrbridge::finite_float(image.reference_nits);
       const bool sdr = image.is_sdr;
       const std::string cap1 = image.frame_caption1;
@@ -443,6 +617,7 @@ bool Renderer::decode(const std::string& path, uint32_t limit, std::string& erro
         impl_->isSdr = sdr;
         impl_->caption1 = cap1;
         impl_->caption2 = cap2;
+        impl_->opaque = opaque;
         impl_->bgSrc20 = std::move(bgSrc);
         impl_->bgW = bgW;
         impl_->bgH = bgH;
@@ -563,9 +738,13 @@ const preview::RgbScope* Renderer::updateScope(int resolution, bool wave) {
       const auto [x, y] = grid.pixel(col, row);
       const auto mapped = p.pixel(x, y);
       for (unsigned c = 0; c < 3; ++c) {
-        unsigned code = unsigned(nitsToPq(mapped[c] * mapped[3]) * 1020);
-        if (code >= 1020) code = 1023;
-        ++counts[wave ? (c * 1024 + code) * 1024 + x * 1024 / p.image.width : c * 256 + code / 4];
+        const auto pq = nitsToPq(mapped[c] * mapped[3]);
+        if (wave) {
+          const unsigned code = pq >= 1 ? 1023 : unsigned(pq * 1020);
+          ++counts[(c * 1024 + code) * 1024 + x * 1024 / p.image.width];
+        } else {
+          ++counts[c * preview::RgbScope::side + preview::RgbScope::bin(pq)];
+        }
       }
     }
   }
@@ -949,7 +1128,7 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           return i * stride + (i * rem + offset) / m;
         }
         #ifdef HISTOGRAM
-        shared uint localBins[768];
+        shared uint localBins[3072];
         #endif
         void accumulatePixel(uvec2 id) {
           if (any(greaterThanEqual(id, extent.xy))) return;
@@ -970,11 +1149,13 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           vec3 rgb = apply_luma(nits) * a;
           uint col = pos.x * 1024u / sourceSize.x;
           for (uint ch = 0u; ch < 3u; ++ch) {
-            uint code = uint(clamp(nits_to_pq(rgb[ch]), 0., 1.) * 1020.);
-            if (code == 1020u) code = 1023u;
+            float pq = clamp(nits_to_pq(rgb[ch]), 0., 1.);
             #ifdef HISTOGRAM
-            atomicAdd(localBins[ch * 256u + code / 4u], 1u);
+            uint binIndex = min(1023u, uint(pq * 1024.0));
+            atomicAdd(localBins[ch * 1024u + binIndex], 1u);
             #else
+            uint code = uint(pq * 1020.0);
+            if (code == 1020u) code = 1023u;
             atomicAdd(bins[(ch * 1024u + code) * 1024u + col], 1u);
             #endif
           }
@@ -983,30 +1164,17 @@ int Renderer::attach(ANativeWindow* window, std::string& error) {
           uvec2 id = gl_GlobalInvocationID.xy;
           #ifdef HISTOGRAM
           uint lane = gl_LocalInvocationIndex;
-          for (uint i = lane; i < 768u; i += 128u) localBins[i] = 0u;
+          for (uint i = lane; i < 3072u; i += 128u) localBins[i] = 0u;
           barrier();
           id.x += gl_WorkGroupID.x * 112u;
           for (uint i = 0u; i < 8u; ++i) accumulatePixel(id + uvec2(i * 16u, 0u));
           barrier();
-          for (uint i = lane; i < 768u; i += 128u)
+          for (uint i = lane; i < 3072u; i += 128u)
             if (localBins[i] != 0u) atomicAdd(bins[i], localBins[i]);
           #else
           accumulatePixel(id);
           #endif
         })";
-      auto computeProgram = [](const char* source) -> GLuint {
-        GLuint stage = shader(GL_COMPUTE_SHADER, source);
-        if (!stage) return 0;
-        GLuint program = glCreateProgram();
-        glAttachShader(program, stage);
-        glLinkProgram(program);
-        glDeleteShader(stage);
-        GLint linked = 0;
-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
-        if (linked) return program;
-        glDeleteProgram(program);
-        return 0;
-      };
       p.clearProgram = computeProgram(R"(#version 310 es
         layout(local_size_x=128) in;
         layout(std430, binding=0) buffer Counters { highp uint bins[]; };

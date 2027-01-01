@@ -510,12 +510,18 @@ final class PickerViewer extends FrameLayout {
     return Math.max(-bound, Math.min(bound, x));
   }
 
+  // A reversed settle can still be showing the old neighbor. Rebasing on the
+  // incoming page before it reaches the viewport would require a third page.
+  static boolean destinationVisible(int position, int target, float shift) {
+    return target > position ? shift <= 0 : target < position ? shift >= 0 : true;
+  }
+
   @android.annotation.SuppressLint("ClickableViewAccessibility")
   private final class Stage extends FrameLayout {
     Photo current = new Photo(), other = new Photo();
-    private int neighbor = -1;
+    private int neighbor = -1, settleTarget = -1;
     private boolean multi, paging, zooming;
-    private float shift, fling, downX, downY;
+    private float shift, drag, residual, fling, downX, downY;
     private ValueAnimator motion;
     private final ScaleGestureDetector pinch;
     private final GestureDetector taps;
@@ -526,7 +532,8 @@ final class PickerViewer extends FrameLayout {
       other.setVisibility(INVISIBLE);
       pinch = new ScaleGestureDetector(host, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
         @Override public boolean onScaleBegin(ScaleGestureDetector d) {
-          stop();
+          if (settlingPage()) motion.end();
+          else stop();
           resetPages();
           return current.getDrawable() != null;
         }
@@ -543,19 +550,27 @@ final class PickerViewer extends FrameLayout {
           return true;
         }
         @Override public boolean onDoubleTap(MotionEvent e) {
+          if (settlingPage()) motion.end();
           zooming = true;
           scaleTo(Math.abs(current.zoom - 1) < .001f ? 2 : 1, e.getX(), e.getY(), true);
           return true;
         }
         @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
           if (multi || zooming) return true;
-          float drag = b.getX() - downX;
-          if (current.zoom == 1 && (paging || Math.abs(drag) > Math.abs(b.getY()-downY))) {
+          float distance = b.getX() - downX;
+          boolean horizontal = Math.abs(distance) > Math.abs(b.getY()-downY);
+          if (settlingPage()) {
+            // The outgoing photo may still be zoomed after a filmstrip tap.
+            // A vertical drag must not start a pan while the page owns motion.
+            if (!horizontal) return true;
+            takeOverPage();
+          }
+          if (current.zoom == 1 && (paging || horizontal)) {
             paging = true;
-            int next = position + (drag < 0 ? 1 : -1);
-            preview(next);
+            int next = position + (distance < 0 ? 1 : -1);
+            drag = next < 0 || next >= items.size() ? distance*.3f : clamp(distance, span());
             current.y = 0;
-            translate(neighbor < 0 ? drag*.3f : clamp(drag, span()));
+            slide(drag + residual);
           } else if (current.zoom != 1) {
             float rx = Math.abs(current.x) > current.boundX(current.zoom) ? .35f : 1;
             float ry = Math.abs(current.y) > current.boundY(current.zoom) ? .35f : 1;
@@ -580,7 +595,9 @@ final class PickerViewer extends FrameLayout {
       current.transform(1, 0, 0);
     }
     private void resetPages() {
+      settleTarget = -1;
       paging = false;
+      drag = residual = 0;
       shift = 0;
       neighbor = -1;
       current.setTranslationX(0);
@@ -590,6 +607,33 @@ final class PickerViewer extends FrameLayout {
       warning.setTranslationX(0);
     }
     private float span() { return getWidth() + dp(12); }
+    private boolean settlingPage() {
+      return motion != null && settleTarget >= 0;
+    }
+    private void slide(float offset) {
+      if (offset != 0) preview(position + (offset < 0 ? 1 : -1));
+      translate(clamp(offset, span()));
+    }
+    private void takeOverPage() {
+      // Carry the remaining screen displacement separately from the new drag.
+      int before = position;
+      float offset = shift;
+      long left = motion.getDuration() - motion.getCurrentPlayTime();
+      if (destinationVisible(before, settleTarget, offset)) {
+        motion.end();
+      } else {
+        stop();
+        settleTarget = -1;
+        drag = residual = 0;
+      }
+      float rest = offset + Integer.signum(position-before)*span();
+      if (Math.abs(rest) < 1 || left <= 0 || Math.abs(position-before) > 1) return;
+      residual = rest;
+      animateTo((int)left, 1.6f, f -> {
+        residual = rest*(1-f);
+        slide(drag + residual);
+      }, null);
+    }
     private void translate(float value) {
       shift = value;
       current.setTranslationX(value);
@@ -629,10 +673,9 @@ final class PickerViewer extends FrameLayout {
     }
     void pageTo(int target) {
       if (target == position) return;
-      stop();
       preview(target);
       translate(shift);
-      settle(true);
+      settle(target);
     }
     private void finishPage(boolean change) {
       if (change) {
@@ -645,11 +688,16 @@ final class PickerViewer extends FrameLayout {
       }
       resetPages();
     }
-    private void settle(boolean advance) {
-      boolean change = neighbor >= 0 && advance;
-      float from = shift, to = change ? (neighbor > position ? -span() : span()) : 0;
-      animateTo(change ? 220 : 260, change ? 1.6f : 2.2f,
-          f -> translate(from + (to-from)*f), () -> finishPage(change));
+    private void settle(int target) {
+      paging = false;
+      boolean change = target != position && target >= 0 && target < items.size();
+      settleTarget = change ? target : position;
+      float from = shift, to = change ? (target > position ? -span() : span()) : 0;
+      animateTo(change ? 220 : 260, change ? 1.6f : 2.2f, f -> {
+        float offset = from + (to-from)*f;
+        if (change && offset*to >= 0) preview(target);
+        translate(offset);
+      }, () -> finishPage(change));
     }
     private void scaleTo(float requested, float fx, float fy, boolean animate) {
       if (current.getDrawable() == null || getWidth() <= 0) return;
@@ -672,9 +720,9 @@ final class PickerViewer extends FrameLayout {
     @Override public boolean onTouchEvent(MotionEvent e) {
       int action = e.getActionMasked();
       if (action == MotionEvent.ACTION_DOWN) {
-        stop();
-        if (shift != 0 || neighbor >= 0) {
-          finishPage(false);
+        if (!settlingPage()) {
+          stop();
+          if (paging || shift != 0 || neighbor >= 0) resetPages();
         }
         downX = e.getX();
         downY = e.getY();
@@ -686,9 +734,10 @@ final class PickerViewer extends FrameLayout {
       taps.onTouchEvent(e);
       if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
         if (paging) {
-          boolean flick = Math.abs(fling) > dp(480) && fling * shift > 0;
-          settle(!multi && action == MotionEvent.ACTION_UP && (flick || Math.abs(shift) > getWidth()*.22f));
-        } else if (!zooming) {
+          boolean flick = Math.abs(fling) > dp(480) && fling * drag > 0;
+          boolean advance = !multi && action == MotionEvent.ACTION_UP && (flick || Math.abs(drag) > getWidth()*.22f);
+          settle(advance ? position + (drag < 0 ? 1 : -1) : position);
+        } else if (!zooming && !settlingPage()) {
           float z = current.zoom;
           if (z == 1 && current.x == 0 && current.y == 0) return true;
           animateZoom(z, clamp(current.x, current.boundX(z)), clamp(current.y, current.boundY(z)), false);

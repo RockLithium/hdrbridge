@@ -1,4 +1,5 @@
 #include "color/hdr_transfer.h"
+#include "color/pq.h"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,21 @@ int main() {
   using hdrbridge::transfer::linear_nits_to_hlg;
   using hdrbridge::transfer::nits_to_pq;
   using hdrbridge::transfer::pq_to_nits;
+
+  // Check both sides of every half-code boundary, including the region
+  // where inverse and forward double-precision evaluation can disagree.
+  for (int i = 0; i < 65535; ++i) {
+    const double edge = pq_to_nits((i + 0.5) / 65535.0);
+    for (double nits : {pq_to_nits(i / 65535.0), edge, std::nextafter(edge, 0.0),
+                        std::nextafter(edge, 10000.0), edge * .9999999, edge * 1.0000001}) {
+      if (hdrbridge::detail::quantize_pq16(nits) != std::llround(nits_to_pq(nits) * 65535.0)) {
+        std::cerr << "PQ16 mismatch at code " << i << " for " << nits << " nit\n";
+        return 1;
+      }
+    }
+  }
+  if (hdrbridge::detail::quantize_pq16(-1.0) || hdrbridge::detail::quantize_pq16(11000.0) != 65535)
+    return 1;
 
   double max_hlg_signal_error = 0.0;
   double max_pq_signal_error = 0.0;

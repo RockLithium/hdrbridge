@@ -5,6 +5,16 @@ import java.util.Locale;
 import org.junit.Test;
 
 public class UiStringsTest {
+  @Test public void signalWarningsIncludeIccFallback() {
+    String warning = "PNG cICP chunk CRC mismatch; fell back to ICC profile";
+    assertEquals(warning, UiStrings.translate("en", warning));
+    assertEquals("PNG 的 cICP 数据块 CRC 校验失败，已改用 ICC 配置文件", UiStrings.translate("zh-CN", warning));
+    for (String tag : new String[]{"es", "fr", "ru", "ja", "zh-CN"}) {
+      assertNotEquals(warning, UiStrings.translate(tag, warning));
+      assertNotEquals("CMYK profile required", UiStrings.translate(tag, "CMYK profile required"));
+    }
+  }
+
   @Test public void languageVariants() {
     for (String tag : new String[] {"es-MX", "fr-CA", "ja-JP"})
       assertEquals(tag.substring(0, 2), UiStrings.defaultLanguage(Locale.forLanguageTag(tag)));

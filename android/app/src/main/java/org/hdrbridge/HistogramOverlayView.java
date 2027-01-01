@@ -11,9 +11,10 @@ import android.graphics.RectF;
 import android.view.View;
 
 final class HistogramOverlayView extends View {
-  private static final int BINS = 256, SIDE = 1024;
+  private static final int BINS = 1024, SIDE = 1024;
   enum Mode { HISTOGRAM, WAVEFORM, CURVE }
   private volatile Mode mode = Mode.HISTOGRAM;
+  private final double[][] plot = new double[3][BINS];
   private final int[] liveBins = new int[3 * BINS];
   private boolean hasHistogram;
   private Bitmap waveform;
@@ -206,16 +207,19 @@ final class HistogramOverlayView extends View {
       }
 
       if (hasHistogram) {
-        double[][] sm = new double[3][BINS];
+        int columns = Math.max(2, Math.min(BINS, Math.round(w - dp(4f))));
         double maxV = 1.0;
         for (int c = 0; c < 3; c++) {
+          java.util.Arrays.fill(plot[c], 0, columns, 0.);
           for (int i = 0; i < BINS; i++) {
             double l = liveBins[c * BINS + Math.max(0, i - 1)];
             double m = liveBins[c * BINS + i];
             double ri = liveBins[c * BINS + Math.min(BINS - 1, i + 1)];
-            sm[c][i] = 0.25 * l + 0.50 * m + 0.25 * ri;
-            // Ignore pure-black (0..1) and clipped-white (254..255) boundary spikes.
-            if (i > 1 && i < BINS - 2 && sm[c][i] > maxV) maxV = sm[c][i];
+            double v = 0.25 * l + 0.50 * m + 0.25 * ri;
+            int column = i * columns / BINS;
+            plot[c][column] = Math.max(plot[c][column], v);
+            // Ignore black and clipped-white spikes when scaling the other peaks.
+            if (i > 1 && i < BINS - 2) maxV = Math.max(maxV, v);
           }
         }
         int[] fills = {
@@ -233,9 +237,9 @@ final class HistogramOverlayView extends View {
           Path poly = new Path();
           path.reset();
           poly.moveTo(dp(2f), gh);
-          for (int i = 0; i < BINS; i++) {
-            double f = Math.min(1.0, Math.sqrt(sm[c][i] / maxV));
-            float gx = dp(2f) + i * (w - dp(4f)) / (BINS - 1f);
+          for (int i = 0; i < columns; i++) {
+            double f = Math.min(1.0, Math.sqrt(plot[c][i] / maxV));
+            float gx = dp(2f) + i * (w - dp(4f)) / (columns - 1f);
             float gy = gh - (float) f * (gh - dp(5f));
             poly.lineTo(gx, gy);
             if (i == 0) path.moveTo(gx, gy); else path.lineTo(gx, gy);

@@ -37,7 +37,7 @@ public class OptionsTest {
   public void defaultsMapToExpectedNativeFormatsAndQualities() throws Exception {
     String[] modes = {"ultrahdr", "png-pq16", "tiff-pq16", "jxl-pq16", "jxr-scrgb-fp16",
         "avif-pq10", "gainmap-extract"};
-    int[] qualities = {95, 4, 6, 95, 100, 95, 95};
+    int[] qualities = {95, 4, 6, 95, 95, 95, 95};
     for (int i = 0; i < modes.length; i++) {
       Options option = Options.defaults(i);
       JSONObject nativeOptions = option.json();

@@ -12,7 +12,7 @@ Tap a photo to view it. On Android 14 or later with an HDR display, the gallery 
 
 ### Collection
 
-Use **Folders** → **Collection** to gather photos from different locations for repeated exports. Open a photo or select several and choose **More** → **Add to collection**. **System files** lets you pick images even when Android does not recognize their type. HDR Bridge checks file headers, skips unsupported or unreadable files and opens the collection if any images were accepted. Opening an image from another app leaves the collection unchanged.
+Use **Folders** → **Collection** to gather photos from different locations for repeated exports. Open a photo or select several and choose **More** → **Add to collection**. **System picker** lets you pick images even when Android does not recognize their type. HDR Bridge checks file headers, skips unsupported or unreadable files and opens the collection if any images were accepted. Opening an image from another app leaves the collection unchanged.
 
 The collection remembers references across launches without copying the files. Originals must remain accessible. Each thumbnail shows the entire photo with its filename below. The collection's **More** menu lets you sort independently by order added (default), name, date taken or date modified. **Remove** when viewing or selecting items and **Clear collection** in the menu leave original files and queued tasks intact.
 
@@ -58,7 +58,7 @@ Tap the output path to select a folder. The folder grant, per-format parameters 
 
 Tap **HDR Bridge** to open **Settings** for language (English, Spanish, French, Russian, Japanese or Simplified Chinese), appearance, working format, scope resolution, SDR base generation, Photo Frame defaults, update checks and third-party licenses. **Reset settings** here restores the Settings tabs to their defaults. Settings changes take effect immediately.
 
-In **Edit & Preview**, tap the filename to override the input color space. Color-space overrides are unavailable for images with gain maps and CMYK images. Selections apply immediately to the source and queued tasks using it, and refresh the preview after a short delay; a decode failure reverts to the previous interpretation. A confirmed source change resets it to Auto, while evicting the cached copy alone keeps the selection.
+In **Edit & Preview**, tap the filename to override the input color space. Color-space overrides are unavailable for images with gain maps and CMYK images. The preview refreshes after a short delay, and a decode failure restores the previous interpretation. Each task keeps the input color space selected when queued; changing it while editing a task affects only that task once you save. A confirmed source change resets it to Auto, while evicting the cached copy alone keeps the selection.
 
 The same menu lets you switch **Working format** while the queue is idle, including for gain-map and CMYK images. After the preview renders successfully, the app saves the new format in **Settings** → **Processing**. This setting applies to future previews and conversions, including tasks already waiting in the queue.
 
@@ -66,7 +66,9 @@ Filenames use the source base name, optional suffix and format-controlled extens
 
 ## HDR preview
 
-The HDR editor uses the shared HDR decoder and requires Android 14 or later, an HDR display and a compatible native graphics surface. It opens full-screen, decodes only when opened, preserves the decoded session and framing across rotation and configuration changes, and supports pinch zoom, elastic panning, animated double-tap zoom/reset, hold-to-compare, luminance/color boost controls, scopes, color sampler and Frame preview. Preview uploads `RGBA16F` textures in PQ16 mode or `RGBA32F` linear Rec.2020 textures in Linear FP32 mode, splitting oversized images into tiles with 1/2-stepped mipmaps when memory permits and keeping the levels already uploaded if another mip level fails to allocate or upload. The editor has no SDR simulation mode.
+The HDR editor uses the shared HDR decoder and requires Android 14 or later, an HDR display and a compatible native graphics surface. It opens full-screen, decodes only when opened, preserves the decoded session and framing across rotation and configuration changes, and supports pinch zoom, elastic panning, animated double-tap zoom/reset, hold-to-compare, luminance/color boost controls, scopes, color sampler and Frame preview. The editor has no SDR simulation mode.
+
+The preview uses `RGBA16F` textures in PQ16 mode and linear Rec.2020 `RGBA32F` textures in Linear FP32 mode. It splits oversized images into tiles and builds progressively smaller mipmap levels when memory allows. If GPU mipmap generation fails, the preview falls back to CPU generation. Limited memory may reduce the number of available mipmap levels.
 
 Tap the photo to show or hide the controls. Tap **Frame** to toggle the active style. Long-press **Frame** to change the style, background, field visibility or per-image captions.
 

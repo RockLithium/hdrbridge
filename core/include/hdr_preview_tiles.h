@@ -144,17 +144,22 @@ template<> struct TextureSample<float> {
 // Keep mips straight while building them. For GPU sampling only, convert
 // every level to premultiplied linear RGB before hardware interpolation.
 template<class T>
-inline void premultiply_for_upload(std::vector<T>& rgba, std::atomic_bool* cancel = nullptr) {
+inline void premultiply_for_upload(T* rgba, size_t pixels, std::atomic_bool* cancel = nullptr) {
   const TextureSample<T> lut;
-  detail::parallel_rows(rgba.size() / 4, 1, [&](size_t begin, size_t end) {
+  detail::parallel_rows(pixels, 1, [&](size_t begin, size_t end) {
     for (size_t i = begin; i < end; ++i) {
       if (cancel && ((i - begin) & 16383u) == 0 && cancel->load()) return;
-      auto* px = rgba.data() + 4 * i;
+      auto* px = rgba + 4 * i;
       if (lut[px[3]] == 1.f) continue;
       const float alpha = std::clamp(lut[px[3]], 0.f, 1.f);
       for (int c = 0; c < 3; ++c) px[c] = TextureSample<T>::encode(lut[px[c]] * alpha);
     }
   });
+}
+
+template<class T>
+inline void premultiply_for_upload(std::vector<T>& rgba, std::atomic_bool* cancel = nullptr) {
+  premultiply_for_upload(rgba.data(), rgba.size() / 4, cancel);
 }
 
 struct TileSpan {

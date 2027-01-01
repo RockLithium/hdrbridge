@@ -4,6 +4,7 @@
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/icc_description.h"
 #include "codecs/gainmap/reconstruction_math.h"
+#include "color/pq.h"
 #include "codecs/jpeg_probe.h"
 #include "color/half_float.h"
 #include "color/luminance_mapping.h"
@@ -1537,8 +1538,7 @@ hdrbridge::detail::DecodedImage decode_jpeg_asset(
           for (size_t channel = 0; channel < 3; ++channel) {
             if (fp32) decoded.linear[pixel * 3u + channel] = finite_float(rec2020[channel]);
             else decoded.rgb[pixel * 3u + channel] =
-                static_cast<uint16_t>(std::llround(forward_pq(
-                    std::clamp(rec2020[channel], 0.0, 10000.0)) * 65535.0));
+                hdrbridge::detail::quantize_pq16(rec2020[channel]);
           }
         }
       }

@@ -1,0 +1,40 @@
+# Both the portable package and cmake --install consume windeployqt output.
+# Filter here too, since previous builds can leave extra libraries behind.
+cmake_minimum_required(VERSION 3.24)
+if(NOT IS_DIRECTORY "${runtime_dir}" OR NOT IS_ABSOLUTE "${CMAKE_INSTALL_PREFIX}")
+  message(FATAL_ERROR "Invalid Windows runtime source or destination")
+endif()
+file(TO_CMAKE_PATH "${runtime_dir}" runtime_dir)
+file(TO_CMAKE_PATH "${CMAKE_INSTALL_PREFIX}" CMAKE_INSTALL_PREFIX)
+set(unused_styles "fluentwinui3|fusion|imagine|material|universal|windows")
+file(GLOB libraries "${runtime_dir}/*.dll")
+foreach(library IN LISTS libraries)
+  get_filename_component(name "${library}" NAME)
+  string(TOLOWER "${name}" lower)
+  if(lower MATCHES "^(icuuc|d3dcompiler_47|dxcompiler|dxil|qt6(test|quicktest)d?)[.]dll$"
+     OR lower MATCHES "^qt6quickcontrols2(${unused_styles})(styleimpl)?d?[.]dll$")
+    continue()
+  endif()
+  file(INSTALL "${library}" DESTINATION "${CMAKE_INSTALL_PREFIX}")
+endforeach()
+foreach(plugin platforms qml generic iconengines imageformats networkinformation tls styles)
+  if(IS_DIRECTORY "${runtime_dir}/${plugin}")
+    file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}" TYPE DIRECTORY FILES "${runtime_dir}/${plugin}"
+         REGEX "/qtquick/(controls/(${unused_styles})|nativestyle)$" EXCLUDE)
+  endif()
+endforeach()
+
+set(root "${CMAKE_CURRENT_LIST_DIR}/..")
+set(licenses "${CMAKE_INSTALL_PREFIX}/licenses")
+file(INSTALL DESTINATION "${licenses}" FILES
+     "${root}/third_party/licenses/GPL-3.0.txt" "${root}/third_party/licenses/LGPL-3.0.txt"
+     "${root}/third_party/licenses/vcpkg.txt")
+file(INSTALL "${root}/desktop/assets/Ubuntu-LICENSE.txt" DESTINATION "${licenses}" RENAME Ubuntu.txt)
+file(READ "${root}/THIRD_PARTY_NOTICES.md" notices)
+string(REPLACE "(third_party/licenses/" "(licenses/" notices "${notices}")
+string(REPLACE "(desktop/assets/Ubuntu-LICENSE.txt)" "(licenses/Ubuntu.txt)" notices "${notices}")
+foreach(doc android/THIRD_PARTY.md web/README.md)
+  string(REPLACE "(${doc})" "(https://github.com/RockLithium/hdrbridge/blob/main/${doc})" notices "${notices}")
+endforeach()
+file(WRITE "${CMAKE_INSTALL_PREFIX}/THIRD_PARTY_NOTICES.md" "${notices}")
+list(APPEND CMAKE_INSTALL_MANIFEST_FILES "${CMAKE_INSTALL_PREFIX}/THIRD_PARTY_NOTICES.md")

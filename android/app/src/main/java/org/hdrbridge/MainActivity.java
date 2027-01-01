@@ -963,6 +963,9 @@ public class MainActivity extends Activity {
           if (editIdx >= 0) {
             AppModel.Task t = model.tasks.get(editIdx);
             t.updateOptions(opt);
+          if (data.hasExtra("task_color"))
+            t.interpretation = new AppModel.Interpretation(data.getLongExtra("task_version", -1),
+                data.getIntExtra("task_color", 0));
           } else {
             AppModel.Source found = null;
             for (AppModel.Source s : model.sources) {
@@ -1103,7 +1106,8 @@ public class MainActivity extends Activity {
                           .append(j.optInt("height"))
                           .append(" • ")
                           .append(j.optInt("bitDepth"))
-                          .append(" bit • ")
+                          .append(" bit\n\n")
+                          .append(t("Format")).append(": ")
                           .append(j.optString("codec"))
                           .append(" • ")
                           .append(j.optString("pixelFormat"));
@@ -1111,7 +1115,7 @@ public class MainActivity extends Activity {
     if (j.optBoolean("isFloat")) b.append(" • Float");
     if (j.optBoolean("hasAlpha")) b.append(" • Alpha");
     if (j.has("inputInterpretation")) b.append("\n").append(t("Interpret Image")).append(" • ").append(j.optString("inputInterpretation"));
-    if (j.has("signalWarning")) b.append("\n").append(j.optString("signalWarning"));
+    if (j.has("signalWarning")) b.append("\n").append(t(j.optString("signalWarning")));
     inspectorSections(j, (title,value) -> b.append("\n\n").append(title).append(": ").append(value));
     return b.toString();
   }
@@ -1287,8 +1291,12 @@ public class MainActivity extends Activity {
         TextView first = new TextView(this);
         org.json.JSONObject sourceInfo = t.source.info;
         String sourceFormat = sourceInfo == null ? "" : sourceInfo.optString("format");
-        if (sourceFormat.isEmpty()) sourceFormat = t("Image");
-        String extraTag = "";
+        if (sourceFormat.isEmpty()) {
+          int dot = t.source.name.lastIndexOf('.');
+          sourceFormat = dot < 0 || dot == t.source.name.length() - 1 ? t("Image")
+              : t.source.name.substring(dot + 1).toUpperCase(java.util.Locale.ROOT);
+        }
+        String extraTag = t.options.format != 0 && t.options.gainmap() ? " (" + t("Gain Map") + ")" : "";
         if (t.options.photoFrame && t.options.format != 6) {
           extraTag += " + " + t("Photo Frame");
         }
@@ -1674,6 +1682,8 @@ public class MainActivity extends Activity {
                      .putExtra("options_json", t.options.save().toString())
                      .putExtra("source_name", t.source.name)
                      .putExtra("editing_task_index", idx)
+                     .putExtra("task_color", t.interpretation.color)
+                     .putExtra("task_version", t.interpretation.version)
                      .putExtra("start_chrome_visible", true)
                      .putExtra("luma_mode", t.options.lumaMode)
                      .putExtra("luma_target_nits", t.options.lumaTargetNits)

@@ -13,8 +13,8 @@ namespace hdrbridge {
 class JxlMetadataBoxes {
  public:
   JxlMetadataBoxes(JxlDecoder* decoder, std::vector<uint8_t>& exif,
-                   std::vector<uint8_t>& xmp)
-      : decoder_(decoder), exif_(exif), xmp_(xmp) {}
+                   std::vector<uint8_t>& xmp, size_t limit = SIZE_MAX)
+      : decoder_(decoder), exif_(exif), xmp_(xmp), remaining_(limit) {}
 
   void start_box() {
     finish_box();
@@ -50,6 +50,8 @@ class JxlMetadataBoxes {
 
  private:
   void append_chunk() {
+    if (remaining_ < kChunkSize) throw std::runtime_error("JPEG XL metadata exceeds size limit");
+    remaining_ -= kChunkSize;
     target_->resize(offset_ + kChunkSize);
     if (JxlDecoderSetBoxBuffer(decoder_, target_->data() + offset_, kChunkSize) !=
         JXL_DEC_SUCCESS) {
@@ -62,6 +64,7 @@ class JxlMetadataBoxes {
   std::vector<uint8_t>& exif_;
   std::vector<uint8_t>& xmp_;
   std::vector<uint8_t>* target_ = nullptr;
+  size_t remaining_;
   size_t offset_ = 0;
 };
 

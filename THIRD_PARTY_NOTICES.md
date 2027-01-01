@@ -25,6 +25,7 @@ Primary dependencies:
 | libjpeg-turbo | JPEG backend for Ultra HDR | BSD-style IJG/libjpeg-turbo licenses |
 | Brotli / Highway / Little CMS | libjxl runtime dependencies | permissive licenses; exact texts bundled |
 | nlohmann/json | CLI, Android JNI, Web and EXIF-caption JSON handling | MIT; header-only |
+| Qt 6.10.2 | Windows Quick interface, QML, controls, dialogs and rendering | LGPLv3 / GPLv3. The Windows package includes the dynamically linked Qt libraries and plugins and the [LGPLv3 text](third_party/licenses/LGPL-3.0.txt). [Qt module sources](https://download.qt.io/archive/qt/6.10/6.10.2/submodules/) for qtbase, qtdeclarative and qtsvg. Shader Tools and Qt Tools are used during the build. |
 | Windows Imaging Component (WIC) | Windows JPEG XR encode/decode | operating-system API on Windows |
 | jxrlib | Android and Web JPEG XR encode/decode | BSD-style permissive license; statically linked in Android and Web builds |
 | Wikimedia Commons camera/brand logo SVGs | Photo Frame visual assets | Public domain (`PD-textlogo` / simple geometric shapes) on Wikimedia Commons; manufacturer trademarks retained by respective owners (see `assets/frame-logos/SOURCE.md`) |
@@ -32,9 +33,8 @@ Primary dependencies:
 | Ubuntu Regular and Bold 0.83 | Windows interface | Copyright 2011 Canonical Ltd. [Ubuntu Font Licence 1.0](desktop/assets/Ubuntu-LICENSE.txt) |
 | stb | Photo Frame font rasterization | MIT; license text retained with bundled assets |
 | NanoSVG | Photo Frame SVG support | zlib; license text retained with bundled assets |
-| Lucide | Windows Edit & Preview vector icon paths | ISC (portions Feather / MIT); license text bundled in `licenses/lucide.txt` |
 | Expat | XMP parsing across Windows, Android and Web | MIT; exact installed text bundled |
 
 ## Linking
 
-Windows ships libheif and libde265 as replaceable DLLs. Android and Web link these libraries statically; Android source and relinking requirements are described in [Android third-party materials](android/THIRD_PARTY.md), and the Web modules can be rebuilt from the pinned sources and scripts in [web/](web/README.md). The Web build excludes x265. Windows and Android builds with x265 are distributed under GPLv3 as combined works. The HDR Bridge source remains available under Apache-2.0.
+Windows ships Qt, libheif and libde265 as replaceable DLLs. Android and Web link libheif and libde265 statically. Android source and relinking requirements are described in [Android third-party materials](android/THIRD_PARTY.md), and the Web modules can be rebuilt from the pinned sources and scripts in [web/](web/README.md). The Web build excludes x265. Windows and Android builds with x265 are distributed under GPLv3 as combined works. The HDR Bridge source remains available under Apache-2.0.

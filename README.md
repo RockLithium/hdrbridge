@@ -1,76 +1,75 @@
 # HDR Bridge
 
-HDR Bridge is a local HDR still-image converter for Windows, Android and the Web. It normalizes direct PQ/HLG, linear and gain-map images to a Rec.2020 working image (PQ16 by default, with optional linear FP32 on Windows and Android), then writes direct HDR and gain-map output formats. HDR reconstruction and color transforms are calculated in linear light.
+HDR Bridge is a local HDR photo viewer, editor and converter for Windows and Android, with a browser-based converter.
 
-Files are processed on the device. HDR previews use native display paths on supported systems.
+View HDR photos natively, convert between direct HDR and gain-map formats, adjust peak luminance or export 16-bit and floating-point files from HDR and SDR sources.
+
+## Download
+
+| Platform | Get HDR Bridge | Guide |
+| --- | --- | --- |
+| Windows x64 | [Installer (.exe) or portable ZIP](https://github.com/RockLithium/hdrbridge/releases/latest) | [Windows](docs/WINDOWS.md) · [CLI](docs/CLI.md) |
+| Android 8.0+ · ARM64 | [Signed APK](https://github.com/RockLithium/hdrbridge/releases/latest) | [Android](android/README.md) |
+| Web | [Open in browser](https://rocklithium.github.io/hdrbridge/) | [Web](web/README.md) |
+
+On Android, **Edit & Preview** requires Android 14 or later, an HDR display and a compatible graphics surface.
+
+## Features
+
+- **Windows and Android** support HDR viewing, luminance and color boost adjustments, [Photo Frame](docs/OUTPUT_FORMATS.md#frame-photo-frame) and batch conversion.
+- **Web** converts one HDR image at a time in your browser.
+
+All three versions process files locally. HDR previews use native display paths on supported systems.
+
+The shared C++ core normalizes direct PQ/HLG, linear and gain-map images to a Rec.2020 working image (PQ16 by default, with optional linear FP32 on Windows and Android), then writes direct HDR and gain-map output formats. HDR reconstruction and color transforms are calculated in linear light.
 
 ## Supported inputs
 
-All platforms share the C++ core and support these principal HDR input families:
+All three versions support the following HDR input families.
 
-- direct PQ or HLG HEIF/HIF, Panasonic HSP, AVIF, PNG, TIFF and JPEG XL;
-- Apple Adaptive HDR HEIC/JPEG, ISO `tmap` HEIF/HEIC, and OPPO trailing-`jxrs` HEIC;
-- ISO Ultra HDR JPEG and Adobe HDR Gain Map XMP JPEG, including mono and RGB gain maps;
-- gain-map AVIF, JPEG XL (`jhgm`) and TIFF;
-- FP16 scRGB JPEG XR.
+- Direct PQ or HLG HEIF/HIF, Panasonic HSP, AVIF, PNG, TIFF and JPEG XL
+- Apple Adaptive HDR HEIC/JPEG, ISO `tmap` HEIF/HEIC and OPPO trailing-`jxrs` HEIC
+- ISO Ultra HDR JPEG and Adobe HDR Gain Map XMP JPEG, including mono and RGB gain maps
+- Gain-map AVIF, JPEG XL (`jhgm`) and TIFF
+- FP16 scRGB JPEG XR
 
 Windows and Android also accept OpenEXR and SDR still images, including JPEG/JFIF, WebP, GIF and BMP. Animated WebP and GIF inputs use the first frame.
 
+## Supported outputs
+
+All three versions can export the following formats.
+
+- Ultra HDR JPEG
+- 16-bit HDR PNG in PQ or HLG
+- HDR AVIF in PQ or HLG, or RGB gain-map AVIF
+- 16-bit JPEG XL in PQ or HLG, or RGB gain-map JPEG XL
+- 16-bit PQ HDR TIFF with optional lossless Deflate compression
+- FP16 linear scRGB JPEG XR
+
+Windows and Android also support the following outputs.
+
+- 10-bit or 12-bit HDR HIF in PQ or HLG
+- 8-bit, 10-bit or 12-bit RGB gain-map HEIC
+- FP16 or FP32 linear OpenEXR
+- Embedded gain-map extraction in the original format where possible, or as PNG, TIFF or JPEG
+
+For AVIF, Windows and Android offer 10-bit and 12-bit output. See [Output formats](docs/OUTPUT_FORMATS.md) for controls and defaults.
+
 ## Windows application
 
-Available outputs:
+Open a photo from File Explorer to view it in its own window. Choose **Edit** to adjust the photo and save a copy. From the editor, choose **Open in workspace** to continue with the same adjustments and export settings.
 
-- Ultra HDR JPEG;
-- 16-bit HDR PNG in PQ or HLG;
-- 10-bit or 12-bit HDR AVIF in PQ or HLG;
-- RGB gain-map AVIF;
-- 10-bit or 12-bit HDR HIF in PQ or HLG;
-- 8-bit, 10-bit or 12-bit RGB gain-map HEIC;
-- 16-bit JPEG XL in PQ or HLG;
-- RGB gain-map JPEG XL;
-- 16-bit PQ HDR TIFF with optional lossless Deflate compression;
-- FP16 linear scRGB JPEG XR;
-- FP16 or FP32 linear OpenEXR;
-- embedded gain-map extraction to the original payload where possible, or PNG, TIFF and JPEG images.
-
-Optional [Photo Frame](docs/OUTPUT_FORMATS.md#frame-photo-frame) (Outer, Inset, Bar or Overlay) and luminance adjustment (target peak/multiplier, midtone follow, color boost) apply to standard outputs.
-
-See [output formats](docs/OUTPUT_FORMATS.md) for controls and defaults.
-
-The Inspector reports the encoded source representation, metadata, gain-map components and reconstructed HDR separately. The task queue is sequential so large images do not accumulate in memory; tasks retain independent settings, status and progress, and a bad or unsupported file does not stop the rest of the queue.
-
-Download the Windows x64 installer or portable ZIP from [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases). The [CLI](docs/CLI.md) is `bin\hdrbridge.exe`. Select **Add HDR Bridge CLI to PATH** during installation to use `hdrbridge` in a new terminal. The installer supports in-place upgrades. Both builds are unsigned; Windows may show a SmartScreen or unknown-publisher warning.
-
-Click **HDR Bridge** to open **Settings** for language (English, Spanish, French, Russian, Japanese or Simplified Chinese), appearance, working format, scope resolution, SDR base generation, Photo Frame defaults, update checks and third-party licenses. Use **Reset settings** in the main window to restore all output formats to their defaults after confirmation, or in **Settings** to restore the Settings tabs before saving. Right-click one or more files in **FILES** and choose **Interpret Image** to override the input color space; images with gain maps and CMYK images are skipped. **Apply** updates the preview, Inspector and queued tasks using those files, and a confirmed source replacement resets the override to Auto.
-
-In **PREVIEW**, click **Frame** to toggle the active style. Click its arrow or right-click **Frame** to change the style, background, field visibility or per-image captions.
-
-Use the histogram button to toggle the scope and click the scope to switch between the RGB histogram and waveform. Turn on the eyedropper to [read a pixel](docs/COLOR_PIPELINE.md#scopes-and-color-sampler) under the pointer; right-click to pin it while adjusting the image, and right-click again or press **Esc** to unpin.
-
-Both Windows builds check for updates in the background, or manually via the version label or **Settings**. The portable build updates only the version indicator in the background and offers to open the GitHub release page on manual checks. The installed build asks before downloading and installing an update; after verification and any Windows permission prompt, idle windows from the same installation close (other copies stay open), installation runs and HDR Bridge restarts. Updates never interrupt active conversions: if a queue is running, click the version label after it finishes to install.
-
-## Web application
-
-The browser version lives in [`web/`](web/) and is built independently from the desktop application. It runs the portable HDR core in a Web Worker, includes links to the Windows and Android releases, and supports the same principal direct-HDR and gain-map input families. Browser outputs are Ultra HDR JPEG, HDR PNG, HDR AVIF, JPEG XL, direct HDR TIFF and FP16 scRGB JPEG XR. AVIF and JPEG XL support direct PQ/HLG and ISO gain-map output. Files remain on the device.
+Launch HDR Bridge without a file to browse folders, collect photos in the **Media pool** and export a batch. The [Windows guide](docs/WINDOWS.md) covers the viewer, keyboard shortcuts, editing and the task queue. Both Windows builds include the [CLI](docs/CLI.md).
 
 ## Android application
 
-The native [Android application](android/README.md) brings the shared C++ core to ARM64 devices running Android 8.0 or later, with an English, Spanish, French, Russian, Japanese and Simplified Chinese interface, a photo gallery, per-task output settings and a sequential conversion queue. Signed release APKs are published on [GitHub Releases](https://github.com/RockLithium/hdrbridge/releases); tap the version beside the title to check for verified Android updates. Native [Edit & Preview](android/README.md#hdr-preview) uses the shared decoder and requires Android 14 or later, an HDR display and a compatible graphics surface.
+Browse **Photos** and **Albums**, or use **Folders** for images missing from the system gallery. Gather photos from multiple locations in [Collection](android/README.md#collection). From another app, open a photo with HDR Bridge or share multiple photos with it. Choose **Export** to convert photos immediately or [queue them](android/README.md#tasks) with per-task settings.
 
-The [Android gallery](android/README.md#gallery) opens to **Photos** on a fresh launch. On Android 14 or later with an HDR display, you can browse HDR thumbnails, view photos in HDR and zoom in for full-resolution detail. Sort by capture date or recent changes, use **Folders** to open files missing from the system gallery, and gather images from multiple locations in [Collection](android/README.md#collection). Choose **Export** for conversion or **More** to copy or move originals.
+On Android 14 or later with an HDR display, the [gallery](android/README.md#gallery) shows HDR thumbnails and full-screen photos. Zoom in for full-resolution detail or open [Edit & Preview](android/README.md#hdr-preview) to adjust the photo.
 
-## Build on Windows
+## Web application
 
-Requirements and reproducible build commands are in [docs/BUILDING.md](docs/BUILDING.md). A typical Release build is:
-
-```powershell
-.\scripts\bootstrap-vcpkg-local.ps1
-cmake --preset windows-release
-cmake --build --preset windows-release
-ctest --test-dir build-vs -C Release --output-on-failure
-```
-
-Run `build-vs\bin\Release\hdrbridge.exe` or `build-vs\bin\Release\bin\hdrbridge.exe --help`.
+[HDR Bridge Web](https://rocklithium.github.io/hdrbridge/) accepts HDR inputs only. It runs the shared core in a Web Worker and uses the browser's native image preview where supported. You can still download a converted file if the browser cannot display it. See the [Web guide](web/README.md) for details.
 
 ## Documentation
 
@@ -80,6 +79,19 @@ Run `build-vs\bin\Release\hdrbridge.exe` or `build-vs\bin\Release\bin\hdrbridge.
 - [Metadata](docs/METADATA.md) — source inspection and output preservation
 - [Architecture](docs/ARCHITECTURE.md) — desktop/core/Web/Android boundaries
 - [CLI guide](docs/CLI.md) — command-line usage and scripting
+
+## Build on Windows
+
+Requirements (including Qt 6.10 via `Qt6_ROOT`) and reproducible build commands are in [docs/BUILDING.md](docs/BUILDING.md). To build and test a Release configuration, run the following commands from the repository root.
+
+```powershell
+.\scripts\bootstrap-vcpkg-local.ps1
+cmake --preset windows-release
+cmake --build --preset windows-release
+ctest --test-dir build-vs -C Release --output-on-failure
+```
+
+Run `build-vs\bin\Release\hdrbridge.exe` or `build-vs\bin\Release\bin\hdrbridge.exe --help`.
 
 ## Privacy and fixtures
 

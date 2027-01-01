@@ -1,5 +1,6 @@
 #include "test-directory.h"
 #include "codecs/hsp.h"
+#include "metadata/capture_info.h"
 #include "codecs/heif.h"
 #include "image/orientation.h"
 #include <libheif/heif.h>
@@ -300,6 +301,11 @@ int main() {
       opts.xmp = "<?xpacket begin=''?><x:xmpmeta><xmp:Rating>5</xmp:Rating></x:xmpmeta>";
 
       const auto hsp = make_synthetic_hsp(opts);
+      const UniqueTempDir capture("hdrbridge-hsp-camera");
+      const auto camera = capture.path / "camera.hsp";
+      std::ofstream(camera, std::ios::binary).write(reinterpret_cast<const char*>(hsp.data()), hsp.size());
+      const auto tags = hdrbridge::capture_info(camera);
+      require(tags.value("Make","") == "Panasonic" && !tags.contains("GPSLatitude"), "HSP capture details");
       const auto heif = hdrbridge::detail::build_heif_from_hsp_bytes(hsp);
       const auto info = hdrbridge::detail::inspect_hsp_bytes("synthetic.hsp", hsp);
 

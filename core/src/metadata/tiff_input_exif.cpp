@@ -6,6 +6,28 @@
 
 namespace hdrbridge {
 
+std::vector<uint8_t> read_camera_ifds(const std::filesystem::path& path, uint32_t width,
+                                      uint32_t height, std::vector<uint8_t>* xmp) {
+  // Read only the TIFF header, camera IFDs and retained metadata ranges.
+  std::ifstream stream(path, std::ios::binary | std::ios::ate);
+  const auto size = stream.tellg();
+  if (size < 0) throw std::runtime_error("Cannot open TIFF metadata");
+  uint64_t remaining_metadata = 16u * 1024u * 1024u;
+  return metadata::repack([&](size_t offset, size_t count) {
+    if (offset > static_cast<uint64_t>(size) ||
+        count > static_cast<uint64_t>(size) - offset || count > remaining_metadata) {
+      throw std::runtime_error("TIFF metadata size or offset is invalid");
+    }
+    std::vector<uint8_t> bytes(count);
+    if (!stream.seekg(static_cast<std::streamoff>(offset)) ||
+        !stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(count))) {
+      throw std::runtime_error("Cannot read TIFF metadata");
+    }
+    remaining_metadata -= count;
+    return bytes;
+  }, width, height, true, xmp);
+}
+
 std::vector<uint8_t> read_tiff_input_exif(TIFF* tiff, SourceInfo& info) {
   toff_t exif_offset = 0, gps_offset = 0;
   char* text = nullptr;
@@ -24,27 +46,9 @@ std::vector<uint8_t> read_tiff_input_exif(TIFF* tiff, SourceInfo& info) {
     return {};
   }
   try {
-    // Read only the TIFF header, camera IFDs and retained metadata ranges.
-    std::ifstream stream(info.path, std::ios::binary | std::ios::ate);
-    const auto size = stream.tellg();
-    if (size < 0) throw std::runtime_error("Cannot open TIFF metadata");
     const bool transpose = info.original_orientation >= 5;
-    const uint32_t width = transpose ? info.height : info.width;
-    const uint32_t height = transpose ? info.width : info.height;
-    uint64_t remaining_metadata = 16u * 1024u * 1024u;
-    auto exif = metadata::repack([&](size_t offset, size_t count) {
-      if (offset > static_cast<uint64_t>(size) ||
-          count > static_cast<uint64_t>(size) - offset || count > remaining_metadata) {
-        throw std::runtime_error("TIFF metadata size or offset is invalid");
-      }
-      std::vector<uint8_t> bytes(count);
-      if (!stream.seekg(static_cast<std::streamoff>(offset)) ||
-          !stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(count))) {
-        throw std::runtime_error("Cannot read TIFF metadata");
-      }
-      remaining_metadata -= count;
-      return bytes;
-    }, width, height, true);
+    auto exif = read_camera_ifds(info.path, transpose ? info.height : info.width,
+                                 transpose ? info.width : info.height, nullptr);
     info.exif_present = true;
     info.exif_status = "present";
     return exif;

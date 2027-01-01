@@ -100,6 +100,33 @@ final class AppModel {
       if (--readers == 0 && retired) file.delete();
     }
   }
+  static final class Inspection implements AutoCloseable {
+    private final Snapshot snapshot;
+    final File file;
+    final JSONObject info;
+    final int decode;
+    final long version;
+
+    Inspection(Snapshot snapshot, long version) {
+      this.snapshot = snapshot;
+      this.file = snapshot.file;
+      this.info = snapshot.info;
+      this.decode = snapshot.decode;
+      this.version = version;
+    }
+    @Override public void close() { snapshot.close(); }
+  }
+
+  static final class Interpretation {
+    final long version;
+    final int color;
+    Interpretation(long version, int color) {
+      this.version = version;
+      this.color = color;
+    }
+    int forSource(Source s) { return version == s.version ? color : 0; }
+  }
+
   static class Source {
     volatile Uri uri;
     volatile String name;
@@ -114,6 +141,9 @@ final class AppModel {
     volatile long version;
     private Revision lastKnown = Revision.UNKNOWN;
 
+    Interpretation interpretation() {
+      synchronized (cacheLock) { return new Interpretation(version, color); }
+    }
     boolean applyColor(long expectedVersion, int value) {
       synchronized (cacheLock) {
         if (expectedVersion != version) return false;
@@ -179,7 +209,8 @@ final class AppModel {
     }
   }
   static class Task {
-    Source source;
+    final Source source;
+    Interpretation interpretation;
     Options options;
     Uri folder, output;
     String customStem;
@@ -187,6 +218,7 @@ final class AppModel {
     int progress;
     Task(Source s, Options o, Uri f) {
       source = s;
+      interpretation = s.interpretation();
       options = o;
       folder = f;
       filename = o.filename(s.name, s.gainMapExtension());
@@ -293,25 +325,29 @@ final class AppModel {
     }
     return Revision.UNKNOWN;
   }
-  Snapshot inspectNow(Source s) throws Exception { return inspectNow(s, fp32); }
-  Snapshot inspectNow(Source s, boolean linear) throws Exception {
+  Inspection inspectNow(Source s) throws Exception { return inspectNow(s, fp32, null); }
+  Inspection inspectNow(Source s, boolean linear, Interpretation task) throws Exception {
     synchronized (s) {
       Snapshot snapshot = null;
       try {
         snapshot = s.snapshot(context.getCacheDir(), revision(s.uri),
             () -> context.getContentResolver().openInputStream(s.uri));
-        int decode = s.color | (linear ? 65536 : 0);
+        int decode = (task == null ? s.color : task.forSource(s)) | (linear ? 65536 : 0);
         if (snapshot.info == null || snapshot.decode != decode) {
           snapshot.info = new JSONObject(NativeBridge.inspectWithColor(snapshot.file.getAbsolutePath(), decode));
           snapshot.decode = decode;
         }
-        s.info = snapshot.info;
-        s.error = "";
-        return snapshot;
+        if (task == null || (decode & 65535) == s.color) {
+          s.info = snapshot.info;
+          s.error = "";
+        }
+        return new Inspection(snapshot, s.version);
       } catch (Exception | Error e) {
         if (snapshot != null) snapshot.close();
-        s.info = null;
-        s.error = e.getMessage() == null ? e.toString() : e.getMessage();
+        if (task == null) {
+          s.info = null;
+          s.error = e.getMessage() == null ? e.toString() : e.getMessage();
+        }
         throw e;
       }
     }
@@ -386,20 +422,16 @@ final class AppModel {
     changed();
     File output = null;
     ConversionWorkspace workspace = null;
-    final Snapshot lease;
-    final int decode;
+    final Inspection lease;
     try {
-      synchronized (t.source) {
-        lease = inspectNow(t.source);
-        decode = lease.decode;
-      }
+      lease = inspectNow(t.source, fp32, t.interpretation);
     } catch (Exception | OutOfMemoryError e) {
       t.status = "Failed";
       t.detail = e.getMessage();
       changed();
       return;
     }
-    try (Snapshot input = lease) {
+    try (Inspection input = lease) {
       if (cancelled)
         throw new InterruptedException("Cancelled");
       if (t.options.format == 6 && !input.info.optBoolean("gainMapPresent", false)) {
@@ -419,7 +451,7 @@ final class AppModel {
       JSONObject nativeOptions = t.options.json();
       nativeOptions.put("preserve_sdr_base", preserve);
       nativeOptions.put("reinhard_base", reinhard);
-      if (t.options.format != 6) nativeOptions.put("decode", decode);
+      if (t.options.format != 6) nativeOptions.put("decode", input.decode);
       if (t.options.photoFrame && t.options.format != 6) {
         File font = new File(context.getFilesDir(), "Roboto-Bold.ttf");
         try (InputStream in = context.getAssets().open("fonts/Roboto-Bold.ttf");

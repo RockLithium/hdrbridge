@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <stop_token>
 
 namespace hdrbridge::app_update {
 
@@ -36,9 +37,9 @@ std::optional<Release> parse_latest_release(std::string_view json, std::string* 
 std::optional<Release> parse_release_checksums(std::string_view checksums, std::string* error = nullptr);
 std::string serialize_release(const Release& release);
 std::optional<Release> parse_cached_release(std::string_view json);
-std::optional<Release> check_latest(std::string* error = nullptr);
+std::optional<Release> check_latest(std::string* error = nullptr, std::stop_token stop = {});
 std::optional<VerifiedInstaller> download_installer(
-    const Release& release, ProgressCallback progress = {}, std::string* error = nullptr);
+    const Release& release, ProgressCallback progress = {}, std::string* error = nullptr, std::stop_token stop = {});
 bool verify_installer(const std::filesystem::path& path, std::string_view expected_sha256,
                       std::uint64_t expected_size = 0, std::string* error = nullptr);
 // Portable copies have no installation directory.

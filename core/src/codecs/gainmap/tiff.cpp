@@ -1,3 +1,4 @@
+#include "infrastructure/pixel_workers.h"
 #include "finite_float.h"
 #include "codecs/gainmap/tiff.h"
 #include "codecs/gainmap/icc_description.h"
@@ -5,6 +6,7 @@
 #include "codecs/gainmap/decode_support.h"
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
+#include "color/pq.h"
 #include "color/icc_rgb_primaries.h"
 #include "image/orientation.h"
 #include "metadata/tiff_input_exif.h"
@@ -380,38 +382,60 @@ ReconstructedHdr reconstruct_adobe_gainmap_tiff(
                             (alternate_headroom - base_headroom), 0.0, 1.0);
     if (alternate_headroom < base_headroom) weight = -weight;
   }
-  double maximum_linear = 0.0;
-  long double sum_max_linear = 0.0;
-  for (uint32_t y = 0; y < height; ++y) {
-    if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
-    for (uint32_t x = 0; x < width; ++x) {
-      const size_t pixel = static_cast<size_t>(y) * width + x;
-      std::array<double, 3> base_linear_rgb{};
-      for (size_t channel = 0; channel < 3; ++channel) {
-        const float encoded_base = tiff.base[pixel * 3u + channel] / 65535.0f;
-        const double base_linear = cmsEvalToneCurveFloat(tiff.base_curves[channel], encoded_base);
-        if (base_only) { base_linear_rgb[channel] = base_linear; continue; }
-        const double encoded_map = sample_map_bilinear(
-            tiff.map, output.info.gain_map_width, output.info.gain_map_height,
-            width, height, x, y, channel);
-        const double log_gain = tiff.metadata.minimum[channel] +
-            (tiff.metadata.maximum[channel] - tiff.metadata.minimum[channel]) *
-                std::pow(encoded_map, 1.0 / tiff.metadata.gamma[channel]);
-        base_linear_rgb[channel] =
-            (base_linear + tiff.metadata.base_offset[channel]) *
-                std::exp2(log_gain * weight) -
-            tiff.metadata.alternate_offset[channel];
-      }
-      const auto rec2020 = rec2020_from_gainmap_base(base_linear_rgb, output.info.primaries);
-      const double pixel_max = std::max({rec2020[0], rec2020[1], rec2020[2], 0.0});
-      maximum_linear = std::max(maximum_linear, pixel_max);
-      sum_max_linear += pixel_max;
-      for (size_t channel = 0; channel < 3; ++channel) {
-        if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * 203.0);
-        else output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
-            forward_pq(std::max(rec2020[channel], 0.0) * 203.0) * 65535.0));
+  // Evaluate the profile once per distinct 16-bit input, before sharing it across workers.
+  std::array<std::vector<float>, 3> curves;
+  for (size_t c = 0; c < 3; ++c) {
+    curves[c].resize(65536);
+    for (size_t code = 0; code < curves[c].size(); ++code)
+      curves[c][code] = cmsEvalToneCurveFloat(tiff.base_curves[c], code / 65535.0f);
+  }
+  // Keep the reduction order independent of the number of workers.
+  constexpr size_t span = 16384;
+  const size_t count = tiff.base.size() / 3;
+  struct Stats {
+    double maximum_linear = 0.0;
+    long double sum_max_linear = 0.0;
+  };
+  std::vector<Stats> stats((count + span - 1) / span);
+  hdrbridge::detail::parallel_pixel_blocks(count, [&](size_t begin, size_t end) {
+    for (size_t i = (begin + span - 1) / span; i * span < end; ++i) {
+      if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
+      auto& [maximum_linear, sum_max_linear] = stats[i];
+      const size_t limit = std::min(count, (i + 1) * span);
+      for (size_t pixel = i * span; pixel < limit; ++pixel) {
+        const auto x = static_cast<uint32_t>(pixel % width);
+        const auto y = static_cast<uint32_t>(pixel / width);
+        std::array<double, 3> base_linear_rgb{};
+        for (size_t channel = 0; channel < 3; ++channel) {
+          const double base_linear = curves[channel][tiff.base[pixel * 3u + channel]];
+          if (base_only) { base_linear_rgb[channel] = base_linear; continue; }
+          const double encoded_map = sample_map_bilinear(
+              tiff.map, output.info.gain_map_width, output.info.gain_map_height,
+              width, height, x, y, channel);
+          const double log_gain = tiff.metadata.minimum[channel] +
+              (tiff.metadata.maximum[channel] - tiff.metadata.minimum[channel]) *
+                  std::pow(encoded_map, 1.0 / tiff.metadata.gamma[channel]);
+          base_linear_rgb[channel] =
+              (base_linear + tiff.metadata.base_offset[channel]) *
+                  std::exp2(log_gain * weight) -
+              tiff.metadata.alternate_offset[channel];
+        }
+        const auto rec2020 = rec2020_from_gainmap_base(base_linear_rgb, output.info.primaries);
+        const double pixel_max = std::max({rec2020[0], rec2020[1], rec2020[2], 0.0});
+        maximum_linear = std::max(maximum_linear, pixel_max);
+        sum_max_linear += pixel_max;
+        for (size_t channel = 0; channel < 3; ++channel) {
+          if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * 203.0);
+          else output.rec2020_pq_rgb[pixel * 3u + channel] = hdrbridge::detail::quantize_pq16(rec2020[channel] * 203.0);
+        }
       }
     }
+  });
+  double maximum_linear = 0.0;
+  long double sum_max_linear = 0.0;
+  for (const auto& part : stats) {
+    maximum_linear = std::max(maximum_linear, part.maximum_linear);
+    sum_max_linear += part.sum_max_linear;
   }
   output.max_cll = static_cast<uint16_t>(std::clamp(
       std::llround(maximum_linear * 203.0), 0ll, 65535ll));

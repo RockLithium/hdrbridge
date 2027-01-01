@@ -198,7 +198,7 @@ final class PhotoDetails extends Dialog {
 
   private void readTechnical() {
     if (closed) return;
-    try (AppModel.Snapshot snap = host.model.inspectNow(source)) {
+    try (AppModel.Inspection snap = host.model.inspectNow(source)) {
       if (closed) return;
       String tags = NativeBridge.captureInfo(snap.file.getAbsolutePath());
       JSONObject exif = tags == null ? new JSONObject() : new JSONObject(tags);
@@ -243,7 +243,7 @@ final class PhotoDetails extends Dialog {
     }
     format.setText(brief.toString());
     String alert = info.optString("signalWarning");
-    warning.setText(alert);
+    warning.setText(host.t(alert));
     warning.setVisibility(alert.isEmpty() ? View.GONE : View.VISIBLE);
 
     StringJoiner encoding = new StringJoiner("  ·  ");
@@ -251,7 +251,7 @@ final class PhotoDetails extends Dialog {
       if (!info.optString(key).isEmpty()) encoding.add(info.optString(key));
     if (info.optBoolean("isFloat")) encoding.add("Float");
     if (info.optBoolean("hasAlpha")) encoding.add("Alpha");
-    line(report,14,false,0).setText(encoding.toString());
+    if (encoding.length() > 0) section(host.t("Format"),encoding.toString());
     if (info.has("inputInterpretation"))
       section(host.t("Interpret Image"),info.optString("inputInterpretation"));
     host.inspectorSections(info,this::section);

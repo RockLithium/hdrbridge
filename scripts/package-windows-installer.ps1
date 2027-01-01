@@ -19,7 +19,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $source "hdrbridge.exe"))) {
     throw "Prepared portable directory does not contain hdrbridge.exe: $source"
 }
 
-foreach ($file in 'bin\hdrbridge.exe', 'hdrbridge-console.dll', 'licenses\GPL-3.0.txt', 'licenses\HDRBridge-Source.txt') {
+foreach ($file in 'bin\hdrbridge.exe', 'hdrbridge-console.dll', 'licenses\GPL-3.0.txt', 'licenses\LGPL-3.0.txt', 'licenses\HDRBridge-Source.txt') {
     if (-not (Test-Path -LiteralPath (Join-Path $source $file))) {
         throw "Prepared portable directory does not contain $file"
     }

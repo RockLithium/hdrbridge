@@ -4,6 +4,7 @@
 #include "codecs/gainmap/decode_support.h"
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
+#include "color/pq.h"
 #include "codecs/jxl_metadata_boxes.h"
 #include "color/gamut.h"
 #include "image/orientation.h"
@@ -431,8 +432,7 @@ ReconstructedHdr reconstruct_iso_gainmap_jxl(const std::filesystem::path& path,
             local.sum_nits += pixel_max;
             for (size_t channel = 0; channel < 3; ++channel) {
               if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * 203.0);
-              else output.rec2020_pq_rgb[pixel * 3u + channel] = static_cast<uint16_t>(std::llround(
-                  forward_pq(std::max(rec2020[channel], 0.0) * 203.0) * 65535.0));
+              else output.rec2020_pq_rgb[pixel * 3u + channel] = hdrbridge::detail::quantize_pq16(rec2020[channel] * 203.0);
             }
           }
         }

@@ -25,9 +25,11 @@ Exif, XMP, ICC and Orientation report `Present`, `Absent`, `Unsupported` or `Rea
 
 Direct HDR classification does not require native CICP/NCLX. The resolver may obtain PQ or HLG primaries and transfer from a valid embedded ICC, including its `cicp` tag. Inspector preserves `Native`, `ICC`, `Native + ICC`, `Conflict` or `Unknown` as the signaling source instead of replacing the source representation with the canonical master description. Inspector also reports `colorModel`, `isFloat`, `hasAlpha`, `inputInterpretation` when overridden, and `signalWarning` when a signaling conflict or fallback occurs.
 
+Windows and Android show available camera, lens, shooting time and exposure fields (omitting GPS coordinates) in **Details**, reading embedded Exif and XMP from JPEG (first 1 MiB), HEIF, AVIF, TIFF, HSP, PNG, JPEG XL, WebP and OpenEXR; missing camera fields do not affect the technical report.
+
 ## Output preservation
 
-On Android, inspection and conversion can read only the metadata supplied by the file provider; Android may redact photo locations, so GPS fields can be missing even with **EXIF** enabled. On Android 10 or later, the [gallery's copy and move commands](../android/README.md#copying-and-moving-originals) request original bytes when reading directly from a MediaStore image URI, while files opened through **Folders** or **System files** use the bytes supplied by the document provider. The conversion rules below apply to exports.
+On Android, inspection and conversion can read only the metadata supplied by the file provider; Android may redact photo locations, so GPS fields can be missing even with **EXIF** enabled. On Android 10 or later, the [gallery's copy and move commands](../android/README.md#copying-and-moving-originals) request original bytes when reading directly from a MediaStore image URI, while files opened through **Folders** or **System picker** use the bytes supplied by the document provider. The conversion rules below apply to exports.
 
 | Output                      | Preserved or generated                                                            | Current boundary                                                                        |
 | --------------------------- | --------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
@@ -38,7 +40,7 @@ On Android, inspection and conversion can read only the metadata supplied by the
 | Direct HDR TIFF             | XMP, HDR-aware CICP ICC, Orientation 1 and Software tag                           | arbitrary source EXIF IFD cloning is not implemented                                    |
 | FP16 scRGB JPEG XR          | WIC pixel format and codec properties                                             | current WIC encoder does not clone Exif/XMP/ICC payloads                                |
 | OpenEXR | `chromaticities`, `whiteLuminance`, `colorInteropID` where defined, `acesImageContainerFlag` for uncompressed FP16 ACES, `adobe:xmp` XMP and `hdrbridgeExif` Exif | Exif is stored in a custom `hdrbridgeExif` attribute that other readers may ignore |
-| Photo Frame (standard outputs) | target color signaling (and recomputed gain-map metadata for JPEG/AVIF/HEIC/JXL); captions from source EXIF with ordinary XMP fallback | source EXIF/XMP are not copied; EXIF/XMP controls are fixed off |
+| Photo Frame (standard outputs) | target color signaling (and recomputed gain-map metadata for JPEG/AVIF/HEIC/JXL); captions from source EXIF with ordinary XMP fallback | Framed outputs omit source EXIF and XMP. In a mixed selection on Windows, the EXIF and XMP controls apply only to photos with Frame off. |
 
 Apple, gain-map-container and Ultra HDR relationship metadata is input reconstruction data. It is removed after reconstruction when it would misdescribe a new direct-HDR output. Camera Exif is retained where the destination encoder supports it.
 

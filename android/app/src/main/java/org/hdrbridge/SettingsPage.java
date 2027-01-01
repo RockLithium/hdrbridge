@@ -4,7 +4,9 @@ import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.net.Uri;
+import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
@@ -39,6 +41,10 @@ final class SettingsPage extends Dialog {
   private final FramePicker picker;
   int page;
   void selectPage(int index) {
+    if(Build.VERSION.SDK_INT>=34 && (index==2 || page==2)) {
+      boolean hdr=index==2 && host.getDisplay()!=null && host.getDisplay().isHdr();
+      getWindow().setColorMode(hdr ? ActivityInfo.COLOR_MODE_HDR : ActivityInfo.COLOR_MODE_DEFAULT);
+    }
     page=index;
     for(int i=0;i<tabs.length;i++) {
       boolean active=i==index;

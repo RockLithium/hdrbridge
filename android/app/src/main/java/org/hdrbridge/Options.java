@@ -67,7 +67,7 @@ final class Options {
     int safeF = validFormat(f) ? f : 0;
     Options o = new Options();
     o.format = safeF;
-    o.quality = new int[] {95, 4, 6, 95, 100, 95, 95, 0, 0, 4, 90}[safeF];
+    o.quality = new int[] {95, 4, 6, 95, 95, 95, 95, 0, 0, 4, 90}[safeF];
     o.mapChroma = safeF == HEIF ? 2 : 0;
     o.lossless = safeF == 1 || safeF == 2 || safeF == 3 || safeF == 4 || safeF == EXR;
     o.compressed = true;

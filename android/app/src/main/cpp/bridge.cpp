@@ -14,12 +14,8 @@
 #include "hdr_preview.h"
 #include "picker_bitmap.h"
 #include "photo_frame/caption_glyph.h"
-#include "photo_frame/frame_exif.h"
+#include "metadata/capture_info.h"
 #include "canonical/input.h"
-#include "codecs/jpeg_probe.h"
-#include "codecs/heif_helpers.h"
-#include "codecs/tiff.h"
-#include <fstream>
 
 namespace {
 JavaVM* glyph_vm = nullptr;
@@ -242,36 +238,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_org_hdrbridge_NativeBridge_hasImageHe
 extern "C" JNIEXPORT jstring JNICALL Java_org_hdrbridge_NativeBridge_captureInfo(JNIEnv* env, jclass, jstring file) {
   using namespace hdrbridge;
   try {
-    const auto path = str(env, file);
-    const auto fmt = detail::sniff_input_format(path);
-    std::vector<uint8_t> exif, xmp;
-    if (fmt == "jpeg") {
-      std::ifstream input(path, std::ios::binary);
-      std::vector<char> head(1024 * 1024);
-      input.read(head.data(), head.size());
-      auto meta = jpeg::inspect(head.data(), input.gcount(), jpeg::ordinary_xmp);
-      exif = std::move(meta.exif);
-      xmp = std::move(meta.xmp);
-    } else if (fmt == "heif" || fmt == "avif") {
-      detail::ContextPtr context(heif_context_alloc());
-      if (!context) return nullptr;
-      detail::require_heif(heif_context_read_from_file(context.get(), path.c_str(), nullptr), "open");
-      heif_image_handle* handle = nullptr;
-      detail::require_heif(heif_context_get_primary_image_handle(context.get(), &handle), "primary");
-      detail::HandlePtr primary(handle);
-      SourceInfo info;
-      detail::load_heif_metadata(primary.get(), info, &exif, &xmp);
-    } else if (fmt == "tiff") {
-      detail::inspect_tiff_metadata(path, &exif);
-    } else return nullptr;
-    const auto fields = frame_exif::caption_fields(exif, xmp);
-    auto result = nlohmann::json::object();
-    for (const char* key : {"Make","Model","LensModel","DateTimeOriginal","FocalLength",
-                            "FocalLengthIn35mmFormat","FNumber","ISO","ExposureTime"}) {
-      auto it = fields.find(key);
-      if (it != fields.end() && it->is_string() && it->get_ref<const std::string&>().size() <= 512)
-        result[key] = *it;
-    }
+    const auto result = capture_info(str(env, file));
     return java_string(env, result.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
   } catch (...) { return nullptr; }
 }

@@ -46,6 +46,7 @@ UsePreviousGroup=yes
 UsePreviousTasks=yes
 DisableDirPage=no
 ChangesEnvironment=yes
+ChangesAssociations=yes
 VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany=HDR Bridge
 VersionInfoDescription=HDR Bridge Windows x64 Installer
@@ -97,6 +98,19 @@ Type: files; Name: "{app}\installed.dat"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "hdrbridge-cli.exe"; Flags: ignoreversion recursesubdirs createallsubdirs; AfterInstall: RecordPackageFile
 
+[Registry]
+; Offer Open with for individual photos. Windows retains the user's default handler.
+Root: HKA; Subkey: "Software\Classes\HDRBridge.Photo"; ValueType: string; ValueData: "HDR Bridge"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\HDRBridge.Photo\DefaultIcon"; ValueType: string; ValueData: """{app}\hdrbridge.exe"",0"
+Root: HKA; Subkey: "Software\Classes\HDRBridge.Photo\shell\open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Document"
+Root: HKA; Subkey: "Software\Classes\HDRBridge.Photo\shell\open\command"; ValueType: string; ValueData: """{app}\hdrbridge.exe"" ""%1"""
+#dim PhotoTypes[20] {"avif", "bmp", "exr", "gif", "heif", "heic", "hif", "hsp", "jpg", "jpeg", "jpe", "jfif", "jxl", "jxr", "wdp", "hdp", "png", "tif", "tiff", "webp"}
+#define PhotoIndex
+#sub RegisterPhoto
+Root: HKA; Subkey: "Software\Classes\.{#PhotoTypes[PhotoIndex]}\OpenWithProgids"; ValueType: string; ValueName: "HDRBridge.Photo"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+#endsub
+#for {PhotoIndex = 0; PhotoIndex < DimOf(PhotoTypes); PhotoIndex++} RegisterPhoto
+
 [Icons]
 Name: "{group}\HDR Bridge"; Filename: "{app}\hdrbridge.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\HDR Bridge"; Filename: "{app}\hdrbridge.exe"; WorkingDir: "{app}"; Tasks: desktopicon
@@ -109,8 +123,16 @@ Filename: "{app}\hdrbridge.exe"; Parameters: "--post-install"; Flags: nowait run
 const
   WM_CLOSE = $0010;
 
-function FindWindow(lpClassName, lpWindowName: string): HWND;
-  external 'FindWindowW@user32.dll stdcall';
+function FindNextWindow(Parent, After: HWND; ClassName, Title: Longint): HWND;
+  external 'FindWindowExW@user32.dll stdcall';
+function WindowMarker(Window: HWND; Name: string): THandle;
+  external 'GetPropW@user32.dll stdcall';
+function WindowCaption(Window: HWND; Text: string; MaxCount: Integer): Integer;
+  external 'GetWindowTextW@user32.dll stdcall';
+function WindowProcess(Window: HWND; var PID: Cardinal): Cardinal;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function ProcessPath(Process: THandle; Flags: Cardinal; Path: string; var Size: Cardinal): Boolean;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
 function PostMessage(hWnd: HWND; Msg: UINT; wParam, lParam: Longint): Boolean;
   external 'PostMessageW@user32.dll stdcall';
 
@@ -242,13 +264,59 @@ begin
   end;
 end;
 
+{ The marker also covers viewer and single-photo windows. Older versions and
+  builds without the update service may only have a caption. }
+function IsBridgeWindow(Window: HWND): Boolean;
+var
+  Caption: string;
+  Count: Integer;
+  Suffix: string;
+begin
+  Result := WindowMarker(Window, 'HDRBridgeUpdateWindow') <> 0;
+  if Result then Exit;
+  SetLength(Caption, 512);
+  Count := WindowCaption(Window, Caption, 512);
+  SetLength(Caption, Count);
+  Suffix := ' ' + #8212 + ' HDR Bridge';
+  Result := (Caption = 'HDR Bridge') or (Copy(Caption, Count - Length(Suffix) + 1, Length(Suffix)) = Suffix);
+end;
+
+{ Keep portable builds and parallel installations running. }
+function InstalledWindow(After: HWND): HWND;
+var
+  PID, Size: Cardinal;
+  Process: THandle;
+  Path: string;
+begin
+  Result := After;
+  while True do
+  begin
+    Result := FindNextWindow(0, Result, 0, 0);
+    if Result = 0 then Exit;
+    if WindowProcess(Result, PID) <> 0 then
+    begin
+      Process := OpenProcess($1000, False, PID);
+      if Process <> 0 then
+      try
+        Size := 32768;
+        SetLength(Path, Size);
+        if ProcessPath(Process, 0, Path, Size) then
+          if CompareText(Copy(Path, 1, Size), ExpandConstant('{app}\hdrbridge.exe')) = 0 then
+            if IsBridgeWindow(Result) then Exit;
+      finally
+        CloseHandle(Process);
+      end;
+    end;
+  end;
+end;
+
 function InitializeUninstall(): Boolean;
 var
-  AppWindow: HWND;
+  AppWindow, NextWindow: HWND;
   Attempts: Integer;
 begin
   Result := True;
-  AppWindow := FindWindow('', 'HDR Bridge');
+  AppWindow := InstalledWindow(0);
   if AppWindow = 0 then
     Exit;
 
@@ -261,11 +329,16 @@ begin
     Exit;
   end;
 
-  PostMessage(AppWindow, WM_CLOSE, 0, 0);
+  while AppWindow <> 0 do
+  begin
+    NextWindow := InstalledWindow(AppWindow);
+    PostMessage(AppWindow, WM_CLOSE, 0, 0);
+    AppWindow := NextWindow;
+  end;
   for Attempts := 1 to 50 do
   begin
     Sleep(100);
-    if FindWindow('', 'HDR Bridge') = 0 then
+    if InstalledWindow(0) = 0 then
       Exit;
   end;
 

@@ -82,6 +82,7 @@ public final class HdrPreviewActivity extends Activity {
   private double lumaColorBoost = 0.0;
   private boolean photoFrame = false;
   private int editingTaskIndex = -1;
+  private AppModel.Interpretation taskColor;
   private boolean startExport;
   private Options exportDraft = Options.defaults(0);
   private final java.util.Map<Integer, Options> exportDrafts = new java.util.HashMap<>();
@@ -198,6 +199,10 @@ public final class HdrPreviewActivity extends Activity {
       lumaBias = intent.getDoubleExtra("luma_bias", exportDraft.lumaMidtoneFollow);
       lumaColorBoost = intent.getDoubleExtra("luma_color_boost", exportDraft.lumaColorBoost);
       editingTaskIndex = intent.getIntExtra("editing_task_index", -1);
+      if (editingTaskIndex >= 0) {
+        Bundle draft = saved != null && saved.containsKey("task_color") ? saved : intent.getExtras();
+        taskColor = new AppModel.Interpretation(draft.getLong("task_version", -1), draft.getInt("task_color"));
+      }
       if(editingTaskIndex<0) exportDraft.frame.load(getSharedPreferences(UiStrings.PREFERENCES,0));
       photoFrame = intent.getBooleanExtra("photo_frame", exportDraft.photoFrame);
       exportDraft.photoFrame = photoFrame;
@@ -1452,6 +1457,10 @@ public final class HdrPreviewActivity extends Activity {
 
   @Override protected void onSaveInstanceState(Bundle state) {
     state.putBoolean("start_export", startExport);
+    if (taskColor != null) {
+      state.putLong("task_version", taskColor.version);
+      state.putInt("task_color", taskColor.color);
+    }
     try { state.putString("editor_options", snapshotEditor()); }
     catch (org.json.JSONException ignored) {}
     super.onSaveInstanceState(state);
@@ -1467,6 +1476,7 @@ public final class HdrPreviewActivity extends Activity {
   }
 
   private void queueEditor(Uri selectedTree) throws org.json.JSONException {
+    if (!canExportPreview()) return;
     if (!exportDraft.validSuffix()) {
       android.widget.Toast.makeText(this, UiStrings.get(this, "Suffix contains an invalid character"),
           android.widget.Toast.LENGTH_SHORT).show();
@@ -1486,6 +1496,8 @@ public final class HdrPreviewActivity extends Activity {
         .putExtra("source_name", sourceName)
         .putExtra("start_export", startExport)
         .putExtra("action_queue", true);
+    if (taskColor != null)
+      res.putExtra("task_version", taskColor.version).putExtra("task_color", taskColor.color);
     if (selectedTree != null) res.putExtra("output_tree", selectedTree.toString());
     setResult(RESULT_OK, res);
     finish();
@@ -1573,7 +1585,7 @@ public final class HdrPreviewActivity extends Activity {
   }
 
   private void openExportOverlay() {
-    if (Build.VERSION.SDK_INT < 34 || leavingExport) return;
+    if (Build.VERSION.SDK_INT < 34 || leavingExport || !canExportPreview()) return;
     boolean entering = exportOverlay.getVisibility() != View.VISIBLE;
     if (!entering) cancelExportTransition();
     final boolean land = landscapeUi;
@@ -2083,9 +2095,42 @@ public final class HdrPreviewActivity extends Activity {
   private final Handler colorUi = new Handler(android.os.Looper.getMainLooper());
   private final java.util.concurrent.ExecutorService colorWorker =
       java.util.concurrent.Executors.newSingleThreadExecutor(r -> new Thread(r, "hdr-preview-decode"));
-  private volatile int decodeGeneration;
+  // The UI thread changes requests. The decode worker only checks whether its request is current.
+  static final class DecodeRequests {
+    private volatile int generation;
+    private int validated = -1;
+    int invalidate() { return ++generation; }
+    boolean current(int request) { return generation == request; }
+    void confirm(int request) {
+      if (current(request)) validated = request;
+    }
+    boolean ready() { return generation == validated; }
+  }
+  private final DecodeRequests decodes = new DecodeRequests();
+  private boolean canExportPreview() {
+    return !closing && requestedLinear == null && decodes.ready();
+  }
+  private int invalidatePreview() {
+    exportBtnTop.setEnabled(false);
+    return decodes.invalidate();
+  }
+  private void confirmPreview(int generation) {
+    decodes.confirm(generation);
+    exportBtnTop.setEnabled(canExportPreview());
+  }
   private boolean linearWorking;
   private int displayedColor;
+
+  private int currentColor(AppModel.Source source) {
+    return taskColor == null ? source.color : taskColor.forSource(source);
+  }
+
+  private boolean applyColor(AppModel.Source source, long version, int color) {
+    if (taskColor == null) return source.applyColor(version, color);
+    if (version != source.version) return false;
+    taskColor = new AppModel.Interpretation(version, color);
+    return true;
+  }
   private long displayedVersion;
   private AppModel.Source displayedSource;
   private android.widget.PopupWindow frameMenu;
@@ -2110,6 +2155,13 @@ public final class HdrPreviewActivity extends Activity {
     frameMenu.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
     frameMenu.setOnDismissListener(()->{frameMenu=null;picker.flush();});
     frameMenu.showAsDropDown(landscapeUi ? topRow1 : topBar,0,0,Gravity.END);
+    // PopupWindow owns a separate surface and does not inherit the preview's HDR mode.
+    View popup=scroll.getRootView();
+    if(popup.getLayoutParams() instanceof WindowManager.LayoutParams attrs &&
+        attrs.getColorMode()!=ActivityInfo.COLOR_MODE_HDR) {
+      attrs.setColorMode(ActivityInfo.COLOR_MODE_HDR);
+      getWindowManager().updateViewLayout(popup,attrs);
+    }
   }
   private android.widget.PopupWindow colorMenu;
   private long colorMenuVersion;
@@ -2125,7 +2177,6 @@ public final class HdrPreviewActivity extends Activity {
     if (colorMenu != null) colorMenu.dismiss();
     colorUi.removeCallbacks(refreshColor);
     requestedLinear = linear;
-    exportBtnTop.setEnabled(false);
     titleView.setEnabled(false);
     switching = new android.widget.ProgressBar(this);
     switching.setContentDescription(UiStrings.get(this, "Loading…"));
@@ -2135,7 +2186,7 @@ public final class HdrPreviewActivity extends Activity {
 
   private void reloadFormat() {
     // Release both the display textures and the old CPU raster before decoding a large image again.
-    ++decodeGeneration;
+    invalidatePreview();
     long old;
     synchronized (lock) {
       old = nativeSession;
@@ -2178,7 +2229,7 @@ public final class HdrPreviewActivity extends Activity {
     restoringFormat = false;
     windowRoot.removeView(switching);
     switching = null;
-    exportBtnTop.setEnabled(true);
+    exportBtnTop.setEnabled(canExportPreview());
     titleView.setEnabled(true);
   }
 
@@ -2219,7 +2270,7 @@ public final class HdrPreviewActivity extends Activity {
     spaces[0] = gamuts[0] = curves[0] = UiStrings.get(this, "Auto");
     android.content.SharedPreferences prefs = getSharedPreferences(Options.PREFERENCES, 0);
     boolean separateInitially = prefs.getBoolean("separateInputColor", false);
-    int[] draft = {source.color};
+    int[] draft = {currentColor(source)};
     LinearLayout panel = new LinearLayout(this);
     panel.setOrientation(LinearLayout.VERTICAL);
     panel.setPadding(dp(12), dp(10), dp(12), dp(4));
@@ -2237,8 +2288,8 @@ public final class HdrPreviewActivity extends Activity {
       preset.setChoices(custom, spaces.length);
     };
     syncPreset.run();
-    Spinner gamut = new ChoiceSpinner(this, gamuts, source.color & 255);
-    Spinner curve = new ChoiceSpinner(this, curves, source.color >> 8);
+    Spinner gamut = new ChoiceSpinner(this, gamuts, draft[0] & 255);
+    Spinner curve = new ChoiceSpinner(this, curves, draft[0] >> 8);
     LinearLayout row = new LinearLayout(this);
     LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -2, 1);
     left.setMarginEnd(dp(6));
@@ -2280,14 +2331,15 @@ public final class HdrPreviewActivity extends Activity {
       int value = split.isChecked() ? gamut.getSelectedItemPosition() | (curve.getSelectedItemPosition() << 8)
                                     : pairs[index];
       if (value == draft[0]) return;
-      if (!source.applyColor(version, value)) {
+      if (!applyColor(source, version, value)) {
         colorMenu.dismiss();
         decode();
         return;
       }
       draft[0] = value;
       if (!split.isChecked() && preset.getCount() > pairs.length) syncPreset.run();
-      ++decodeGeneration;
+      // Block export during the debounce as well as the subsequent decode.
+      invalidatePreview();
       colorUi.removeCallbacks(refreshColor);
       colorUi.postDelayed(refreshColor, 160);
     };
@@ -2313,13 +2365,14 @@ public final class HdrPreviewActivity extends Activity {
 
   private void decode() {
     if (closing) return;
-    int generation = ++decodeGeneration;
+    int generation = invalidatePreview();
     String id = getIntent().getStringExtra("source_id");
     AppModel model = AppModel.get(this);
     boolean switchingFormat = requestedLinear != null;
     boolean linear = switchingFormat ? requestedLinear : model.fp32;
+    AppModel.Interpretation interpretation = taskColor;
     colorWorker.execute(() -> {
-      if (generation != decodeGeneration) return;
+      if (!decodes.current(generation)) return;
       AppModel.Source source = null;
       long handle = 0;
       try {
@@ -2330,13 +2383,13 @@ public final class HdrPreviewActivity extends Activity {
         long revision;
         boolean allowed;
         if (switchingFormat) NativeBridge.clearCache();
-        try (AppModel.Snapshot input = model.inspectNow(source, linear)) {
-          revision = source.version;
+        try (AppModel.Inspection input = model.inspectNow(source, linear, interpretation)) {
+          revision = input.version;
           color = input.decode & 65535;
           working = input.decode & 65536;
           allowed = !input.info.optBoolean("gainMapPresent") && !"CMYK".equals(input.info.optString("colorModel"));
 
-          if (generation != decodeGeneration) return;
+          if (!decodes.current(generation)) return;
           handle = NativeBridge.previewDecode(input.file.getAbsolutePath(), limit, input.decode);
         }
         if (handle == 0) throw new IOException("Unable to decode this image.");
@@ -2347,9 +2400,12 @@ public final class HdrPreviewActivity extends Activity {
         AppModel.Source current = source;
         runOnUiThread(() -> {
           synchronized (lock) {
-            if (closing || generation != decodeGeneration || current.version != revision) {
+            if (closing || !decodes.current(generation) || current.version != revision) {
               NativeBridge.previewDestroy(ready);
-              if (!closing && generation == decodeGeneration && switchingFormat) formatFailed();
+              if (!closing && decodes.current(generation)) {
+                if (switchingFormat) formatFailed();
+                else decode();
+              }
               return;
             }
             long old = nativeSession;
@@ -2372,6 +2428,7 @@ public final class HdrPreviewActivity extends Activity {
           displayedSource = current;
           displayedVersion = revision;
           displayedColor = color;
+          confirmPreview(generation);
           linearWorking = working != 0;
           colorAllowed = allowed;
           if (colorMenu != null && (!allowed || revision != colorMenuVersion)) colorMenu.dismiss();
@@ -2389,16 +2446,17 @@ public final class HdrPreviewActivity extends Activity {
       } catch (Exception | OutOfMemoryError error) {
         String detail = error.getMessage();
         runOnUiThread(() -> {
-          if (closing || generation != decodeGeneration) return;
+          if (closing || !decodes.current(generation)) return;
           if (switchingFormat) {
-            if (displayedSource != null && displayedSource.color != displayedColor)
-              displayedSource.applyColor(displayedVersion, displayedColor);
+            if (displayedSource != null && currentColor(displayedSource) != displayedColor)
+              applyColor(displayedSource, displayedVersion, displayedColor);
             formatFailed();
             return;
           }
-          if (displayedSource != null && displayedSource.applyColor(displayedVersion, displayedColor)) {
+          if (displayedSource != null && applyColor(displayedSource, displayedVersion, displayedColor)) {
             if (colorMenu != null) colorMenu.dismiss();
-            model.inspect(displayedSource);
+            if (taskColor == null) model.inspect(displayedSource);
+            confirmPreview(generation);
             return;
           }
           unavailable((detail != null && !detail.isEmpty()) ? detail : "Unable to open this image for HDR preview.");
@@ -2551,11 +2609,11 @@ public final class HdrPreviewActivity extends Activity {
     long fallback = 0;
     synchronized (lock) {
       closing = true;
-      ++decodeGeneration;
+      decodes.invalidate();
       colorUi.removeCallbacksAndMessages(null);
       colorWorker.shutdown();
       if (colorMenu != null) colorMenu.dismiss();
-      if (displayedSource != null && (requestedLinear != null || displayedSource.color != displayedColor))
+      if (taskColor == null && displayedSource != null && (requestedLinear != null || displayedSource.color != displayedColor))
         AppModel.get(this).inspect(displayedSource);
       long session = nativeSession;
       nativeSession = 0;

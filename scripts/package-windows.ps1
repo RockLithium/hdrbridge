@@ -21,16 +21,18 @@ Copy-Item -LiteralPath (Join-Path $BuildDirectory "hdrbridge.exe") -Destination 
 New-Item -ItemType Directory -Path (Join-Path $Destination "bin") | Out-Null
 Copy-Item -LiteralPath (Join-Path $BuildDirectory "bin\hdrbridge.exe") -Destination (Join-Path $Destination "bin")
 Copy-Item -LiteralPath (Join-Path $repo "docs/CLI.md") -Destination $Destination
-Get-ChildItem -LiteralPath $BuildDirectory -Filter "*.dll" | Copy-Item -Destination $Destination
+& cmake "-Druntime_dir=$BuildDirectory" "-DCMAKE_INSTALL_PREFIX=$Destination" -P "$repo/cmake/WindowsRuntime.cmake" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not stage Windows runtime files' }
+foreach ($required in 'platforms\qwindows.dll','qml\QtQuick\qmldir','Qt6Quick.dll') {
+    if (!(Test-Path -LiteralPath (Join-Path $Destination $required))) { throw "Missing Qt runtime file $required" }
+}
 New-Item -ItemType Directory -Force -Path (Join-Path $Destination 'assets') | Out-Null
 foreach ($resource in 'fonts','frame-logos') {
     Copy-Item -LiteralPath (Join-Path $repo "assets/$resource") -Destination (Join-Path $Destination 'assets') -Recurse
 }
 Copy-Item -LiteralPath (Join-Path $repo 'third_party/stb/LICENSE') -Destination (Join-Path $Destination 'licenses/stb.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'third_party/nanosvg/LICENSE.txt') -Destination (Join-Path $Destination 'licenses/nanosvg.txt')
-Copy-Item -LiteralPath (Join-Path $repo 'third_party/licenses/lucide.txt') -Destination (Join-Path $Destination 'licenses/lucide.txt')
 Copy-Item -LiteralPath (Join-Path $repo 'assets/fonts/Roboto-LICENSE.txt') -Destination (Join-Path $Destination 'licenses/Roboto.txt')
-Copy-Item -LiteralPath (Join-Path $repo 'desktop/assets/Ubuntu-LICENSE.txt') -Destination (Join-Path $Destination 'licenses/Ubuntu.txt')
 
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found" }
@@ -44,8 +46,16 @@ if (-not $crt) { throw "Visual C++ x64 runtime payload not found" }
 Get-ChildItem -LiteralPath $crt -Filter "*.dll" | Copy-Item -Destination $Destination
 
 Copy-Item -LiteralPath (Join-Path $repo "LICENSE") -Destination (Join-Path $Destination "licenses\HDRBridge-LICENSE.txt")
-Copy-Item -LiteralPath (Join-Path $repo "THIRD_PARTY_NOTICES.md") -Destination $Destination
 & "$PSScriptRoot/package-license.ps1" -Directory (Join-Path $Destination 'licenses') -Version $Version
+
+@"
+
+This Windows build includes replaceable Qt 6.10.2 DLLs and plugins under
+the GNU Lesser General Public License version 3. See LGPL-3.0.txt and
+GPL-3.0.txt. Qt runtime sources are in sources/qt/ in the release source
+archive. Upstream sources for qtbase, qtdeclarative and qtsvg are also at
+https://download.qt.io/archive/qt/6.10/6.10.2/submodules/
+"@ | Add-Content -Encoding UTF8 -LiteralPath (Join-Path $Destination 'licenses\HDRBridge-Source.txt')
 
 foreach ($package in "libheif", "x265", "libavif", "libyuv", "libde265", "libjxl", "libjpeg-turbo", "brotli", "highway", "lcms", "openexr", "imath", "libdeflate", "openjph", "giflib", "libwebp", "libpng", "expat", "tiff", "zlib", "liblzma", "aom", "nlohmann-json") {
     $copyright = Join-Path $repo "vcpkg_installed\x64-windows\share\$package\copyright"
@@ -71,15 +81,30 @@ if ($uhdrRoot) {
 @"
 HDR Bridge v$Version - portable Windows x64
 
-Run hdrbridge.exe. Add or drop one or more supported HDR or SDR images, choose
-an output, add tasks to the queue, then select Start all. Processing is local
-and sequential. Output defaults to the source directory; a custom directory,
-base name, suffix, auto-numbering and explicit overwrite are available.
+Drag one photo onto hdrbridge.exe to open the viewer. Scroll to browse,
+Ctrl+scroll to zoom and Ctrl+Enter to toggle details. Press F11 for full
+screen or Ctrl+E to edit that photo. In Edit, scroll to zoom. Save a copy
+with Ctrl+Shift+S. Alt+Left returns to the original and discards the edits.
+Ctrl-click Edit to open the full workspace directly.
+In the viewer, Delete asks before moving the original to the Recycle Bin.
+Launching without a file restores the last Media or Edit page.
 
-The Source Inspector reports encoded source, metadata and gain-map details.
-Preview uses an embedded Windows FP16 scRGB HDR swap-chain canvas with live
-luminance, scopes, tone curve, color sampler and Frame preview. It is off by
-default and performs no preview decode until opened.
+In Media, browse folders and drag files to the media pool or press Ctrl+I
+to add them. Space opens a full-screen preview. Double-click a photo to
+edit it. Per-photo edits are stored in memory. Turning Frame off clears
+custom captions and resets frame settings, while preserving luminance
+adjustments. Removing a photo from the pool or closing the application
+discards its edits.
+
+Choose Export now or add tasks to the queue and select Start all. Output
+defaults to the source folder. Existing names are automatically numbered.
+Details shows file, color and gain-map information. Right-click a task to
+edit its settings or run it individually. Activity shows conversion and
+verification results.
+
+HDR Bridge displays FP16 scRGB thumbnails and previews on supported HDR
+displays. Edit includes luminance adjustments, photo frame preview, RGB
+scopes and a color sampler. Click HDR Bridge to open Settings.
 
 Primary outputs:
 - Ultra HDR JPEG

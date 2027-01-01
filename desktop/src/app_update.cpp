@@ -14,6 +14,7 @@
 #include <cctype>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <chrono>
 #include <vector>
@@ -65,12 +66,43 @@ struct WinHandle {
   explicit WinHandle(HINTERNET h) : value(h) {}
 };
 
+// The worker owns the request handle. WinHTTP can finish callbacks after
+// cancellation, so its read buffer lives until HANDLE_CLOSING.
+struct HttpOperation {
+  HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  DWORD status = 0, bytes = 0;
+  std::array<char, 64 * 1024> buffer;
+  ~HttpOperation() { if (ready) CloseHandle(ready); }
+
+  static void CALLBACK notify(HINTERNET, DWORD_PTR context, DWORD kind, void*, DWORD length) {
+    auto* op = reinterpret_cast<HttpOperation*>(context);
+    if (!op) return;
+    if (kind == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+      delete op;
+      return;
+    }
+    if (kind == WINHTTP_CALLBACK_STATUS_HANDLE_CREATED) return;
+    op->status = kind;
+    op->bytes = length;
+    SetEvent(op->ready);
+  }
+
+  bool wait(DWORD expected, std::stop_token stop) const {
+    while (!stop.stop_requested()) {
+      const auto result = WaitForSingleObject(ready, 80);
+      if (result != WAIT_TIMEOUT) return result == WAIT_OBJECT_0 && status == expected;
+    }
+    return false;
+  }
+};
+
 std::optional<std::string> get_https(std::wstring host, std::wstring path,
-                                     std::uint64_t limit, std::string* error,
+                                     std::uint64_t limit, std::string* error, std::stop_token stop,
                                      bool allow_cdn_redirect = false, unsigned redirect_depth = 0,
                                      ProgressCallback progress = {}) {
+  if (stop.stop_requested()) return std::nullopt;
   WinHandle session(WinHttpOpen(L"HDRBridge-Updater/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
   if (!session.value) { set_error(error, "Could not initialize HTTPS client."); return std::nullopt; }
   WinHttpSetTimeouts(session.value, kTimeoutMs, kTimeoutMs, kTimeoutMs, kTimeoutMs);
   WinHandle connection(WinHttpConnect(session.value, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0));
@@ -79,11 +111,24 @@ std::optional<std::string> get_https(std::wstring host, std::wstring path,
                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                        WINHTTP_FLAG_SECURE));
   if (!request.value) { set_error(error, "Could not create HTTPS request."); return std::nullopt; }
+  auto state = std::make_unique<HttpOperation>();
+  DWORD_PTR context = reinterpret_cast<DWORD_PTR>(state.get());
+  constexpr DWORD flags = WINHTTP_CALLBACK_FLAG_HANDLES | WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
+                          WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
+                          WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
+  if (!state->ready || !WinHttpSetOption(request.value, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) ||
+      WinHttpSetStatusCallback(request.value, HttpOperation::notify, flags, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+    set_error(error, "Could not create HTTPS request."); return std::nullopt;
+  }
+  auto* op = state.release();
   DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
   WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
   std::wstring headers = L"Accept: application/vnd.github+json\r\nUser-Agent: HDRBridge\r\n";
   if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()),
-                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.value, nullptr)) {
+                          WINHTTP_NO_REQUEST_DATA, 0, 0, context) ||
+      !op->wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, stop) ||
+      !WinHttpReceiveResponse(request.value, nullptr) ||
+      !op->wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, stop)) {
     set_error(error, "HTTPS request failed."); return std::nullopt;
   }
   DWORD status = 0, status_size = sizeof(status);
@@ -113,18 +158,16 @@ std::optional<std::string> get_https(std::wstring host, std::wstring path,
     }
     std::wstring next_path(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.dwExtraInfoLength) next_path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    return get_https(std::move(next_host), std::move(next_path), limit, error, true, redirect_depth + 1, std::move(progress));
+    return get_https(std::move(next_host), std::move(next_path), limit, error, stop, true, redirect_depth + 1, std::move(progress));
   }
+  auto read = [&] {
+    return !stop.stop_requested() &&
+        WinHttpReadData(request.value, op->buffer.data(), static_cast<DWORD>(op->buffer.size()), nullptr) &&
+        op->wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, stop);
+  };
   if (status != 200) {
-    DWORD remain = 0;
-    WinHttpQueryDataAvailable(request.value, &remain);
     std::string detail;
-    if (remain && remain <= 2048) {
-      detail.resize(remain);
-      DWORD read = 0;
-      if (WinHttpReadData(request.value, detail.data(), remain, &read)) detail.resize(read);
-      else detail.clear();
-    }
+    if (read() && op->bytes <= 2048) detail.assign(op->buffer.data(), op->bytes);
     std::string rate;
     DWORD header_bytes = 0;
     WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CUSTOM, L"X-RateLimit-Remaining",
@@ -156,16 +199,11 @@ std::optional<std::string> get_https(std::wstring host, std::wstring path,
     set_error(error, "Download exceeds the configured size limit."); return std::nullopt;
   }
   for (;;) {
-    DWORD available = 0;
-    if (!WinHttpQueryDataAvailable(request.value, &available)) { set_error(error, "Could not read HTTPS response."); return std::nullopt; }
-    if (!available) break;
-    if (available > limit || body.size() > limit - available) { set_error(error, "Download exceeds the configured size limit."); return std::nullopt; }
-    const auto old_size = body.size();
-    body.resize(old_size + available);
-    DWORD read = 0;
-    if (!WinHttpReadData(request.value, body.data() + old_size, available, &read)) { set_error(error, "Could not read HTTPS response."); return std::nullopt; }
-    body.resize(old_size + read);
-    total += read;
+    if (!read()) { set_error(error, "Could not read HTTPS response."); return std::nullopt; }
+    if (!op->bytes) break;
+    if (op->bytes > limit - total) { set_error(error, "Download exceeds the configured size limit."); return std::nullopt; }
+    body.append(op->buffer.data(), op->bytes);
+    total += op->bytes;
     if (std::chrono::steady_clock::now() - started > kTotalRequestTimeout) {
       set_error(error, "HTTPS response exceeded the total time limit."); return std::nullopt;
     }
@@ -391,15 +429,15 @@ std::optional<Release> parse_cached_release(std::string_view text) {
   }
 }
 
-std::optional<Release> check_latest(std::string* error) {
+std::optional<Release> check_latest(std::string* error, std::stop_token stop) {
   std::string api_error;
-  const auto response = get_https(kApiHost, kRepoPath, kMaxManifestBytes, &api_error);
+  const auto response = get_https(kApiHost, kRepoPath, kMaxManifestBytes, &api_error, stop);
   if (response) {
     if (auto release = parse_latest_release(*response, &api_error)) return release;
   }
   std::string sums_error;
   const auto sums = get_https(L"github.com", L"/RockLithium/hdrbridge/releases/latest/download/SHA256SUMS.txt",
-                             kMaxManifestBytes, &sums_error, true);
+                             kMaxManifestBytes, &sums_error, stop, true);
   if (sums) {
     if (auto release = parse_release_checksums(*sums, &sums_error)) return release;
   }
@@ -408,7 +446,7 @@ std::optional<Release> check_latest(std::string* error) {
 }
 
 std::optional<VerifiedInstaller> download_installer(const Release& release,
-    ProgressCallback progress, std::string* error) {
+    ProgressCallback progress, std::string* error, std::stop_token stop) {
   const auto expected = expected_installer_name(release.version);
   if (!expected || release.installer.name != *expected || !is_hex_sha256(release.installer.sha256)) {
     set_error(error, "Installer metadata failed validation."); return std::nullopt;
@@ -422,8 +460,8 @@ std::optional<VerifiedInstaller> download_installer(const Release& release,
     set_error(error, "Installer URL path does not match its release metadata."); return std::nullopt;
   }
   const auto bytes = get_https(L"github.com", L"/RockLithium/hdrbridge/releases/download/" + suffix,
-                               kMaxInstallerBytes, error, true, 0, std::move(progress));
-  if (!bytes) return std::nullopt;
+                               kMaxInstallerBytes, error, stop, true, 0, std::move(progress));
+  if (!bytes || stop.stop_requested()) return std::nullopt;
   if (release.installer.size && bytes->size() != release.installer.size) { set_error(error, "Downloaded installer size does not match release metadata."); return std::nullopt; }
   if (bytes->size() > kMaxInstallerBytes) { set_error(error, "Download exceeds the configured size limit."); return std::nullopt; }
   const auto actual = [&]() -> std::optional<std::string> {

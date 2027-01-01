@@ -69,7 +69,11 @@ struct ScopeGrid {
 
 struct RgbScope {
   static constexpr unsigned side = 1024, plane = side * side, count = 3 * plane;
-  static constexpr unsigned bins = 3 * 256;
+  static constexpr unsigned bins = 3 * side;
+  // 1024 equal PQ intervals. Clamp 1.0 and over-range samples into the last interval.
+  static unsigned bin(double pq) {
+    return std::min(side - 1, unsigned(std::clamp(pq, 0., 1.) * side));
+  }
   static constexpr unsigned bytes(bool wave) { return (wave ? count : bins) * sizeof(uint32_t); }
   std::array<int, bins> histogram{};
   std::vector<uint32_t> waveform;

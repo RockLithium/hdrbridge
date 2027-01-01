@@ -28,7 +28,7 @@ On Web, an ordinary SDR file without gain-map, PQ or HLG data is rejected. On Wi
 
 For multipart or multilayer OpenEXR, HDR Bridge reads the full-resolution level of one flat scanline or tiled layer (preferring RGB over Y or Y/RY/BY) and crops or pads to the display window. It skips deep data and parts tagged with the `data` color ID. A `data` ID on the first part applies to the whole file.
 
-Subsampled RY/BY channels use OpenEXR’s chroma reconstruction filter in floating point without the optional saturation correction. `HALF` and `FLOAT` channels retain their numeric scale, while `UINT` channels normalize to 0–1. Nonzero RGB at zero alpha is retained for unframed EXR output within the limits of the working and output formats. Preview and compositing treat those pixels as transparent.
+Subsampled RY/BY channels use OpenEXR's chroma reconstruction filter in floating point without the optional saturation correction. `HALF` and `FLOAT` channels retain their numeric scale, while `UINT` channels normalize to 0–1. Nonzero RGB at zero alpha is retained for unframed EXR output within the limits of the working and output formats. Preview and compositing treat those pixels as transparent.
 
 ## Output characterization
 

@@ -1141,7 +1141,7 @@ final class Gallery extends ContextWrapper {
     if (home == null) {
       footer = row();
       footer.setPadding(dp(5),0,dp(5),0);
-      footer.addView(button(t("System files"),this::systemFiles),weight(dp(42)));
+      footer.addView(button(t("System picker"),this::systemFiles),weight(dp(42)));
       selectedPreview = button("",() -> showViewer(new ArrayList<>(chosen.values()),0,true));
       footer.addView(selectedPreview,weight(dp(42)));
       confirm = primary("",() -> finishPick(null));
@@ -1317,7 +1317,7 @@ final class Gallery extends ContextWrapper {
       toolbar.addView(pageTitle,weight(MATCH));
       toolbar.addView(pageCount,WRAP,MATCH);
     } else if (tab == SYSTEM) {
-      toolbar.addView(label(t("System files"), 17, ink), weight(MATCH));
+      toolbar.addView(label(t("System picker"), 17, ink), weight(MATCH));
     } else if (home != null) {
       toolbar.addView(identity(ink),weight(WRAP));
     } else {
@@ -1336,7 +1336,7 @@ final class Gallery extends ContextWrapper {
     }
     if (home != null && !external) {
       if (inCollection()) toolbar.addView(icon("add","Add files",this::systemFiles,ink),dp(44),dp(44));
-      else if (!inTrash()) toolbar.addView(icon("system","System files",this::systemFiles,ink),dp(44),dp(44));
+      else if (!inTrash()) toolbar.addView(icon("system","System picker",this::systemFiles,ink),dp(44),dp(44));
       FrameLayout tasks = new FrameLayout(owner);
       View taskButton = icon("tasks", "TASKS", home::showTasks, ink);
       taskButton.setTag("open_tasks");
@@ -1361,7 +1361,7 @@ final class Gallery extends ContextWrapper {
     caption.setPadding(nested ? 0 : dp(14), 0, 0, 0);
     int images = files.size();
     if (tab == FOLDERS) for (Item item : files) if (item.directory) --images;
-    String title = location.isEmpty() ? t(tab == SYSTEM ? (external ? "Selected files" : "System files") : TABS[tab]) : location;
+    String title = location.isEmpty() ? t(tab == SYSTEM ? (external ? "Selected files" : "System picker") : TABS[tab]) : location;
     if (inCollection()) title = t("Collection");
     if (inTrash()) title = t("Trash");
     if (SCREENSHOTS.equals(album)) title = t("Screenshots");
@@ -1390,7 +1390,7 @@ final class Gallery extends ContextWrapper {
       boolean emptyRoots = tab == FOLDERS && path.isEmpty() && filter.isEmpty();
       boolean emptyCollection = inCollection() && !searching;
       String prompt = loading ? t("Loading…") : error != null ? error : denied ?
-          t("Choose which photos HDR Bridge can browse, or use System files.") :
+          t("Choose which photos HDR Bridge can browse, or use the system picker.") :
           emptyCollection ? t("Add files here or choose Add to collection from More.") :
           emptyRoots ? t("Choose a folder to browse all supported formats, including JXR and EXR.") : t("No images");
       TextView info = label(prompt, 15, getColor(R.color.muted_text));

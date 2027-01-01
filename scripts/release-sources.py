@@ -2,12 +2,51 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
 import subprocess
 import tarfile
 import zipfile
+import tempfile
+import urllib.request
+import time
+
+# These DLLs come from the Qt SDK, outside the vcpkg manifests.
+QT_VERSION = "6.10.2"
+QT_MODULES = {
+    "qtbase": "aeb78d29291a2b5fd53cb55950f8f5065b4978c25fb1d77f627d695ab9adf21e",
+    "qtdeclarative": "a249914ff66cdcdbf0df8b5ffad997a2ee6dce01cc17d43c6cc56fdc1d0f4b0f",
+    "qtsvg": "f07ff80f38caf235187200345392ca7479445ddf49a36c3694cd52a735dad6e1",
+}
+
+
+def qt_sources(directory):
+    release = QT_VERSION.rsplit(".", 1)[0]
+    base = f"/archive/qt/{release}/{QT_VERSION}/submodules/"
+    result = []
+    for module, expected in QT_MODULES.items():
+        name = f"{module}-everywhere-src-{QT_VERSION}.tar.xz"
+        path = directory / name
+        for attempt, host in enumerate(("download.qt.io", "master.qt.io", "download.qt.io")):
+            url = f"https://{host}{base}{name}"
+            try:
+                with urllib.request.urlopen(url, timeout=90) as response, path.open("wb") as out:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        out.write(chunk)
+                if digest.hexdigest() != expected:
+                    raise OSError(f"SHA-256 mismatch for {name}")
+                break
+            except (OSError, http.client.HTTPException):
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+        result.append({"module": module, "version": QT_VERSION, "url": url,
+                       "sha256": expected, "archive": "sources/qt/" + name})
+    return result
 
 
 def resource_id(resource, port):
@@ -69,7 +108,7 @@ def verify(path, windows, android):
     errors = []
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
-        if len(set(names)) != len(names) or "sources/manifest.json" in names:
+        if len(set(names)) != len(names) or "sources/manifest.json" in names or any(n.startswith("sources/qt/") for n in names):
             raise ValueError("Duplicate ZIP entries or existing source manifest")
         for entry in names:
             if not entry.startswith("sources/downloads/") or entry.endswith("/"):
@@ -99,9 +138,14 @@ def verify(path, windows, android):
                     source["archive"] = index[key]
     if errors:
         raise ValueError("\n".join(errors))
-    with zipfile.ZipFile(path, "a") as archive:
-        archive.writestr("sources/manifest.json", json.dumps(builds, indent=2) + "\n",
-                         compress_type=zipfile.ZIP_DEFLATED)
+    with tempfile.TemporaryDirectory() as temp:
+        qt = qt_sources(Path(temp))
+        builds["x64-windows"]["qt"] = qt
+        with zipfile.ZipFile(path, "a") as archive:
+            for source in qt:
+                archive.write(Path(temp) / Path(source["archive"]).name, source["archive"])
+            archive.writestr("sources/manifest.json", json.dumps(builds, indent=2) + "\n",
+                             compress_type=zipfile.ZIP_DEFLATED)
     print(f"Verified {len(index)} distinct vcpkg archives and libultrahdr for both builds.")
 
 
@@ -122,5 +166,5 @@ if __name__ == "__main__":
             collect(args.prefix, args.uhdr, args.output)
         else:
             verify(args.archive, args.windows, args.android)
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile, tarfile.TarError) as exc:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, zipfile.BadZipFile, tarfile.TarError) as exc:
         parser.exit(1, f"Release source check failed: {exc}\n")

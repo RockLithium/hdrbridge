@@ -47,6 +47,11 @@ void preview_tile_boundaries() {
 int main() {
   try {
     using namespace hdrbridge::preview;
+    static_assert(RgbScope::bins == 3 * 1024);
+    for (unsigned i = 0; i < 1024; ++i)
+      require(RgbScope::bin((i + .5) / 1024.) == i, "distinct PQ histogram bins");
+    require(RgbScope::bin(-.1) == 0 && RgbScope::bin(1.) == 1023 &&
+            RgbScope::bin(1.1) == 1023, "PQ histogram bounds");
     // A 3:2 scale must not favor any of the three stripe phases.
     const auto grid = ScopeGrid::make(6144, 96, 0);
     unsigned stripes[3]{};

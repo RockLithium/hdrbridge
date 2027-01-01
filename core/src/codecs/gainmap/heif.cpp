@@ -1,3 +1,4 @@
+#include "infrastructure/pixel_workers.h"
 #include "finite_float.h"
 #include "codecs/gainmap/heif.h"
 #include "codecs/gainmap/bmff_items.h"
@@ -6,6 +7,7 @@
 #include "codecs/gainmap/decode_support.h"
 #include "codecs/gainmap/extract_support.h"
 #include "codecs/gainmap/reconstruction_math.h"
+#include "color/pq.h"
 #include "codecs/jpeg_probe.h"
 #include "color/icc_rgb_primaries.h"
 #include "color/signaling.h"
@@ -1087,6 +1089,33 @@ void update_gainmap_geometry(SourceInfo& info, uint32_t out_width, uint32_t out_
   }
 }
 
+// Convert the decoded plane in disjoint pixel ranges. libheif may pad the
+// source stride. A mono gain map decoded as RGB uses its first component.
+template<class T>
+void expand_plane(const uint8_t* plane, size_t stride, size_t width, size_t channels,
+                  size_t source_channels, uint32_t maximum, std::vector<uint16_t>& pixels,
+                  std::atomic_bool* cancel) {
+  hdrbridge::detail::parallel_pixel_blocks(pixels.size() / channels, [&](size_t begin, size_t end) {
+    while (begin < end) {
+      check_gainmap_cancel(cancel);
+      const size_t x = begin % width;
+      const size_t count = std::min(width - x, end - begin);
+      const auto* src = reinterpret_cast<const T*>(plane + (begin / width) * stride) + x * source_channels;
+      auto* dst = pixels.data() + begin * channels;
+      const auto expand = [maximum](uint32_t v) {
+        return static_cast<uint16_t>((std::min(v, maximum) * 65535u + maximum / 2u) / maximum);
+      };
+      if (source_channels == channels) {
+        if (maximum == 65535u) std::copy_n(src, count * channels, dst);
+        else std::transform(src, src + count * channels, dst, expand);
+      } else {
+        for (size_t i = 0; i < count; ++i) dst[i] = expand(src[i * source_channels]);
+      }
+      begin += count;
+    }
+  });
+}
+
 void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
                                 bool rgb_map,
                                 std::atomic_bool* cancel,
@@ -1149,25 +1178,8 @@ void decode_heif_gainmap_planes(const heif_image_handle* gain_handle,
   }
   const uint32_t map_max = (1u << map_bits) - 1u;
   out_pixels.resize(checked_gainmap_samples(out_width, out_height, map_channels));
-  for (uint32_t y = 0; y < out_height; ++y) {
-    const uint8_t* row8 = map_plane + static_cast<size_t>(y) * map_stride;
-    const auto* row16 = reinterpret_cast<const uint16_t*>(row8);
-    if (rgb_map || source_channels == 1) {
-      const size_t row_samples = static_cast<size_t>(out_width) * map_channels;
-      for (size_t s = 0; s < row_samples; ++s) {
-        const uint32_t value = storage_16bit ? row16[s] : row8[s];
-        out_pixels[static_cast<size_t>(y) * row_samples + s] =
-            static_cast<uint16_t>((std::min(value, map_max) * 65535u + map_max / 2u) / map_max);
-      }
-    } else {
-      for (uint32_t x = 0; x < out_width; ++x) {
-        const size_t src_idx = static_cast<size_t>(x) * static_cast<size_t>(source_channels);
-        const uint32_t value = storage_16bit ? row16[src_idx] : row8[src_idx];
-        out_pixels[static_cast<size_t>(y) * out_width + x] =
-            static_cast<uint16_t>((std::min(value, map_max) * 65535u + map_max / 2u) / map_max);
-      }
-    }
-  }
+  const auto expand = storage_16bit ? expand_plane<uint16_t> : expand_plane<uint8_t>;
+  expand(map_plane, map_stride, out_width, map_channels, source_channels, map_max, out_pixels, cancel);
   update_gainmap_geometry(info, out_width, out_height, map_channels);
 }
 
@@ -1185,7 +1197,9 @@ void decode_container_gainmap_pixels(const LoadedHeifContainer& container,
     const uint32_t map_channels = container.raster_channels == 3u ? 3u : 1u;
     if (map_channels == 1u) {
       std::vector<uint16_t> mono(static_cast<size_t>(out_width) * out_height);
-      for (size_t i = 0; i < mono.size(); ++i) mono[i] = out_pixels[i * 3u];
+      hdrbridge::detail::parallel_pixel_blocks(mono.size(), [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) mono[i] = out_pixels[i * 3u];
+      });
       out_pixels = std::move(mono);
     }
     update_gainmap_geometry(info, out_width, out_height, map_channels);
@@ -1267,16 +1281,8 @@ GainMapAsset extract_heif_gainmap_asset(
   // The RGB conversion can promote an 8-bit base to 10 bits. Retain the encoded depth.
   const uint32_t source_max = decoded_base_bits < 16
       ? (1u << decoded_base_bits) - 1u : 65535u;
-  for (uint32_t y = 0; y < asset.storage_height; ++y) {
-    if (cancel && cancel->load()) throw std::runtime_error("conversion cancelled");
-    const auto* source = reinterpret_cast<const uint16_t*>(
-        base_plane + static_cast<size_t>(y) * base_stride);
-    auto* target = asset.base_rgb16.data() + static_cast<size_t>(y) * asset.storage_width * 3u;
-    for (size_t sample = 0; sample < static_cast<size_t>(asset.storage_width) * 3u; ++sample) {
-      target[sample] = source_max == 65535u ? source[sample] : static_cast<uint16_t>(
-          (std::min<uint32_t>(source[sample], source_max) * 65535u + source_max / 2u) / source_max);
-    }
-  }
+  expand_plane<uint16_t>(base_plane, base_stride, asset.storage_width, 3, 3,
+                         source_max, asset.base_rgb16, cancel);
   base.reset();
   asset.base_decode_ms = elapsed_ms(base_decode_start);
   if (base_only) return asset;
@@ -1461,9 +1467,7 @@ ReconstructedHdr reconstruct_heif_gainmap(
           for (size_t channel = 0; channel < 3; ++channel) {
             if (fp32) output.linear[pixel * 3u + channel] = finite_float(rec2020[channel] * asset.reference_white_nits);
             else output.rec2020_pq_rgb[pixel * 3u + channel] =
-                static_cast<uint16_t>(std::llround(forward_pq(
-                    std::clamp(rec2020[channel] * asset.reference_white_nits,
-                               0.0, 10000.0)) * 65535.0));
+                hdrbridge::detail::quantize_pq16(rec2020[channel] * asset.reference_white_nits);
           }
         }
         state.color_cpu_ms += elapsed_ms(color_start);

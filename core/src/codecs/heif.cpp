@@ -1263,40 +1263,46 @@ static DecodedImage decode_direct_hdr_opened(const std::filesystem::path& path,
       std::vector<TransferErrors> errors(default_worker_count());
       const size_t workers = parallel_indexed_blocks(pixel_count,
           [&](size_t worker, size_t begin, size_t end) {
-        auto& local = errors[worker];
+        // Subsampled HLG commonly repeats exact RGB triples. Cache both conversions
+        // and their per-channel errors, retaining the original accumulation order.
+        struct Sample {
+          uint64_t key = UINT64_MAX;
+          std::array<uint16_t, 3> pq;
+          std::array<double, 3> pq_error, error;
+        };
+        constexpr unsigned cache_bits = 12;
+        std::vector<Sample> cache(1u << cache_bits);
+        TransferErrors local;
         for (size_t p = begin; p < end; ++p) {
-        if ((p & 16383u) == 0) check_cancel(cancel);
-        const std::array<double, 3> source_signal{
-            result.rgb[p * 3u] / 65535.0,
-            result.rgb[p * 3u + 1u] / 65535.0,
-            result.rgb[p * 3u + 2u] / 65535.0};
-        // Apply HLG OOTF in source primaries BEFORE converting linear light to Rec.2020.
-        auto nits = transfer::hlg_to_linear_nits(source_signal, hlg_weights);
-        if (need_matrix) {
-          nits = apply_gamut_matrix(hlg_matrix, nits[0], nits[1], nits[2]);
+          if ((p & 16383u) == 0) check_cancel(cancel);
+          auto* rgb = result.rgb.data() + p * 3;
+          const uint64_t key = uint64_t(rgb[0]) | (uint64_t(rgb[1]) << 16) | (uint64_t(rgb[2]) << 32);
+          auto& sample = cache[(key * 0x9e3779b97f4a7c15ULL) >> (64 - cache_bits)];
+          if (sample.key != key) {
+            sample.key = key;
+            const std::array<double, 3> signal{rgb[0] / 65535.0, rgb[1] / 65535.0, rgb[2] / 65535.0};
+            auto nits = transfer::hlg_to_linear_nits(signal, hlg_weights);
+            if (need_matrix) nits = apply_gamut_matrix(hlg_matrix, nits[0], nits[1], nits[2]);
+            for (size_t c = 0; c < 3; ++c) {
+              const double ideal = transfer::nits_to_pq(nits[c]);
+              sample.pq[c] = static_cast<uint16_t>(std::llround(ideal * 65535.0));
+              sample.pq_error[c] = sample.pq[c] / 65535.0 - ideal;
+              nits[c] = lut[sample.pq[c]];
+            }
+            if (need_matrix) nits = apply_gamut_matrix(hlg_inv_matrix, nits[0], nits[1], nits[2]);
+            const auto reconstructed = transfer::linear_nits_to_hlg(nits, hlg_weights);
+            for (size_t c = 0; c < 3; ++c) sample.error[c] = reconstructed[c] - signal[c];
+          }
+          for (size_t c = 0; c < 3; ++c) {
+            rgb[c] = sample.pq[c];
+            const double pq_error = sample.pq_error[c], error = sample.error[c];
+            local.pq_squared += static_cast<long double>(pq_error) * pq_error;
+            local.pq_maximum = std::max(local.pq_maximum, std::abs(pq_error));
+            local.squared += static_cast<long double>(error) * error;
+            local.maximum = std::max(local.maximum, std::abs(error));
+          }
         }
-        for (size_t c = 0; c < 3; ++c) {
-          const double ideal_pq = transfer::nits_to_pq(std::clamp(nits[c], 0.0, 10000.0));
-          result.rgb[p * 3u + c] = static_cast<uint16_t>(std::llround(
-              ideal_pq * 65535.0));
-          const double pq_error = result.rgb[p * 3u + c] / 65535.0 - ideal_pq;
-          local.pq_squared += static_cast<long double>(pq_error) * pq_error;
-          local.pq_maximum = std::max(local.pq_maximum, std::abs(pq_error));
-        }
-        std::array<double, 3> recon_nits{
-            lut[result.rgb[p * 3u]],
-            lut[result.rgb[p * 3u + 1u]],
-            lut[result.rgb[p * 3u + 2u]]};
-        if (need_matrix) {
-          recon_nits = apply_gamut_matrix(hlg_inv_matrix, recon_nits[0], recon_nits[1], recon_nits[2]);
-        }
-        const auto reconstructed_signal = transfer::linear_nits_to_hlg(recon_nits, hlg_weights);
-        for (size_t c = 0; c < 3; ++c) {
-          const double error = reconstructed_signal[c] - source_signal[c];
-          local.squared += static_cast<long double>(error) * error;
-          local.maximum = std::max(local.maximum, std::abs(error));
-        }
-        }
+        errors[worker] = local;
       });
       TransferErrors combined;
       for (size_t worker = 0; worker < workers; ++worker) {
