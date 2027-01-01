@@ -1697,8 +1697,8 @@ PhotoPage {
             }
             Divider {
                 id:exportDivider;name:"export";visible:!app.edit||!viewer.rightFolded
-                defaultSize:Math.min(376,Math.max(312,app.width*.225))
-                minimum:290;maximum:app.single?body.sideBudget:body.sideBudget-tasksDivider.size-(app.edit?editDivider.minimum:0)
+                defaultSize:Math.min(334,app.width*.20)
+                minimum:256;maximum:app.single?body.sideBudget:body.sideBudget-tasksDivider.size-(app.edit?editDivider.minimum:0)
             }
             Card {
                 id:outputPanel;visible:!app.edit||!viewer.rightFolded
@@ -1836,10 +1836,12 @@ PhotoPage {
                                 Choice {
                                     id:resolution;Layout.fillWidth:true;Layout.preferredWidth:172;translateOptions:true
                                     model:["Gain map: 1/4","Gain map: 1/2","Gain map: Full resolution"]
+                                    displayText:width<172&&currentIndex===2?app.tr("Gain Map")+" 1/1":label(currentText)
                                 }
                                 Choice {
                                     id:channels;visible:output.idx===0;Layout.fillWidth:true;Layout.preferredWidth:122;translateOptions:true
                                     model:["Channels: Mono","Channels: RGB"]
+                                    displayText:width<122?(currentIndex===0?app.tr("Mono"):"RGB"):label(currentText)
                                 }
                             }
                             RowLayout {
@@ -1898,7 +1900,11 @@ PhotoPage {
                             }
                             RowLayout {
                                 visible:!app.single
-                                Choice {id:overwrite;Layout.fillWidth:true;translateOptions:true;model:["If file exists: auto-number","If file exists: overwrite"]}
+                                Choice {
+                                    id:overwrite;Layout.fillWidth:true;translateOptions:true
+                                    model:["If file exists: auto-number","If file exists: overwrite"]
+                                    displayText:width<176?app.tr(currentIndex===0?"Auto-number":"Overwrite"):label(currentText)
+                                }
                                 Check {id:useSuffix;Layout.preferredWidth:95;checked:true;text:app.tr("Use suffix")}
                             }
                         }
@@ -1960,8 +1966,8 @@ PhotoPage {
             }
             Divider {
                 id:tasksDivider;name:"tasks";visible:!app.single&&(!app.edit||!viewer.rightFolded)
-                defaultSize:Math.min(385,Math.max(226,app.width*.19))
-                minimum:204;maximum:body.sideBudget-exportDivider.minimum-(app.edit?editDivider.minimum:0)
+                defaultSize:Math.min(304,app.width*.15)
+                minimum:192;maximum:body.sideBudget-exportDivider.minimum-(app.edit?editDivider.minimum:0)
             }
             Card {
                 id:tasksPanel;visible:!app.single&&(!app.edit||!viewer.rightFolded)
